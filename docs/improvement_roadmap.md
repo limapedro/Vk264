@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**CABAC boundary test (2026-11-28):** a single 16x16 flat frame (one I16 MB)
+with the opt-in CABAC path decodes cleanly (`-err_detect explode` exit 0),
+while a 320x180 flat frame fails at MB 1 0. So MB0 syntax, context init and
+the arithmetic coder are correct; the remaining divergence is specifically in
+neighbour-dependent context for the second macroblock. Probing ctx0=5 did not
+help. Enable wiring reverted; `check.py` 13/13.
+
 **x264-lib differential blocked (2026-11-28):** attempted to call x264's
 exported `x264_cabac_encode_decision_c` from a standalone harness, but
 `x264_vulkan_backend.lib` is a single monolithic object containing
