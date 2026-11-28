@@ -104,6 +104,15 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B list0 mapping fixed (2026-11-29): instrumented B encode showed the host
+schedule pointed list0 at the wrong recon slot (B1 -> slot 1, B3 -> slot 2).
+FFmpeg builds B list0 in decode order, so it must be the anchor encoded just
+before the B picture. After fixing, the 320x180/6f fixture decodes cleanly
+(`-err_detect explode` exit 0) and frames 0-2 are byte-exact; frame 3 still has
+470 luma mismatches with deblocking on, but global `--deblock 0` makes frames
+0-4 exact (only frame 5 with 48 pixels). Remaining divergence is in the
+deblocked P4 reference used by B3. Non-B check.py 13/13.
+
 B reference-list probe (2026-11-29): switching B prediction from list0 to
 list1 moved the first recon mismatch to frame 1 (0,0), decoder 114 / shader
 56, i.e. badly wrong. Combined with the deblock probes, this confirms the

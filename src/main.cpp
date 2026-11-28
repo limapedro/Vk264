@@ -598,9 +598,12 @@ int main(int argc, char** argv) try {
                     // This B is displayed before the next anchor; that anchor
                     // is its L1 reference and has not been encoded at schedule
                     // build time, so its slot is the next one in the ring.
-                    const std::uint32_t nextSlot = (anchorSlot + 1u) % slotCount;
+                    // FFmpeg builds B list0 in decode order: the anchor just
+                    // encoded before this B is list0[0] (even though its POC
+                    // is greater).  The older anchor is list1[0].
+                    const std::uint32_t prevSlot = (anchorSlot + slotCount - 1u) % slotCount;
                     order.push_back({d, true, anchorCount, 2u * (d - base),
-                                     anchorSlot, nextSlot, nextSlot});
+                                     anchorSlot, prevSlot, anchorSlot});
                 }
             }
         }
