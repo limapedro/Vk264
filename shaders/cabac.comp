@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// CABAC entropy pass.  One invocation per slice; the slice is coded
+// sequentially, which is required by the arithmetic coder, and slices remain
+// independent so the workgroups still run in parallel.
+#include "layout.glsl"
+#include "bitstream.glsl"
+#include "macroblock_syntax.glsl"
+
+layout(std430, binding = 15) buffer CabacStates { uint cabacStates[]; };
+layout(std430, binding = 16) buffer CabacBytes { uint cabacBytes[]; };
+
+int cabacCoeffAt(int address) { return coefficients[address]; }
+
+#include "cabac.glsl"
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot == 0u || slot > pc.sliceCount) return;
+    cabacStateBase = 460 * int(slot - 1u);
+    cabacByteBase = 4096 * int(slot - 1u);
+    cabacWriteIndex = 0;
+    cabacInitContexts(idr() ? 1 : 0, frameQp(), 0);
+    cabacInit();
+
+    uint slice = slot - 1u;
+    uint first = firstMb(slice), count = sliceLength(slice);
+    bool intra = idr();
+    for (uint i = 0u; i < count; ++i) {
+        uint mb = first + i;
+        int base = int(mb * mbCoefficients);
+        uint pattern = patterns(mb * mbCoefficients);
+        bool mbIntra = intra || isIntraMb(mb);
+        bool skip = !mbIntra && (mbSyntax[mb].x & mbSkipFlag) != 0u;
+        if (skip) {
+            cabacDecision(11, 1); // zero neighbouring skips
+            continue;
+        }
+        if (!mbIntra) cabacDecision(11, 0);
+
+        int cbpLuma = int(pattern & 15u);
+        int chromaBits = int(pattern >> 4u);
+        int cbpChroma = chromaBits == 0 ? 0 : (chromaBits == 1 ? 1 : 2);
+        if (mbIntra) {
+            int predMode = int((matches[5u * mb].mode >> mbIntraModeBits) & 3u);
+            cabacMbHeaderI16(predMode, cbpLuma, cbpChroma);
+            cabacResidualBlock(0, base + 384, 16);
+        } else {
+            uint ref = referenceIndex(mb);
+            ivec2 mv = matches[5u * mb].mv;
+            ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
+            cabacMbHeaderP(int(ref), mv.x - predictor.x, mv.y - predictor.y);
+        }
+        cabacCbpLuma(cbpLuma);
+        cabacCbpChroma(cbpChroma);
+        for (int block = 0; block < 16; ++block)
+            if ((cbpLuma & (1 << block)) != 0)
+                cabacResidualBlock(2, base + 16 * block, 16);
+        if (cbpChroma != 0) {
+            cabacResidualBlock(3, base + 400, 4);
+            cabacResidualBlock(3, base + 404, 4);
+        }
+        if (cbpChroma == 2)
+            for (int block = 16; block < 24; ++block)
+                cabacResidualBlock(4, base + 16 * block, 16);
+    }
+    cabacFlush(int(pc.frameIndex));
+    slices[slot].x = uint(cabacWriteIndex);
+}

@@ -8,6 +8,7 @@
 // The including shader supplies coefficient access:
 //   int cabacCoeffAt(int address);  // 4-byte word index into the coefficient buffer
 int cabacLow, cabacRange, cabacQueue, cabacOutstanding, cabacWriteIndex;
+int cabacStateBase = 0, cabacByteBase = 0;
 
 const int cabacLevel1Ctx[8] = int[8](1,2,3,4,0,0,0,0);
 const int cabacLevelGt1Ctx[8] = int[8](5,5,5,5,6,7,8,9);
@@ -27,7 +28,7 @@ void cabacInitContexts(int sliceIsI, int qp, int model) {
             b = cabaccabac_context_init_PB[2048 * model + 2 * j + 1];
         }
         int state = clamp((a * qp) >> 4 + b, 1, 126);
-        cabacStates[j] = uint(min(state, 127 - state) * 2 + (state >> 6));
+        cabacStates[cabacStateBase + j] = uint(min(state, 127 - state) * 2 + (state >> 6));
     }
 }
 
@@ -40,14 +41,16 @@ void cabacInit() {
 
 int cabacReadByte(int index) {
     if (index < 0) return 0;
-    return int((cabacBytes[index >> 2u] >> (8u * (uint(index) & 3u))) & 255u);
+    int absolute = cabacByteBase + index;
+    return int((cabacBytes[absolute >> 2u] >> (8u * (uint(absolute) & 3u))) & 255u);
 }
 
 void cabacWriteByte(int index, int value) {
     if (index < 0) return;
-    uint shift = 8u * (uint(index) & 3u);
+    int absolute = cabacByteBase + index;
+    uint shift = 8u * (uint(absolute) & 3u);
     uint mask = ~(255u << shift);
-    cabacBytes[index >> 2u] = (cabacBytes[index >> 2u] & mask) | ((uint(value) & 255u) << shift);
+    cabacBytes[absolute >> 2u] = (cabacBytes[absolute >> 2u] & mask) | ((uint(value) & 255u) << shift);
 }
 
 void cabacPutByte() {
@@ -79,14 +82,14 @@ void cabacRenorm() {
 }
 
 void cabacDecision(int ctx, int b) {
-    int state = int(cabacStates[ctx]);
+    int state = int(cabacStates[cabacStateBase + ctx]);
     int lps = cabacRangeLps[(state >> 1) * 4 + ((cabacRange >> 6) - 4)];
     cabacRange -= lps;
     if (b != (state & 1)) {
         cabacLow += cabacRange;
         cabacRange = lps;
     }
-    cabacStates[ctx] = uint(cabacTransition[state * 2 + b]);
+    cabacStates[cabacStateBase + ctx] = uint(cabacTransition[state * 2 + b]);
     cabacRenorm();
 }
 
@@ -164,6 +167,36 @@ void cabacResidualBlock(int cat, int base, int count) {
         }
         cabacBypass(value < 0 ? 1 : 0);
     }
+}
+
+// x264 encoder/cabac.c:118-148, with zero-valued neighbour contexts.
+void cabacCbpLuma(int cbp) {
+    cabacDecision(76 - ((cbp >> 0) & 1), (cbp >> 0) & 1);
+    cabacDecision(76 - ((cbp >> 0) & 1), (cbp >> 1) & 1);
+    cabacDecision(76 - ((cbp << 1) & 2), (cbp >> 2) & 1);
+    cabacDecision(76 - ((cbp >> 2) & 1) - ((cbp >> 0) & 2), (cbp >> 3) & 1);
+}
+
+void cabacCbpChroma(int cbp) {
+    if (cbp == 0) cabacDecision(77, 0);
+    else {
+        cabacDecision(77, 1);
+        cabacDecision(81, cbp >> 1);
+    }
+}
+
+// x264 encoder/cabac.c:35-69 and 381-391 for I16x16 in an I slice.
+void cabacMbHeaderI16(int predMode, int cbpLuma, int cbpChroma) {
+    cabacDecision(3, 1);
+    cabacTerminal();
+    cabacDecision(6, cbpLuma != 0 ? 1 : 0);
+    if (cbpChroma == 0) cabacDecision(7, 0);
+    else {
+        cabacDecision(7, 1);
+        cabacDecision(8, cbpChroma >> 1);
+    }
+    cabacDecision(9, predMode >> 1);
+    cabacDecision(10, predMode & 1);
 }
 
 // P_L0_16x16 macroblock header (x264 encoder/cabac.c:435-447).
