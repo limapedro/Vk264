@@ -10,6 +10,20 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**Chroma QP mapping solved, but not the cause (2026-11-28):** FFmpeg builds
+`chroma_qp_table[i] = ff_h264_chroma_qp[clip(i + offset)]` — the offset is
+applied BEFORE the qP→qPC table lookup. Implementing
+`q = clamp(qp-2); qPC = q<30 ? q : chromaMap[q-30]` with PPS offset -2 restores
+byte-exact recon parity at every QP 24-51 and check.py 13/13. But at matched
+rate (5986 vs 5985 kb/s) it changes only U 44.73→44.99, V 44.55→44.68 dB and
+VMAF 94.822→94.799. Offset -6 is worse (U 44.21); narrower chroma inter
+deadzone is worse; deblock-off is worse (U 43.31). x264-slow has no chroma
+mean bias either (both <0.06), but chroma noise std 0.68 vs wx264 1.15 dB.
+x264-slow varies slice QP -3..10 per frame while wx264 is constant 33.
+Conclusion: the 5.6 dB chroma gap is RD/entropy quality, not QP placement.
+B+8 QP offset still costs 9.7 Mb/s on this clip. CABAC and adaptive frame QP
+remain the structural work.
+
 **x264-slow gap localised to chroma (2026-11-28):** 600f 1080p60 segment at
 matched rate (wx264 5974 kb/s, x264-slow 5985 kb/s), VMAF 94.822 vs 96.547.
 Per-plane PSNR at frame 600: wx264 Y 43.20 / U 44.73 / V 44.55, x264-slow
