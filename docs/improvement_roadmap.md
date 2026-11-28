@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**x264-lib differential blocked (2026-11-28):** attempted to call x264's
+exported `x264_cabac_encode_decision_c` from a standalone harness, but
+`x264_vulkan_backend.lib` is a single monolithic object containing
+`dct_parity.obj`, so linking pulls in Vulkan/CRT dependencies and crashes
+before main. The GPU bin capture remains the usable differential source;
+enable wiring stays gated off.
+
 **Second CABAC divergence found (2026-11-28):** GPU bin capture showed MB0
 emitting 22 bins including four CBP-luma bins (ctx 76) and one chroma-CBP bin
 (ctx 77), but x264 `encoder/cabac.c:966-971` skips `cabac_cbp_luma/chroma`
