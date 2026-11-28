@@ -591,7 +591,14 @@ struct EncoderGpu::Impl {
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
         bool isB = pic.b;
-        if (isB) c.aq |= 1u << 17; else c.aq &= ~(1u << 17);
+        if (isB) {
+            c.aq |= 1u << 17;
+            // B pictures use the paired 4-row slice layout; FrameConfig still
+            // carries one slice per MB row, which makes entropy write headers
+            // for slices with no macroblocks.
+            c.sliceCount = (c.mbHeight + c.sliceRows - 1u) / c.sliceRows;
+            c.slotWords = pairedSlotWords(c);
+        } else c.aq &= ~(1u << 17);
         bool intra = !isB && c.frameIndex % c.gop == 0;
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
         bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));

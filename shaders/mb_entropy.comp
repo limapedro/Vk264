@@ -33,7 +33,8 @@ void main() {
         top = topAvailable(mb);
     } else {
         uint skipRun = 0u;
-        for (uint i = 1u; i <= local && (mbSyntax[mb - i].x & mbSkipFlag) != 0u; ++i) ++skipRun;
+        if (!bFrame())
+            for (uint i = 1u; i <= local && (mbSyntax[mb - i].x & mbSkipFlag) != 0u; ++i) ++skipRun;
         ue(skipRun);
         pattern = flags & 63u;
         qpDelta = mbQpDelta(flags);

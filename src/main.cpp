@@ -584,6 +584,7 @@ int main(int argc, char** argv) try {
     if (bFrames != 0u) {
         const std::uint32_t slotCount = config.references + 1u;
         std::uint32_t anchorCount = 0;
+        std::uint32_t anchorSlot = 0; // GPU slot of the most recent anchor picture
         for (std::uint32_t base = 0; base < frameCount; base += config.gop) {
             const std::uint32_t end = std::min(frameCount, base + config.gop);
             for (std::uint32_t d = base; d < end; ++d) {
@@ -591,11 +592,15 @@ int main(int argc, char** argv) try {
                 const bool anchor = ((d - base) % 2u == 0u) || last;
                 if (anchor) {
                     order.push_back({d, false, anchorCount, 2u * (d - base), 0u, 0u, 0u});
-                    anchorCount = (anchorCount + 1u) % slotCount;
+                    ++anchorCount;
+                    anchorSlot = (anchorSlot + 1u) % slotCount;
                 } else {
+                    // This B is displayed before the next anchor; that anchor
+                    // is its L1 reference and has not been encoded at schedule
+                    // build time, so its slot is the next one in the ring.
+                    const std::uint32_t nextSlot = (anchorSlot + 1u) % slotCount;
                     order.push_back({d, true, anchorCount, 2u * (d - base),
-                                     (anchorCount + slotCount - 1u) % slotCount,
-                                     anchorCount % slotCount, anchorCount % slotCount});
+                                     anchorSlot, nextSlot, nextSlot});
                 }
             }
         }
