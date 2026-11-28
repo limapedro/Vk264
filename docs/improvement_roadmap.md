@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**More ruled-out levers (2026-11-28):** fixed-QP 26 on the reference segment:
+`--p-slice-rows 1` 7281 kb/s (references/deblock forced), rows 2 6594, rows 4
+6485 — multi-slice headers cost only ~100 kb/s. `--partitions 1` (8x8 inter)
+8058 kb/s with PSNR-Y 43.22 vs 43.66 for CAVLC 16x16 — worse. At QP26
+6485 kb/s wx264 PSNR-Y 43.66 is only 0.14 dB behind x264-slow at 5985 kb/s;
+the remaining gap is chroma and CABAC/RDO efficiency.
+
 **Compression-efficiency floor (2026-11-28):** matched-rate streams have
 mean slice QP 28.25 (wx264) vs 25.12 (x264-slow) — x264 needs ~3 QP fewer
 steps for the same 5985 kb/s, i.e. ~25% better coding efficiency. Fixed-QP
