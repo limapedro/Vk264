@@ -104,6 +104,15 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B deb-lock propagation (2026-11-29): with the corrected list0 mapping, the
+320x180/6f fixture's frames 3, 4 and 5 have nearly identical luma difference
+maps, all starting at (79,0) (470/456/480 pixels, max diff 138/156/150).
+Global `--deblock 0` removes the mismatch for frames 0-4, so B3's filtered
+samples are the origin and later P pictures inherit them. The B-only
+filter-off probe had already shown the B slice filter itself is not the cause;
+the discrepancy is in how BS/filtered samples are produced at the first B
+picture that references a deblocked P4 anchor.
+
 B list0 mapping fixed (2026-11-29): instrumented B encode showed the host
 schedule pointed list0 at the wrong recon slot (B1 -> slot 1, B3 -> slot 2).
 FFmpeg builds B list0 in decode order, so it must be the anchor encoded just
