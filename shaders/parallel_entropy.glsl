@@ -85,8 +85,10 @@ void rawSliceHeader(uint first, bool intra, uint activeRefs) {
         rawEmit(0u, 2);
     }
     rawSe(frameQp() - 26);
-    rawUe(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
-    if (pc.deblock != 0u) { rawSe(0); rawSe(0); }
+    uint filterIdc = bEnabled() && !intra ? 1u
+                   : (pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
+    rawUe(filterIdc);
+    if (filterIdc != 1u) { rawSe(0); rawSe(0); }
 }
 
 void rawFinish() {

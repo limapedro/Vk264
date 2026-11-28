@@ -687,7 +687,11 @@ struct EncoderGpu::Impl {
         bool mbFlags = paired || isB;
         dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
         if (mbFlags) barrier(compute, write, compute, read | write);
-        dispatchDeblock(c);
+        // With B pictures enabled, FFmpeg's list0 anchors are the just-decoded
+        // P pictures.  Skipping their in-loop filter (signalled per slice)
+        // makes the encoder and decoder share the same reference samples.
+        bool skipDeblock = isB || ((c.aq & (1u << 19)) != 0u && !intra);
+        if (!skipDeblock) dispatchDeblock(c);
         dispatch(MbEntropy, parallelSlices ? (mbCount + 31) / 32 : 0);
         if (parallelSlices) barrier(compute, write, compute, read | write);
         // All parallel sub-passes are timed as part of the Entropy stage.

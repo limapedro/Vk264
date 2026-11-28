@@ -104,6 +104,13 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+Anchors-unfiltered probe (2026-11-29): for B-enabled streams, skipping the
+in-loop filter on all non-IDR anchors (signalled per slice) reduces the B
+fixture's frame 3/4/5 luma mismatches from 470/456/480 to 313/313/313 while
+frames 0-2 stay byte-exact and decode remains clean. Parity still fails, so
+the remaining error is in B's predicted samples, not anchor filtering alone.
+Kept as the better WIP state; non-B check.py 13/13.
+
 B-only filter-off probe (2026-11-29): signalling IDC=1 for B slices and
 skipping B deblock dispatch (with alpha/beta fields correctly omitted) gives
 per-frame luma mismatches 0/0/0/456/456/480 on the 320x180/6f fixture, versus
