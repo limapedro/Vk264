@@ -104,6 +104,13 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B conformance probes (2026-11-29): `--ref 1` makes the B stream undecodable
+(DPB underflow), and `--subpel 0` still fails recon at frame 3 (240,73),
+decoder 102 / shader 101. Combined with list0/deblock probes, B3 divergence
+is not explained by reference count, subpel interpolation, list order or the
+B slice filter; it remains an unresolved encoder/decoder prediction-state
+mismatch. Non-B `check.py` 13/13 throughout.
+
 B deb-lock propagation (2026-11-29): with the corrected list0 mapping, the
 320x180/6f fixture's frames 3, 4 and 5 have nearly identical luma difference
 maps, all starting at (79,0) (470/456/480 pixels, max diff 138/156/150).
