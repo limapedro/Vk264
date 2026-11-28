@@ -104,6 +104,16 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B3 recon mismatch isolation (2026-11-29, feat/bframes-lookahead): with the
+320x180/6f fixture, disabling deblocking globally (`--deblock 0`) makes frames
+0-4 byte-exact and leaves only frame 5 with 48 luma mismatches, proving the
+residual B3/B4 mismatch goes through the deblock/reference path. Signalling
+`disable_deblocking_filter_idc=1` on B slices and skipping their deblock
+dispatch (guard: alpha/beta fields must be omitted for IDC 1) did NOT restore
+parity (frame 3 still 456 luma mismatches), so the difference is in the
+reference samples used for B prediction, not the B slice filter. Reverted;
+non-B `check.py` remains 13/13.
+
 Rate-control follow-up (2026-11-28 evening): the OBS path stayed on the legacy
 controller because `RateState` (a storage buffer) was never zero-initialized;
 Vulkan left `dupMode` undefined so the model latch never engaged. Fixed by
