@@ -104,6 +104,14 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B-only filter-off probe (2026-11-29): signalling IDC=1 for B slices and
+skipping B deblock dispatch (with alpha/beta fields correctly omitted) gives
+per-frame luma mismatches 0/0/0/456/456/480 on the 320x180/6f fixture, versus
+0/0/0/470/456/480 with B filtering on. Global deblock-off gives 0/0/0/0/0/48.
+Therefore B3's own filter accounts for only ~14 pixels; the remaining ~456
+pixels are in P4's deblocked reconstruction, which B3 references as list0.
+Reverted; non-B check.py 13/13.
+
 B conformance probes (2026-11-29): `--ref 1` makes the B stream undecodable
 (DPB underflow), and `--subpel 0` still fails recon at frame 3 (240,73),
 decoder 102 / shader 101. Combined with list0/deblock probes, B3 divergence
