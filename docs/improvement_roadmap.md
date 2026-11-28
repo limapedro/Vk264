@@ -10,6 +10,14 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**CABAC context-init precedence bug found (2026-11-28):** GPU bin capture
+showed `cabacStates[3] = 2` after init although x264 gives 44 at QP30. Cause:
+GLSL parsed `(a*qp) >> 4 + b` as `(a*qp) >> (4+b)` (negative shift); x264 has
+`((a*qp)>>4)+b`. After adding explicit parentheses the captured state became
+44 and the flat-frame decode advanced from `MB 0 0` to `MB 1 0` (still
+`top block unavailable for requested intra mode`). Enable wiring reverted;
+default `check.py` 13/13.
+
 **CABAC failure localised to first MB type bin (2026-11-28):** an opt-in
 CABAC encode of a completely flat 320x180/2f grey frame (all I16 DC blocks)
 fails immediately with `left block unavailable for requested intra mode` at

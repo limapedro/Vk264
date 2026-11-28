@@ -27,7 +27,7 @@ void cabacInitContexts(int sliceIsI, int qp, int model) {
             a = cabaccabac_context_init_PB[2048 * model + 2 * j];
             b = cabaccabac_context_init_PB[2048 * model + 2 * j + 1];
         }
-        int state = clamp((a * qp) >> 4 + b, 1, 126);
+        int state = clamp(((a * qp) >> 4) + b, 1, 126); // x264: ((a*qp)>>4)+b
         cabacStates[cabacStateBase + j] = uint(min(state, 127 - state) * 2 + (state >> 6));
     }
 }
