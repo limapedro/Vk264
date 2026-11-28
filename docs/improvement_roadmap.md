@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**Second CABAC divergence found (2026-11-28):** GPU bin capture showed MB0
+emitting 22 bins including four CBP-luma bins (ctx 76) and one chroma-CBP bin
+(ctx 77), but x264 `encoder/cabac.c:966-971` skips `cabac_cbp_luma/chroma`
+for I16x16 (CBP is already in mb_type). Removing those bins for intra MBs is
+committed; the flat-frame stream still failed at MB 1, so a third divergence
+remains. Enable wiring stays gated off.
+
 **CABAC context-init precedence bug found (2026-11-28):** GPU bin capture
 showed `cabacStates[3] = 2` after init although x264 gives 44 at QP30. Cause:
 GLSL parsed `(a*qp) >> 4 + b` as `(a*qp) >> (4+b)` (negative shift); x264 has

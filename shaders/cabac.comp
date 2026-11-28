@@ -51,8 +51,12 @@ void main() {
             ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
             cabacMbHeaderP(int(ref), mv.x - predictor.x, mv.y - predictor.y);
         }
-        cabacCbpLuma(cbpLuma);
-        cabacCbpChroma(cbpChroma);
+        // x264 encoder/cabac.c:966-971: I16x16 carries CBP in mb_type;
+        // only inter macroblocks code separate cbp_luma/cbp_chroma bins.
+        if (!mbIntra) {
+            cabacCbpLuma(cbpLuma);
+            cabacCbpChroma(cbpChroma);
+        }
         for (int block = 0; block < 16; ++block)
             if ((cbpLuma & (1 << block)) != 0)
                 cabacResidualBlock(2, base + 16 * block, 16);
