@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**x264 bitstream bin-dump attempt (2026-11-28):** added
+`tools/dump_x264_bins.py` to decode x264's CABAC slice directly. The slice
+header parser now matches `trace_headers` exactly (`slice_qp_delta -3` at
+PPS init QP 26), but the Python arithmetic-decoder port is not yet faithful
+to FFmpeg's `ff_init_cabac_decoder` scaling, so its bin output is unusable.
+Still blocked on a byte-accurate x264 bin list for MB 1.
+
 **More x264 CABAC syntax order findings (2026-11-28):** x264
 `encoder/cabac.c:981` writes `cabac_qp_delta` BEFORE the residual blocks, and
 `cabac_block_residual_dc_cbf` writes a cbf bin (base ctx 85+2·top+left) before
