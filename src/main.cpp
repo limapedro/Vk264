@@ -591,19 +591,22 @@ int main(int argc, char** argv) try {
                 const bool last = d + 1u >= end;
                 const bool anchor = ((d - base) % 2u == 0u) || last;
                 if (anchor) {
-                    order.push_back({d, false, anchorCount, 2u * (d - base), 0u, 0u, 0u});
+                    order.push_back({d, false, anchorCount, 2u * d, 0u, 0u, 0u});
                     ++anchorCount;
                     anchorSlot = (anchorSlot + 1u) % slotCount;
                 } else {
                     // This B is displayed before the next anchor; that anchor
                     // is its L1 reference and has not been encoded at schedule
                     // build time, so its slot is the next one in the ring.
-                    // FFmpeg builds B list0 in decode order: the anchor just
-                    // encoded before this B is list0[0] (even though its POC
-                    // is greater).  The older anchor is list1[0].
+                    // H.264 B list0 is ordered by POC, so the older (past)
+                    // anchor is list0[0] and the just-encoded future anchor
+                    // is list1[0].
                     const std::uint32_t prevSlot = (anchorSlot + slotCount - 1u) % slotCount;
-                    order.push_back({d, true, anchorCount, 2u * (d - base),
-                                     anchorSlot, prevSlot, anchorSlot});
+                    // A non-reference B repeats the frame_num of the anchor
+                    // just decoded before it (the next anchor in display
+                    // order), which is anchorCount after that anchor's push.
+                    order.push_back({d, true, anchorCount, 2u * d,
+                                     prevSlot, anchorSlot, anchorSlot});
                 }
             }
         }

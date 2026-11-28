@@ -129,7 +129,7 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
     nal(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
     ue(first); ue(isB ? 6u : (intra ? 7u : 5u)); ue(0u);
     int numBits = pc.gop > 256u ? 16 : 8;
-    bits(isB ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    bits(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
     if (intra) ue((pc.frameIndex / pc.gop) & 1u);
     if (bEnabled()) bits(bPocLsb(), numBits); // POC type 0, after idr_pic_id
     if (intra) {
@@ -145,10 +145,8 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
         bits(0u, 2); // default reference order, sliding-window marking
     }
     se(frameQp() - 26);
-    uint filterIdc = bEnabled() && !intra ? 1u
-                   : (pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
-    ue(filterIdc);
-    if (filterIdc != 1u) { se(0); se(0); }
+    ue(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
+    if (pc.deblock != 0u) { se(0); se(0); }
 }
 
 const int zigzag[16] = int[16](0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15);

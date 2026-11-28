@@ -75,7 +75,7 @@ const uint mbIntraMode = 32u;
 // same numbering (common/predict.h:53-60, common/tables.c x264_mb_pred_mode16x16_fix).
 const uint mbIntraModeBits = 6u;
 
-bool idr() { return (pc.frameIndex % pc.gop) == 0u; }
+bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) == 0u; }
 // SHADER: IDR pictures use one entire-frame slice (gpu.cpp sets sliceCount=1)
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:

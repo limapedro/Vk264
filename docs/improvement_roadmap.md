@@ -104,6 +104,17 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B conformance FIXED (2026-11-29): the multi-GOP recon mismatch was caused by
+re-emitting an IDR at every GOP boundary. FFmpeg clears its DPB and resets
+frame_num on each IDR, while the B schedule kept a monotonic frame_num and
+POC — producing "Frame num gap" dummy references (or "Missing reference
+picture" when frame_num was reset to 0). B streams now emit a single IDR at
+frame 0; later GOP boundaries are ordinary P anchors with continuous
+frame_num and POC, and B list0/list1 follow POC order. Verified byte-exact
+recon on 320x180 6/12/13/30f, 640x360 12f, gop 5/6/8 and qp 30/40/51;
+`ffmpeg -err_detect explode` exit 0, pict_type I B P B P P. Non-B check.py
+13/13 and ctest 45/46 (only the known x264_cavlc_packet_parity failure).
+
 Pixel-level B probe (2026-11-29): at the mismatch coordinates (80..96, row 0)
 of the 320x180 fixture, encoder B3 samples equal encoder P4 samples, and
 FFmpeg B3 samples equal FFmpeg P4 samples. The divergence therefore originates

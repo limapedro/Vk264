@@ -70,7 +70,7 @@ void rawSliceHeader(uint first, bool intra, uint activeRefs) {
     bool isB = bFrame();
     rawUe(first); rawUe(isB ? 6u : (intra ? 7u : 5u)); rawUe(0u);
     int numBits = pc.gop > 256u ? 16 : 8;
-    rawEmit(isB ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    rawEmit(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
     if (intra) rawUe((pc.frameIndex / pc.gop) & 1u);
     if (bEnabled()) rawEmit(bPocLsb(), numBits);
     if (intra) {
@@ -85,10 +85,8 @@ void rawSliceHeader(uint first, bool intra, uint activeRefs) {
         rawEmit(0u, 2);
     }
     rawSe(frameQp() - 26);
-    uint filterIdc = bEnabled() && !intra ? 1u
-                   : (pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
-    rawUe(filterIdc);
-    if (filterIdc != 1u) { rawSe(0); rawSe(0); }
+    rawUe(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
+    if (pc.deblock != 0u) { rawSe(0); rawSe(0); }
 }
 
 void rawFinish() {

@@ -599,7 +599,12 @@ struct EncoderGpu::Impl {
             c.sliceCount = (c.mbHeight + c.sliceRows - 1u) / c.sliceRows;
             c.slotWords = pairedSlotWords(c);
         } else c.aq &= ~(1u << 17);
-        bool intra = !isB && c.frameIndex % c.gop == 0;
+        // B streams keep a single IDR at frame 0.  Further GOP boundaries are
+        // ordinary P anchors: repeated IDRs reset FFmpeg's frame_num/POC state
+        // while the B reference schedule assumes a continuous decode order.
+        bool bEnabled = (c.aq & (1u << 19)) != 0u;
+        bool intra = !isB && (bEnabled ? c.frameIndex == 0u
+                                       : c.frameIndex % c.gop == 0u);
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
         bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
@@ -687,11 +692,7 @@ struct EncoderGpu::Impl {
         bool mbFlags = paired || isB;
         dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
         if (mbFlags) barrier(compute, write, compute, read | write);
-        // With B pictures enabled, FFmpeg's list0 anchors are the just-decoded
-        // P pictures.  Skipping their in-loop filter (signalled per slice)
-        // makes the encoder and decoder share the same reference samples.
-        bool skipDeblock = isB || ((c.aq & (1u << 19)) != 0u && !intra);
-        if (!skipDeblock) dispatchDeblock(c);
+        dispatchDeblock(c);
         dispatch(MbEntropy, parallelSlices ? (mbCount + 31) / 32 : 0);
         if (parallelSlices) barrier(compute, write, compute, read | write);
         // All parallel sub-passes are timed as part of the Entropy stage.
