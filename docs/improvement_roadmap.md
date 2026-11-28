@@ -10,6 +10,18 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**x264-slow gap localised to chroma (2026-11-28):** 600f 1080p60 segment at
+matched rate (wx264 5974 kb/s, x264-slow 5985 kb/s), VMAF 94.822 vs 96.547.
+Per-plane PSNR at frame 600: wx264 Y 43.20 / U 44.73 / V 44.55, x264-slow
+Y 43.80 / U **50.30** / V **50.25**. The luma gap is only 0.6 dB; chroma is
+~5.6 dB behind. x264-slow signals `chroma_qp_index_offset=-2` (wx264 uses 0),
+but enabling that here breaks encoder/decoder chroma recon parity at QPs with
+certain qPC residues (a latent chroma-DC dequant bug); attempts with table and
+raw qPC mappings failed at qp 30-48. Reverted. B frames are not a fix: at
+fixed QP 26 they double bitrate (12638 vs 6485 kb/s). `--preset veryslow`
+saves 2% bits but loses 0.01 VMAF. CABAC (x264-slow) vs CAVLC (wx264) and the
+chroma QP/DC path are the remaining structural work.
+
 **Root cause found (2026-11-28):** the ABR controller let IDR QP drift to 37
 (initialQp 33), and I16x16 DC quantisation at that QP reconstructs dark flat
 16x16 blocks ~14 levels too dark (frame 241, source 37-38 -> coded 23-25).
