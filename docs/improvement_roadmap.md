@@ -104,6 +104,13 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+B reference-list probe (2026-11-29): switching B prediction from list0 to
+list1 moved the first recon mismatch to frame 1 (0,0), decoder 114 / shader
+56, i.e. badly wrong. Combined with the deblock probes, this confirms the
+decoder uses list0 (past anchor) for these B slices and the residual mismatch
+is in the exact deblocked reference samples / MVC derivation, not list order.
+Reverted; non-B check.py 13/13.
+
 B3 recon mismatch isolation (2026-11-29, feat/bframes-lookahead): with the
 320x180/6f fixture, disabling deblocking globally (`--deblock 0`) makes frames
 0-4 byte-exact and leaves only frame 5 with 48 luma mismatches, proving the
