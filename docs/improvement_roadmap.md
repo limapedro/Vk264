@@ -10,6 +10,15 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**CABAC coder proven byte-identical to x264 (2026-11-28):** compiled x264's
+`common/cabac.c` into a standalone target (`tools/cabac_ref`) with a minimal
+stub and generated tables, and ran the exact GPU-captured MB0/MB1 bins through
+both coders. Output matched byte-for-byte: `fd530c6fbe`, with identical
+post-MB0 context states (ctx3=66, ctx4=118, ctx6=115, ctx7=116, ctx9=106,
+ctx10=127, ctx105=109). So the arithmetic coder, context init and state
+transitions are correct; the remaining divergence is which bins our shader
+feeds for MB1 (binarization choice), not the coder.
+
 **CABAC boundary test (2026-11-28):** a single 16x16 flat frame (one I16 MB)
 with the opt-in CABAC path decodes cleanly (`-err_detect explode` exit 0),
 while a 320x180 flat frame fails at MB 1 0. So MB0 syntax, context init and

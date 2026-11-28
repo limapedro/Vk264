@@ -104,6 +104,7 @@ for name, count in residual_tables:
         "x264_significant_coeff_flag_offset", "x264_last_coeff_flag_offset") else flat1(name, count)
     out.append(emit_array(name.replace("x264_", "cabac"), "int", values))
 
+context_values = {}
 for name, count in context_tables:
     # context_init_I is [1024][2]; PB is [3][1024][2] — flatten all pairs.
     m = re.search(r"const\s+int8_t\s+" + re.escape(name) + r"\s*\[[^\]]*\](?:\[[^\]]*\])*\s*=\s*\{(.*?)\n\};",
@@ -115,6 +116,7 @@ for name, count in context_tables:
         values += [0] * (count - len(values))
     if len(values) != count:
         raise SystemExit(f"{name}: expected {count} values, got {len(values)}")
+    context_values[name] = values
     out.append(emit_array(name.replace("x264_", "cabac"), "int", values))
 OUT.write_text("\n\n".join(out) + "\n", encoding="utf-8")
 
@@ -131,6 +133,9 @@ cout = [
     "static const unsigned short cabacEntropyC[128] = {" +
     ",".join(str(v) for v in entropy) + "};",
 ]
+for name, values in context_values.items():
+    cout.append("static const int " + name.replace("x264_", "cabac") + "C[" +
+                str(len(values)) + "] = {" + ",".join(str(v) for v in values) + "};")
 CHEAD.write_text("\n".join(cout) + "\n", encoding="utf-8")
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes) and {CHEAD}")
 print(f"range_lps={len(range_lps)} transition={len(transition)} "
