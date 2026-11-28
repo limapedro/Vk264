@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**Our-stream bin dump (2026-11-28):** `tools/dump_our_bins.py` adapted the
+FFmpeg-accurate decoder to our header (POC type 2, 8-bit frame_num,
+idr_pic_id, `slice_qp_delta=4`) and decoded our opt-in CABAC stream. Decoded
+MB0 bins still disagree with the shader's intended bins (ctx6=1 vs 0,
+cbf=1 vs 0), so either residual decisions or byte placement diverge; no fix
+established. Encoder untouched, `check.py` 13/13.
+
 **x264 bitstream bin-dump attempt (2026-11-28):** added
 `tools/dump_x264_bins.py` to decode x264's CABAC slice directly. The slice
 header parser now matches `trace_headers` exactly (`slice_qp_delta -3` at
