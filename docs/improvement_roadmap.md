@@ -104,6 +104,13 @@ levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
 and reconstruction-domain RD, which need a dual-reference ABI, host DPB
 reorder, and relaxing the 100 fps gate.
 
+Pixel-level B probe (2026-11-29): at the mismatch coordinates (80..96, row 0)
+of the 320x180 fixture, encoder B3 samples equal encoder P4 samples, and
+FFmpeg B3 samples equal FFmpeg P4 samples. The divergence therefore originates
+in P4's own prediction/reconstruction (P4_enc 170 vs P4_dec 172 at x=80), not
+in the B prediction path. Integer-only motion (`--subpel 0`) reduces the
+mismatch to 339/341/415 on frames 3/4/5 but does not reach parity.
+
 Anchors-unfiltered probe (2026-11-29): for B-enabled streams, skipping the
 in-loop filter on all non-IDR anchors (signalled per slice) reduces the B
 fixture's frame 3/4/5 luma mismatches from 470/456/480 to 313/313/313 while
