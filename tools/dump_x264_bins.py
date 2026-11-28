@@ -1,8 +1,10 @@
-"""Decode x264's CABAC slice and print (ctx, bin) pairs for the first MBs."""
+"""Decode x264's CABAC slice with FFmpeg's exact decoder scaling."""
 import re
 from pathlib import Path
 
 H = Path(r"E:\__PROJECTS__\Vk264\build\cabac_ref_tables.h").read_text()
+CABAC_BITS = 16
+MASK = (1 << CABAC_BITS) - 1
 
 
 def table(name):
@@ -10,19 +12,19 @@ def table(name):
     return [int(v.strip()) for v in m.group(1).split(",") if v.strip()]
 
 
-lps = table("x264_cabac_range_lps")
-trans = table("x264_cabac_transition")
-renorm = table("x264_cabac_renorm_shift")
-init_i = table("x264_cabac_context_init_I")
+LPS = table("x264_cabac_range_lps")
+TRANS = table("x264_cabac_transition")
+INIT_I = table("x264_cabac_context_init_I")
+
+QP = 23  # PPS init 26 + slice_qp_delta -3
 state = []
 for j in range(460):
-    a, b = init_i[2 * j], init_i[2 * j + 1]
-    s = max(1, min(126, ((a * 23) >> 4) + b))  # x264 flat encode used qP 23
+    a, b = INIT_I[2 * j], INIT_I[2 * j + 1]
+    s = max(1, min(126, ((a * QP) >> 4) + b))
     state.append((min(s, 127 - s) << 1) | (s >> 6))
 
 data = Path(r"E:\__PROJECTS__\Vk264\build\x264_flat.h264").read_bytes()
-nals = []
-i = 0
+nals, i = [], 0
 while i < len(data) - 3:
     if data[i:i + 4] == b"\x00\x00\x00\x01":
         nals.append(data[i + 4:]); i += 4
@@ -31,7 +33,6 @@ while i < len(data) - 3:
     else:
         i += 1
 start = next(n for n in nals if (n[0] & 31) == 5)
-print("NAL type", start[0] & 31, "first bytes", list(start[:12]))
 rbsp = bytearray()
 z = 0
 for b in start[1:]:
@@ -40,7 +41,6 @@ for b in start[1:]:
     rbsp.append(b)
     z = z + 1 if b == 0 else 0
 
-bitpos = 8  # skip NAL header byte already removed? start[0] removed, so bitpos=0
 bitpos = 0
 
 
@@ -65,90 +65,114 @@ def se():
     return (k + 1) // 2 if k & 1 else -(k // 2)
 
 
-print("first_mb", ue(), "slice_type", ue(), "pps_id", ue(), "frame_num", bits(4), "idr_pic_id", ue())
-print("dec_ref_marking", bits(2), "qp_delta", se(), "deblock_idc", ue())
+first = ue(); stype = ue(); pps = ue(); fn = bits(4); idr = ue()
+print("header:", "first_mb", first, "slice_type", stype, "pps_id", pps,
+      "frame_num", fn, "idr_pic_id", idr, "dec_ref", bits(2),
+      "qp_delta", se(), "deblock", ue())
 while bitpos % 8:
-    assert bits(1) == 1, f"alignment bit not 1 at {bitpos}"
+    assert bits(1) == 1
 p = bitpos >> 3
-low = (rbsp[p] << 8) | rbsp[p + 1]
-bitpos += 16
-cod_range = 0x01FE
 
 
-def get_bit():
-    global bitpos
-    b = (rbsp[bitpos >> 3] >> (7 - (bitpos & 7))) & 1
-    bitpos += 1
-    return b
+class Decoder:
+    def __init__(self, extra):
+        self.low = (rbsp[p] << 18) | (rbsp[p + 1] << 10) | (extra)
+        self.pos = p + (3 if extra else 2)
+        self.range = 0x01FE
+
+    def refill(self):
+        self.low += (rbsp[self.pos] << 9) + (rbsp[self.pos + 1] << 1)
+        self.low -= MASK + 1
+        self.pos += 2
+
+    def refill2(self):
+        x = self.low ^ (self.low - 1)
+        i = 7 - [0, 0, 1, 0, 2, 0, 1, 0, 3][0] if False else 0
+        # count trailing zeros of low, minus CABAC_BITS
+        v = self.low
+        i = 0
+        while v and (v & 1) == 0:
+            v >>= 1; i += 1
+        i -= CABAC_BITS
+        x = -(MASK + 1)
+        x += (rbsp[self.pos] << 9) + (rbsp[self.pos + 1] << 1)
+        self.low += x << i
+        self.pos += 2
+
+    def renorm(self):
+        shift = 0
+        while self.range < 0x100:
+            self.range <<= 1
+            self.low <<= 1
+            shift += 1
+        if shift and (self.low & MASK) == 0:
+            self.refill2()
+
+    def decision(self, ctx):
+        s = state[ctx]
+        lps = LPS[(s >> 1) * 4 + ((self.range >> 6) - 4)]
+        self.range -= lps
+        lps_mask = 1 if ((self.range << (CABAC_BITS + 1)) - self.low) < 0 else 0
+        if lps_mask:
+            self.low -= self.range << (CABAC_BITS + 1)
+            self.range = lps
+        s ^= lps_mask
+        state[ctx] = TRANS[s * 2 + (s & 1)]
+        self.renorm()
+        return s & 1
+
+    def terminal(self):
+        self.range -= 2
+        if self.low < (self.range << (CABAC_BITS + 1)):
+            shift = 0
+            while self.range < 0x100:
+                self.range <<= 1; self.low <<= 1; shift += 1
+            if shift and (self.low & MASK) == 0:
+                self.refill2()
+            return 0
+        return 1
+
+    def bypass(self):
+        self.low += self.low
+        if (self.low & MASK) == 0:
+            self.refill()
+        rng = self.range << (CABAC_BITS + 1)
+        if self.low < rng:
+            return 0
+        self.low -= rng
+        return 1
 
 
-def renorm():
-    global cod_range, low
-    while cod_range < 256:
-        cod_range <<= 1
-        low = ((low << 1) | get_bit()) & 0xFFFFFFFF
-
-
-def decision(ctx):
-    global cod_range, low
-    s = state[ctx]
-    rl = lps[(s >> 1) * 4 + ((cod_range >> 6) - 4)]
-    cod_range -= rl
-    if low < cod_range:
-        b = s & 1
-        state[ctx] = trans[s * 2 + b]
-        renorm()
-    else:
-        low -= cod_range
-        b = 1 - (s & 1)
-        cod_range = rl
-        state[ctx] = trans[s * 2 + b]
-        renorm()
-    return b
-
-
-def terminal():
-    global cod_range, low
-    cod_range -= 2
-    if low >= cod_range:
-        low -= cod_range
-        b = 1
-    else:
-        b = 0
-    renorm()
-    return b
-
-
-def bypass():
-    global low
-    low = ((low << 1) | get_bit()) & 0xFFFFFFFF
-
-
-log = []
-for mb in range(2):
-    log.append((777, mb))
-    ctx0 = 3 + (1 if mb else 0) + 0
-    log.append((ctx0, decision(ctx0)))
-    log.append((-1, terminal()))
-    log.append((6, decision(6)))
-    log.append((7, decision(7)))
-    m = (decision(9) << 1) | decision(10)
-    log.append(("pred", m))
-    # qp_delta: unary bins at ctx60
-    dq = 0
-    while decision(60):
-        dq += 1
-    log.append(("qpdelta", dq))
-    # luma DC cbf bin
-    cbf_ctx = 85 + 2 * (1 if mb < 20 else 0) + (0 if mb % 20 else 1)
-    cbf = decision(cbf_ctx)
-    log.append((cbf_ctx, cbf))
-    if cbf:
+def dump(extra):
+    global state
+    state = []
+    for j in range(460):
+        a, b = INIT_I[2 * j], INIT_I[2 * j + 1]
+        s = max(1, min(126, ((a * QP) >> 4) + b))
+        state.append((min(s, 127 - s) << 1) | (s >> 6))
+    d = Decoder(extra)
+    log = []
+    for mb in range(2):
+        log.append(("MB", mb))
+        ctx0 = 3 + (1 if mb else 0)
+        log.append((ctx0, d.decision(ctx0)))
+        log.append(("terminal", d.terminal()))
+        log.append((6, d.decision(6)))
+        log.append((7, d.decision(7)))
+        m = (d.decision(9) << 1) | d.decision(10)
+        log.append(("pred", m))
+        dq = 0
+        while d.decision(60):
+            dq += 1
+        log.append(("qpdelta", dq))
+        cbf_ctx = 85 + 2 * (1 if mb < 20 else 0) + (0 if mb % 20 else 1)
+        log.append((cbf_ctx, d.decision(cbf_ctx)))
         for k in range(16):
-            log.append((105 + k, decision(105 + k)))
-    else:
-        for k in range(16):
-            log.append((105 + k, decision(105 + k)))  # still printed for comparison
+            log.append((105 + k, d.decision(105 + k)))
+    return log
 
-for item in log:
-    print(item)
+
+for extra in ((1 << 9), (rbsp[p + 2] << 2) + 2):
+    print("=== init extra", extra, "===")
+    for item in dump(extra)[:40]:
+        print(item)
