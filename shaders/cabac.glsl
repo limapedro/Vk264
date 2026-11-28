@@ -186,8 +186,8 @@ void cabacCbpChroma(int cbp) {
 }
 
 // x264 encoder/cabac.c:35-69 and 381-391 for I16x16 in an I slice.
-void cabacMbHeaderI16(int predMode, int cbpLuma, int cbpChroma) {
-    cabacDecision(3, 1);
+void cabacMbHeaderI16(int ctx0, int predMode, int cbpLuma, int cbpChroma) {
+    cabacDecision(ctx0, 1);
     cabacTerminal();
     cabacDecision(6, cbpLuma != 0 ? 1 : 0);
     if (cbpChroma == 0) cabacDecision(7, 0);

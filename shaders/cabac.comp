@@ -5,6 +5,7 @@
 // independent so the workgroups still run in parallel.
 #include "layout.glsl"
 #include "bitstream.glsl"
+#include "parallel_entropy.glsl"
 #include "macroblock_syntax.glsl"
 
 layout(std430, binding = 15) buffer CabacStates { uint cabacStates[]; };
@@ -20,6 +21,12 @@ void main() {
     cabacStateBase = 460 * int(slot - 1u);
     cabacByteBase = 4096 * int(slot - 1u);
     cabacWriteIndex = 0;
+    uint meta = parallelMetaBase(slot);
+    uint rawBase = parallelRawBase(slot);
+    uint headerBits = scratchWords[meta + 2u];
+    uint byteStart = (headerBits + 7u) / 8u;
+    for (uint b = headerBits; b < byteStart * 8u; ++b)
+        scratchWords[rawBase + (b >> 5u)] |= 1u << (31u - (b & 31u));
     cabacInitContexts(idr() ? 1 : 0, frameQp(), 0);
     cabacInit();
 
@@ -43,7 +50,15 @@ void main() {
         int cbpChroma = chromaBits == 0 ? 0 : (chromaBits == 1 ? 1 : 2);
         if (mbIntra) {
             int predMode = int((matches[5u * mb].mode >> mbIntraModeBits) & 3u);
-            cabacMbHeaderI16(predMode, cbpLuma, cbpChroma);
+            int ctx0 = 3;
+        if (mb % pc.mbWidth != 0u) ++ctx0;
+        if (mb >= pc.mbWidth) ++ctx0;
+        cabacMbHeaderI16(ctx0, predMode, cbpLuma, cbpChroma);
+            // x264 cabac_block_residual_dc_cbf: cbf bin before luma DC.
+            // First row: top unavailable (1), left cbp from MB0 (0 from MB1 on).
+            int cbfCtx = 88;
+            if (mb % pc.mbWidth != 0u) --cbfCtx;
+            cabacDecision(cbfCtx, 0);
             cabacResidualBlock(0, base + 384, 16);
         } else {
             uint ref = referenceIndex(mb);
@@ -57,6 +72,8 @@ void main() {
             cabacCbpLuma(cbpLuma);
             cabacCbpChroma(cbpChroma);
         }
+        // x264 encoder/cabac.c:981: qp_delta precedes the residual blocks.
+        cabacDecision(60, 0);
         for (int block = 0; block < 16; ++block)
             if ((cbpLuma & (1 << block)) != 0)
                 cabacResidualBlock(2, base + 16 * block, 16);
@@ -69,5 +86,11 @@ void main() {
                 cabacResidualBlock(4, base + 16 * block, 16);
     }
     cabacFlush(int(pc.frameIndex));
-    slices[slot].x = uint(cabacWriteIndex);
+    for (int i = 0; i < cabacWriteIndex; ++i) {
+        uint dst = rawBase + ((byteStart + uint(i)) >> 2u);
+        uint shift = 24u - 8u * ((byteStart + uint(i)) & 3u);
+        scratchWords[dst] |= uint(cabacReadByte(i)) << shift;
+    }
+    scratchWords[meta + 3u] = byteStart + uint(cabacWriteIndex);
+    slices[slot].x = scratchWords[meta + 3u];
 }

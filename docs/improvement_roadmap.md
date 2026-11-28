@@ -10,6 +10,14 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**More x264 CABAC syntax order findings (2026-11-28):** x264
+`encoder/cabac.c:981` writes `cabac_qp_delta` BEFORE the residual blocks, and
+`cabac_block_residual_dc_cbf` writes a cbf bin (base ctx 85+2·top+left) before
+the luma-DC significance map. Both were missing/misordered in our shader and
+are now corrected, together with the I16 ctx0 neighbour context. The opt-in
+flat-frame stream still fails at MB 1 0, so further per-bin divergence remains;
+enable wiring stays gated off.
+
 **CABAC coder proven byte-identical to x264 (2026-11-28):** compiled x264's
 `common/cabac.c` into a standalone target (`tools/cabac_ref`) with a minimal
 stub and generated tables, and ran the exact GPU-captured MB0/MB1 bins through
