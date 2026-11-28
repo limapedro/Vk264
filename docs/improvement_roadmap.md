@@ -10,6 +10,17 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**CABAC wiring attempt (2026-11-28):** attempted an opt-in native CABAC path
+(PPS `entropy_coding_mode_flag=1`, `cabac_init_idc` in slice header,
+`cabac.comp` dispatch, CABAC bytes appended into the parallel RBSP slot,
+`slice_offsets` CABAC branch). FFmpeg trace_headers confirmed two header
+rules: `cabac_init_idc` is parsed immediately **before** `slice_qp_delta`
+(after ref_pic_list_modification / dec_ref_pic_marking), not after the
+deblocking fields; after correcting that, the stream still failed with
+`top block unavailable for requested intra mode -1` on MB 1 0 — the I16
+header/residual binarization is not yet conformant. Reverted the enable
+wiring so the shipping CAVLC path stays valid; `check.py` 13/13 restored.
+
 **More ruled-out levers (2026-11-28):** fixed-QP 26 on the reference segment:
 `--p-slice-rows 1` 7281 kb/s (references/deblock forced), rows 2 6594, rows 4
 6485 — multi-slice headers cost only ~100 kb/s. `--partitions 1` (8x8 inter)
