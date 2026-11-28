@@ -30,7 +30,7 @@ constexpr auto deviceMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 constexpr auto transferSrc = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 constexpr auto transferDst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-constexpr std::uint32_t bindings = 15; // binding 14 = BAux (B-picture side channel)
+constexpr std::uint32_t bindings = 17; // 14 = BAux, 15/16 = CABAC state/byte buffers
 
 struct Buffer {
     VkBuffer handle{};
@@ -88,7 +88,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -96,7 +96,8 @@ struct EncoderGpu::Impl {
     VkQueryPool timestamps{};
 
     enum Resource { Upload, Source, Recon, Coefficients, Slices, Records, Output, Rate, Tables,
-                    Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux, ReadRecon, ResourceCount };
+                    Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux, CabacStates, CabacBytes,
+                    ReadRecon, ResourceCount };
     std::array<Buffer, ResourceCount> buffers{};
 #ifdef WX_RING
     static constexpr unsigned ringSlots = 3;
@@ -341,6 +342,11 @@ struct EncoderGpu::Impl {
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
         createBuffer(Bodies, paired ? mbCount * macroblockSlotWords * 4 : 4, storage, deviceMemory);
+        // CABAC work areas: one 460-context state block and one 4 KB byte
+        // block per slice.  Groundwork only — dispatch stays gated off until
+        // the NAL assembly path is converted to CABAC.
+        createBuffer(CabacStates, 4ull * 460u * (c.sliceCount + 1u), storage | transferDst, deviceMemory);
+        createBuffer(CabacBytes, 4ull * 4096u * (c.sliceCount + 1u), storage, deviceMemory);
         if (readRecon) createBuffer(ReadRecon, frameBytes, transferDst, hostMemory);
         std::memset(buffers[Upload].mapped, 0, static_cast<std::size_t>(sourceSize));
         std::memset(buffers[Rate].mapped, 0, 9 * sizeof(std::int32_t));
@@ -387,6 +393,7 @@ struct EncoderGpu::Impl {
             pipelines[i] = makePipeline(shaderNames[i]);
         }
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
+        cabac = makePipeline("cabac"); // compiled but not dispatched yet
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");
@@ -438,7 +445,7 @@ struct EncoderGpu::Impl {
 
     void updateDescriptors(unsigned index) {
         const Resource order[] = {Source, Recon, Recon, Coefficients, Slices, Records, Output, Rate, Tables,
-                                  Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux};
+                                  Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux, CabacStates, CabacBytes};
 #ifdef WX_RING
         const unsigned slots = referenceSlots;
         const unsigned slot = ringActive ? index % slots : index;
