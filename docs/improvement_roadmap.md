@@ -1,4 +1,25 @@
-# Vk264 improvement roadmap — ranked by effort vs expected VMAF gain
+# Vk264 improvement roadmap
+
+## Reference artifact — user-reported quality failure (2026-11-28)
+
+Source clip: `C:\Users\multi\Videos\2026-11-28 05-56-44.mp4`
+(1920x1080, 60 fps, 2404 frames, 40.07 s). Re-encoded by wx264 at a 6000
+kbit/s target to `C:\Users\multi\Videos\2026-11-28 05-56-44-vk264-6000.mp4`
+(6041 kb/s measured). User feedback: visible block separation, colour
+distortion and an extreme low-bitrate look; "x264 superfast might look better".
+This clip is the reference for all further quality work. Rate accuracy alone
+is not a passing result — visual parity at matched bitrate is the goal.
+
+**Root cause found (2026-11-28):** the ABR controller let IDR QP drift to 37
+(initialQp 33), and I16x16 DC quantisation at that QP reconstructs dark flat
+16x16 blocks ~14 levels too dark (frame 241, source 37-38 -> coded 23-25).
+Fixed QP 26 reconstructs the same frame at 45.9 dB vs 35.3 dB. Capping IDR QP
+at `initialQp - 6` in both the duplicate-cadence model and the legacy
+controller raises that frame to 44.1 dB. 600-frame 1080p60 A/B at ~5.86 Mb/s:
+VMAF 94.144 -> **94.733**, worst frame 85.33 -> 87.71; x264-superfast scored
+94.978 at 6.10 Mb/s. Non-B check.py 13/13, ctest 45/46, B recon parity pass,
+25 fps ABR 6285 kb/s @6000. CABAC remains a separate ~5% efficiency gap
+(x264-superfast uses CABAC, wx264 CAVLC). — ranked by effort vs expected VMAF gain
 
 Status: HEAD `0451b2d` plus the local rate-control/artifact fixes described in
 section 1a. This document is the single source of truth for what

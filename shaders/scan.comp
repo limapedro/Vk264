@@ -116,6 +116,10 @@ void main() {
         // left hard content at 10+ Mb/s.  Per-frame step and the still guard
         // below keep the trajectory smooth; only the upper bound is widened.
         newQp = clamp(newQp, max(floorQp, anchor - 2), min(51, anchor + 8));
+        // Intra16x16 DC quantisation is coarse for dark flat pictures: at QP
+        // 37 whole blocks reconstruct ~14 levels too dark. Keep IDRs near the
+        // rate-derived anchor; P frames repay the difference.
+        if (intra) newQp = min(newQp, int(pc.initialQp) - 6);
 
         // Feed actual encoded size back as QP-independent complexity.  Still
         // pictures teach only cplxStill, never the moving-picture tracker;
@@ -176,6 +180,11 @@ void main() {
     int maxStep = intraBudget ? 4 : 2;
     int step = clamp(int(round((intraBudget ? 5.0 : 3.0) * log2(rateRatio))), -maxStep, maxStep);
     int offset = clamp(qp + step, pc.fps >= 50u ? 18 : 0, 51) - int(pc.initialQp);
+    // IDRs carry every macroblock's DC prediction; at high QP the 16-coefficient
+    // I16 DC quantisation leaves dark flat regions 10+ levels too dark.  Keep
+    // the IDR at or below the rate-derived start QP and let P frames repay the
+    // small extra spend instead.
+    if (intraBudget) offset = min(offset, -6);
     if (intraBudget) rc.idrQpOffset = offset;
     else rc.interQpOffset = offset;
 }
