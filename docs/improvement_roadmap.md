@@ -10,6 +10,13 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**CABAC failure localised to first MB type bin (2026-11-28):** an opt-in
+CABAC encode of a completely flat 320x180/2f grey frame (all I16 DC blocks)
+fails immediately with `left block unavailable for requested intra mode` at
+MB 0 0. Since flat frames have no residual and no motion, the divergence is
+in the I16 `mb_type` bin/context state itself, not residual coding. Reverted
+the enable wiring again; `check.py` 13/13.
+
 **CABAC wiring attempt (2026-11-28):** attempted an opt-in native CABAC path
 (PPS `entropy_coding_mode_flag=1`, `cabac_init_idc` in slice header,
 `cabac.comp` dispatch, CABAC bytes appended into the parallel RBSP slot,
