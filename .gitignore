@@ -2,3 +2,5 @@
 /results/
 /dist/
 __pycache__/
+*.obj
+cabac_parity.exe

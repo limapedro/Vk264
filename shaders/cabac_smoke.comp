@@ -6,7 +6,11 @@ layout(std430, binding = 1) buffer Bytes { uint cabacBytes[]; };
 layout(push_constant) uniform Params { uint cabacFrameIndex; } params;
 layout(local_size_x = 1) in;
 
+int cabacCoeffAt(int address);
+
 #include "cabac.glsl"
+
+int cabacCoeffAt(int address) { return address == 3 ? 2 : 0; }
 
 void main() {
     if (gl_GlobalInvocationID.x != 0u) return;
@@ -17,5 +21,7 @@ void main() {
     cabacBypass(1);
     cabacUeBypass(0, 3);
     cabacTerminal();
+    cabacResidualBlock(1, 0, 16);
+    cabacMbHeaderP(0, 2, -1);
     cabacFlush(int(params.cabacFrameIndex));
 }

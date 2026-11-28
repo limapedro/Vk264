@@ -5,7 +5,14 @@
 // and a uint uniform/constant `cabacFrameIndex` for the flush pattern.
 #include "cabac_tables.glsl"
 
+// The including shader supplies coefficient access:
+//   int cabacCoeffAt(int address);  // 4-byte word index into the coefficient buffer
 int cabacLow, cabacRange, cabacQueue, cabacOutstanding, cabacWriteIndex;
+
+const int cabacLevel1Ctx[8] = int[8](1,2,3,4,0,0,0,0);
+const int cabacLevelGt1Ctx[8] = int[8](5,5,5,5,6,7,8,9);
+const int cabacLevelTransition0[8] = int[8](1,2,3,3,4,5,6,7);
+const int cabacLevelTransition1[8] = int[8](4,4,4,4,5,6,7,7);
 
 void cabacInit() {
     cabacLow = 0;
@@ -96,6 +103,82 @@ void cabacUeBypass(int expBits, int value) {
         cabacQueue += i;
         cabacPutByte();
         i = 8;
+    }
+}
+
+// CABAC residual block (x264 encoder/cabac.c:665-748). `cat` is the
+// x264 DCT category (0 luma DC, 1 luma AC, 2 luma 4x4, 3 chroma DC,
+// 4 chroma AC); `base` addresses the first coefficient.
+void cabacResidualBlock(int cat, int base, int count) {
+    int ctxSig = cabacsignificant_coeff_flag_offset[cat];
+    int ctxLast = cabaclast_coeff_flag_offset[cat];
+    int ctxLevel = cabaccoeff_abs_level_m1_offset[cat];
+    int countM1 = cabaccount_cat_m1[cat];
+    int last = -1;
+    for (int i = 0; i < count; ++i)
+        if (cabacCoeffAt(base + i) != 0) last = i;
+    int coeffs[64];
+    int coeffIdx = -1, node = 0;
+    for (int i = 0; i <= countM1; ++i) {
+        int value = i < count ? cabacCoeffAt(base + i) : 0;
+        if (value != 0) {
+            coeffs[++coeffIdx] = value;
+            cabacDecision(ctxSig + i, 1);
+            if (i == last) { cabacDecision(ctxLast + i, 1); break; }
+            cabacDecision(ctxLast + i, 0);
+        } else {
+            cabacDecision(ctxSig + i, 0);
+        }
+    }
+    for (int i = coeffIdx; i >= 0; --i) {
+        int value = coeffs[i];
+        int magnitude = abs(value);
+        int ctx = cabacLevel1Ctx[node] + ctxLevel;
+        if (magnitude > 1) {
+            cabacDecision(ctx, 1);
+            ctx = cabacLevelGt1Ctx[node] + ctxLevel;
+            for (int k = min(magnitude, 15) - 2; k > 0; --k) cabacDecision(ctx, 1);
+            if (magnitude < 15) cabacDecision(ctx, 0);
+            else cabacUeBypass(0, magnitude - 15);
+            node = cabacLevelTransition1[node];
+        } else {
+            cabacDecision(ctx, 0);
+            node = cabacLevelTransition0[node];
+        }
+        cabacBypass(value < 0 ? 1 : 0);
+    }
+}
+
+// P_L0_16x16 macroblock header (x264 encoder/cabac.c:435-447).
+// `ref` is ref_idx_l0, mvdX/mvdY are the motion-vector differences.
+void cabacMbHeaderP(int ref, int mvdX, int mvdY) {
+    cabacDecision(14, 0);
+    cabacDecision(15, 0);
+    cabacDecision(16, 0);
+    if (ref > 0) {
+        // cabac_ref_internal with no available neighbours: ctx starts at 0.
+        int refCtx = 0;
+        for (int i = 0; i < ref; ++i) {
+            cabacDecision(54 + refCtx, 1);
+            refCtx = (refCtx >> 2) + 4;
+        }
+        cabacDecision(54 + refCtx, 0);
+    }
+    // cabac_mvd with zero neighbouring MVD sums (ctx 0 for both components).
+    const int ctxes[8] = int[8](3,4,5,6,6,6,6,6);
+    int mvds[2] = int[2](mvdX, mvdY);
+    for (int c = 0; c < 2; ++c) {
+        int absMvd = abs(mvds[c]);
+        if (absMvd == 0) { cabacDecision(40 + c * 7, 0); continue; }
+        cabacDecision(40 + c * 7, 1);
+        if (absMvd < 9) {
+            for (int i = 1; i < absMvd; ++i) cabacDecision(40 + c * 7 + ctxes[i - 1], 1);
+            cabacDecision(40 + c * 7 + ctxes[absMvd - 1], 0);
+        } else {
+            for (int i = 1; i < 9; ++i) cabacDecision(40 + c * 7 + ctxes[i - 1], 1);
+            cabacUeBypass(3, absMvd - 9);
+        }
+        cabacBypass(mvds[c] < 0 ? 1 : 0);
     }
 }
 

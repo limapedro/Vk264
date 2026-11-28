@@ -14,23 +14,38 @@ OUT = ROOT / "shaders" / "cabac_tables.glsl"
 text = SRC.read_text(encoding="utf-8")
 
 
+def parse_values(chunk):
+    out = []
+    for token in re.findall(r"\d+\s*[+-]\s*\d+|\d+", chunk):
+        parts = re.split(r"\s*([+-])\s*", token)
+        value = int(parts[0])
+        for op, operand in zip(parts[1::2], parts[2::2]):
+            value = value + int(operand) if op == "+" else value - int(operand)
+        out.append(value)
+    return out
+
+
 def flatten(name, count):
     m = re.search(r"const\s+\w+\s+" + re.escape(name) + r"\s*\[[^\]]*\]\[[^\]]*\]\s*=\s*\{(.*?)\n\};",
                   text, re.S)
     if not m:
         raise SystemExit(f"cannot find {name}")
-    values = [int(v) for v in re.findall(r"-?\d+", m.group(1))]
+    values = parse_values(m.group(1))
+    if len(values) < count:
+        values += [0] * (count - len(values))
     if len(values) != count:
         raise SystemExit(f"{name}: expected {count} values, got {len(values)}")
     return values
 
 
 def flat1(name, count):
-    m = re.search(r"const\s+\w+\s+" + re.escape(name) + r"\s*\[[^\]]*\]\s*=\s*\{(.*?)\n\};",
+    m = re.search(r"const\s+\w+\s+" + re.escape(name) + r"\s*\[[^\]]*\]\s*=\s*\{([^}]*)\}",
                   text, re.S)
     if not m:
         raise SystemExit(f"cannot find {name}")
-    values = [int(v) for v in re.findall(r"-?\d+", m.group(1))]
+    values = parse_values(m.group(1))
+    if len(values) < count:
+        values += [0] * (count - len(values))
     if len(values) != count:
         raise SystemExit(f"{name}: expected {count} values, got {len(values)}")
     return values
@@ -57,6 +72,13 @@ def entropy_table():
     return values
 
 
+residual_tables = [
+    ("x264_significant_coeff_flag_offset", 2 * 16),
+    ("x264_last_coeff_flag_offset", 2 * 16),
+    ("x264_coeff_abs_level_m1_offset", 16),
+    ("x264_count_cat_m1", 14),
+]
+
 range_lps = flatten("x264_cabac_range_lps", 256)
 transition = flatten("x264_cabac_transition", 256)
 renorm_shift = flat1("x264_cabac_renorm_shift", 64)
@@ -70,6 +92,10 @@ out = [
     emit_array("cabacRenormShift", "int", renorm_shift),
     emit_array("cabacEntropy", "int", entropy),
 ]
+for name, count in residual_tables:
+    values = flatten(name, count) if name in (
+        "x264_significant_coeff_flag_offset", "x264_last_coeff_flag_offset") else flat1(name, count)
+    out.append(emit_array(name.replace("x264_", "cabac"), "int", values))
 OUT.write_text("\n\n".join(out) + "\n", encoding="utf-8")
 
 CHEAD = ROOT / "build" / "cabac_tables.h"
