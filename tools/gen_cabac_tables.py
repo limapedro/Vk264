@@ -15,14 +15,16 @@ text = SRC.read_text(encoding="utf-8")
 
 
 def parse_values(chunk):
-    out = []
-    for token in re.findall(r"\d+\s*[+-]\s*\d+|\d+", chunk):
-        parts = re.split(r"\s*([+-])\s*", token)
-        value = int(parts[0])
-        for op, operand in zip(parts[1::2], parts[2::2]):
-            value = value + int(operand) if op == "+" else value - int(operand)
-        out.append(value)
-    return out
+    chunk = re.sub(r"/\*.*?\*/", "", chunk, flags=re.S)
+    # Each C initialiser entry may be an expression such as "105+15"; summing
+    # its signed tokens reproduces the value (120). Split on commas first so
+    # expression operands are not counted as separate table entries.
+    values = []
+    for entry in chunk.split(","):
+        tokens = re.findall(r"[+-]?\d+", entry)
+        if tokens:
+            values.append(sum(int(v) for v in tokens))
+    return values
 
 
 def flatten(name, count):
@@ -72,6 +74,11 @@ def entropy_table():
     return values
 
 
+context_tables = [
+    ("x264_cabac_context_init_I", 2048),
+    ("x264_cabac_context_init_PB", 3 * 2048),
+]
+
 residual_tables = [
     ("x264_significant_coeff_flag_offset", 2 * 16),
     ("x264_last_coeff_flag_offset", 2 * 16),
@@ -95,6 +102,19 @@ out = [
 for name, count in residual_tables:
     values = flatten(name, count) if name in (
         "x264_significant_coeff_flag_offset", "x264_last_coeff_flag_offset") else flat1(name, count)
+    out.append(emit_array(name.replace("x264_", "cabac"), "int", values))
+
+for name, count in context_tables:
+    # context_init_I is [1024][2]; PB is [3][1024][2] — flatten all pairs.
+    m = re.search(r"const\s+int8_t\s+" + re.escape(name) + r"\s*\[[^\]]*\](?:\[[^\]]*\])*\s*=\s*\{(.*?)\n\};",
+                  text, re.S)
+    if not m:
+        raise SystemExit(f"cannot find {name}")
+    values = parse_values(m.group(1))
+    if len(values) < count:
+        values += [0] * (count - len(values))
+    if len(values) != count:
+        raise SystemExit(f"{name}: expected {count} values, got {len(values)}")
     out.append(emit_array(name.replace("x264_", "cabac"), "int", values))
 OUT.write_text("\n\n".join(out) + "\n", encoding="utf-8")
 

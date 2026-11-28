@@ -17,6 +17,7 @@ void main() {
     cabacWriteIndex = 0;
     cabacInit();
     for (int i = 0; i < 1024; ++i) cabacStates[i] = 64u;
+    cabacInitContexts(0, 28, 0);
     for (int i = 0; i < 8; ++i) cabacDecision(i, i & 1);
     cabacBypass(1);
     cabacUeBypass(0, 3);

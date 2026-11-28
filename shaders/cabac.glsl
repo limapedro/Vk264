@@ -14,6 +14,23 @@ const int cabacLevelGt1Ctx[8] = int[8](5,5,5,5,6,7,8,9);
 const int cabacLevelTransition0[8] = int[8](1,2,3,3,4,5,6,7);
 const int cabacLevelTransition1[8] = int[8](4,4,4,4,5,6,7,7);
 
+// x264 common/cabac.c:32-51.  Initialise the 460 contexts used by 4:2:0
+// slices from the slice type, QP and cabac_init_idc (P/B model).
+void cabacInitContexts(int sliceIsI, int qp, int model) {
+    for (int j = 0; j < 460; ++j) {
+        int a, b;
+        if (sliceIsI != 0) {
+            a = cabaccabac_context_init_I[2 * j];
+            b = cabaccabac_context_init_I[2 * j + 1];
+        } else {
+            a = cabaccabac_context_init_PB[2048 * model + 2 * j];
+            b = cabaccabac_context_init_PB[2048 * model + 2 * j + 1];
+        }
+        int state = clamp((a * qp) >> 4 + b, 1, 126);
+        cabacStates[j] = uint(min(state, 127 - state) * 2 + (state >> 6));
+    }
+}
+
 void cabacInit() {
     cabacLow = 0;
     cabacRange = 0x01FE;
