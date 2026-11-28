@@ -12,6 +12,7 @@ const uint parallelChunkBytes = 64u;
 const uint parallelFlagActive = 1u;
 const uint parallelFlagIntra = 2u;
 const uint parallelFlagOverflow = 4u;
+const uint parallelFlagB = 8u;
 
 // Must match Impl::parallelCapable in gpu.cpp: bodies are only allocated for
 // the two-row 16x16 mode.  Other modes keep the original inline entropy path.
@@ -66,11 +67,18 @@ void rawSe(int x) { rawUe(uint(x <= 0 ? -2 * x : 2 * x - 1)); }
 // Mirrors bitstream.glsl::sliceHeader without the start code / NAL header,
 // which the emulation-prevention pass emits separately.
 void rawSliceHeader(uint first, bool intra, uint activeRefs) {
-    rawUe(first); rawUe(intra ? 7u : 5u); rawUe(0u);
-    rawEmit(pc.frameIndex % pc.gop, pc.gop > 256u ? 16 : 8);
+    bool isB = bFrame();
+    rawUe(first); rawUe(isB ? 6u : (intra ? 7u : 5u)); rawUe(0u);
+    int numBits = pc.gop > 256u ? 16 : 8;
+    rawEmit(isB ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    if (intra) rawUe((pc.frameIndex / pc.gop) & 1u);
+    if (bEnabled()) rawEmit(bPocLsb(), numBits);
     if (intra) {
-        rawUe((pc.frameIndex / pc.gop) & 1u);
         rawEmit(0u, 2);
+    } else if (isB) {
+        rawEmit(1u, 1); // direct_spatial_mv_pred_flag
+        rawEmit(0u, 1); // num_ref_idx_active_override_flag
+        rawEmit(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
     } else {
         rawEmit(uint(activeRefs > 1u), 1);
         if (activeRefs > 1u) rawUe(activeRefs - 1u);

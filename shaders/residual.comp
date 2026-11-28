@@ -215,7 +215,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         uint matchIndex = matchBase + (!intra && partitioned ? uint(part + 1) : 0u);
         ivec2 mv = intra ? ivec2(0) : matches[matchIndex].mv;
         uint ref = intra ? 0u : referenceIndex(mb);
-        uint address = ref == 0u ? pc.previousWords : referenceOffset(ref);
+        // First B milestone: every B macroblock is B_L0_16x16 with a zero
+        // motion vector.  MVD syntax carries the negated predictor, so no
+        // collocated/direct-MV machinery or second half-pel bank is needed.
+        uint address = bFrame() ? bList0() : (ref == 0u ? pc.previousWords : referenceOffset(ref));
+        if (bFrame()) mv = ivec2(0);
         for (int y = 0; y < 4; ++y) {
             ivec4 residual;
             for (int x = 0; x < 4; ++x) {
@@ -360,7 +364,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         const int edgeThreshold = 16 * 96;
         if (edgeEnergy > edgeThreshold)
             skipCost += lambda * float(edgeEnergy - edgeThreshold) * 0.004;
-        skipMb = qp > 0 && skipCost <= interCost;
+        skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
         if (skipMb) matches[matchBase].mv = ivec2(0);
         matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned);
     }

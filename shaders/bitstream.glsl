@@ -74,14 +74,20 @@ void finishRbsp() {
 
 void prefix(bool intra) {
     nal(0x09u);
-    bits(intra ? 0u : 1u, 3);
+    bits(bFrame() ? 2u : (intra ? 0u : 1u), 3);
     finishRbsp();
     if (!intra) return;
 
     nal(0x67u);
     bits(100u, 8); bits(0u, 8); bits(pc.levelIdc, 8);
     ue(0u); ue(1u); ue(0u); ue(0u); bits(0u, 2); // 4:2:0 8-bit, default scaling
-    ue(pc.gop > 256u ? 12u : 4u); ue(2u); ue(pc.references); bits(0u, 1); // frame_num, POC type 2
+    uint l2 = pc.gop > 256u ? 12u : 4u;
+    if (bEnabled()) {
+        // B pictures require explicit POC: type 0, 16-bit LSB, num_ref >= 2.
+        ue(l2); ue(0u); ue(l2); ue(max(pc.references, 2u)); bits(0u, 1);
+    } else {
+        ue(l2); ue(2u); ue(pc.references); bits(0u, 1); // frame_num, POC type 2
+    }
     ue(pc.mbWidth - 1u); ue(pc.mbHeight - 1u);
     bits(1u, 1); bits(1u, 1); // progressive, direct_8x8_inference
     uint right = pc.mbWidth * 16u - pc.width, bottom = pc.mbHeight * 16u - pc.height;
@@ -99,7 +105,15 @@ void prefix(bool intra) {
     }
     bits(0u, 1); // chroma location absent
     bits(1u, 1); bits(pc.fpsDenominator, 32); bits(2u * pc.fpsNumerator, 32); bits(1u, 1); // fixed rate
-    bits(0u, 4); // HRD, pic_struct and bitstream restrictions absent
+    if (bEnabled()) {
+        bits(0u, 3); bits(1u, 1); // no HRD/pic_struct, bitstream_restriction present
+        bits(1u, 1); // motion_vectors_over_pic_boundaries_flag
+        ue(0u); ue(0u); ue(pc.levelIdc > 40u ? 16u : 8u); ue(pc.levelIdc > 40u ? 16u : 8u);
+        ue(1u); // max_num_reorder_frames = 1
+        ue(max(pc.references, 2u));
+    } else {
+        bits(0u, 4); // HRD, pic_struct and bitstream restrictions absent
+    }
     finishRbsp();
 
     nal(0x68u);
@@ -111,12 +125,20 @@ void prefix(bool intra) {
 }
 
 void sliceHeader(uint first, bool intra, uint activeRefs) {
-    nal(intra ? 0x65u : 0x41u);
-    ue(first); ue(intra ? 7u : 5u); ue(0u);
-    bits(pc.frameIndex % pc.gop, pc.gop > 256u ? 16 : 8);
+    bool isB = bFrame();
+    nal(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
+    ue(first); ue(isB ? 6u : (intra ? 7u : 5u)); ue(0u);
+    int numBits = pc.gop > 256u ? 16 : 8;
+    bits(isB ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    if (intra) ue((pc.frameIndex / pc.gop) & 1u);
+    if (bEnabled()) bits(bPocLsb(), numBits); // POC type 0, after idr_pic_id
     if (intra) {
-        ue((pc.frameIndex / pc.gop) & 1u);
         bits(0u, 2); // keep prior output, short-term reference
+    } else if (isB) {
+        bits(1u, 1); // direct_spatial_mv_pred_flag: spatial direct, no colocated DPB need
+        bits(0u, 1); // num_ref_idx_active_override_flag (PPS defaults: 1/list)
+        bits(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
+        // No dec_ref_pic_marking(): nal_ref_idc == 0.
     } else {
         bits(uint(activeRefs > 1u), 1);
         if (activeRefs > 1u) ue(activeRefs - 1u);

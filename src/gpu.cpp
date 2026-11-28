@@ -30,7 +30,7 @@ constexpr auto deviceMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 constexpr auto transferSrc = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 constexpr auto transferDst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-constexpr std::uint32_t bindings = 14;
+constexpr std::uint32_t bindings = 15; // binding 14 = BAux (B-picture side channel)
 
 struct Buffer {
     VkBuffer handle{};
@@ -85,6 +85,7 @@ struct EncoderGpu::Impl {
     std::vector<VkDescriptorSet> sets;
     VkDeviceSize frameBytes{}, referenceStride{};
     std::uint32_t referenceSlots{};
+    std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
     VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{};
@@ -95,7 +96,7 @@ struct EncoderGpu::Impl {
     VkQueryPool timestamps{};
 
     enum Resource { Upload, Source, Recon, Coefficients, Slices, Records, Output, Rate, Tables,
-                    Vectors, Filtered, QuarterLuma, Syntax, Bodies, ReadRecon, ResourceCount };
+                    Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux, ReadRecon, ResourceCount };
     std::array<Buffer, ResourceCount> buffers{};
 #ifdef WX_RING
     static constexpr unsigned ringSlots = 3;
@@ -246,7 +247,9 @@ struct EncoderGpu::Impl {
 #ifdef WX_RING
         // The ring shares scratch buffers across frames and reuses query storage,
         // so it is only safe for the plain, untimed, no-reconstruction path.
-        ringActive = !readRecon && !timestampsEnabled;
+        // B pictures use a shared scratch slot and a per-picture BAux config;
+        // the async ring cannot carry that yet.
+        ringActive = !readRecon && !timestampsEnabled && (c.aq & (1u << 19)) == 0u;
         RT("init: ringActive");
 #endif
         auto app = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
@@ -306,7 +309,9 @@ struct EncoderGpu::Impl {
         frameBytes = mbCount * 384;
         auto alignment = std::max<VkDeviceSize>(4, properties.limits.minStorageBufferOffsetAlignment);
         referenceStride = ((frameBytes + alignment - 1) / alignment) * alignment;
-        auto referenceBytes = referenceStride * (c.references + 1);
+        // +1 extra slot: non-reference B pictures write reconstruction to a
+        // scratch slot so they never overwrite an anchor reference.
+        auto referenceBytes = referenceStride * (c.references + 2);
         if (referenceBytes > properties.limits.maxStorageBufferRange)
             throw std::runtime_error("The requested reference pool exceeds this GPU's storage-buffer range");
         createBuffer(Recon, referenceBytes, storage | transferSrc, deviceMemory);
@@ -328,6 +333,8 @@ struct EncoderGpu::Impl {
         // cumulative shader state and Vulkan does not initialise memory.
         // Keep it host-visible so it can be cleared deterministically.
         createBuffer(Rate, 9 * sizeof(std::int32_t), storage, hostMemory);
+        // B side channel: 16 config words, host-written per picture.
+        createBuffer(BAux, 16 * sizeof(std::uint32_t), storage | transferDst, deviceMemory);
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
         createBuffer(Vectors, mbCount * 6 * 16, storage, deviceMemory);
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
@@ -353,8 +360,8 @@ struct EncoderGpu::Impl {
         pipeLayout.pushConstantRangeCount = 1;
         pipeLayout.pPushConstantRanges = &push;
         check(vkCreatePipelineLayout(device, &pipeLayout, nullptr, &pipelineLayout), "vkCreatePipelineLayout");
-        std::uint32_t slotCount = c.references + 1;
-        referenceSlots = slotCount;
+        std::uint32_t slotCount = c.references + 2; // anchors + B scratch
+        referenceSlots = c.references + 1;          // anchor ring only
         std::uint32_t setTotal = slotCount;
 #ifdef WX_RING
         if (ringActive) setTotal *= ringSlots;
@@ -431,7 +438,7 @@ struct EncoderGpu::Impl {
 
     void updateDescriptors(unsigned index) {
         const Resource order[] = {Source, Recon, Recon, Coefficients, Slices, Records, Output, Rate, Tables,
-                                  Vectors, Filtered, QuarterLuma, Syntax, Bodies};
+                                  Vectors, Filtered, QuarterLuma, Syntax, Bodies, BAux};
 #ifdef WX_RING
         const unsigned slots = referenceSlots;
         const unsigned slot = ringActive ? index % slots : index;
@@ -577,15 +584,17 @@ struct EncoderGpu::Impl {
         if (timestamps) vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, Residual + 1);
     }
 
-    EncodedFrame encode(FrameConfig c) {
+    EncodedFrame encode(FrameConfig c, const PictureInfo& pic = {}) {
         RT("encode: enter");
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
-        bool intra = c.frameIndex % c.gop == 0;
-        bool paired = !intra && c.sliceRows >= 2 && c.partitions == 0;
-        bool parallelSlices = parallelCapable && (paired || (intra && c.gop > 1u));
+        bool isB = pic.b;
+        if (isB) c.aq |= 1u << 17; else c.aq &= ~(1u << 17);
+        bool intra = !isB && c.frameIndex % c.gop == 0;
+        bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
+        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
         // keeps intra prediction within the slice boundary (H.264 8.3.1).
         if (intra && c.gop > 1u) {
@@ -623,11 +632,24 @@ struct EncoderGpu::Impl {
             vkCmdResetQueryPool(commands, timestamps, 0, StageCount + 1);
             vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 0);
         }
-        auto slotCount = c.references + 1;
-        auto slot = c.frameIndex % slotCount;
-        auto previousSlot = (slot + slotCount - 1) % slotCount;
+        auto slotCount = c.references + 2; // last slot is the B scratch slot
+        auto slot = isB ? slotCount - 1u : (anchorCounter++ % (c.references + 1u));
+        auto previousSlot = isB ? pic.list0Slot
+                                : (slot + c.references) % (c.references + 1u);
         c.referenceStrideWords = static_cast<std::uint32_t>(referenceStride / 4);
         c.previousWords = previousSlot * c.referenceStrideWords;
+        // BAux config: [0]=isB, [1]=list0 words, [2]=list1 words,
+        // [3]=frame_num, [4]=poc_lsb, [5]=col slot, [6]=dist scale.
+        std::array<std::uint32_t, 16> aux{};
+        aux[0] = isB ? 1u : 0u;
+        aux[1] = pic.list0Slot * c.referenceStrideWords;
+        aux[2] = pic.list1Slot * c.referenceStrideWords;
+        aux[3] = pic.frameNum;
+        aux[4] = pic.pocLsb;
+        aux[5] = pic.colSlot;
+        aux[6] = 128u;
+        vkCmdUpdateBuffer(commands, buffers[BAux].handle, 0, sizeof(aux), aux.data());
+        barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, read | write);
 #ifdef WX_RING
         auto setIndex = ringActive ? ringIndex * referenceSlots + slot : slot;
 #else
@@ -636,17 +658,17 @@ struct EncoderGpu::Impl {
         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &sets[setIndex], 0, nullptr);
         vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
         auto mbCount = c.mbWidth * c.mbHeight;
-        bool pyramid = !intra && c.motionRadius >= 4;
+        bool pyramid = !intra && !isB && c.motionRadius >= 4;
         dispatch(Pyramid, pyramid ? (c.mbWidth + 3) / 4 : 0, (c.mbHeight + 1) / 2);
-        bool filter = !intra && c.subpel && c.motionRadius;
+        bool filter = !intra && !isB && c.subpel && c.motionRadius;
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
-        dispatch(Motion, intra ? 0 : mbCount, c.partitions && c.motionRadius ? 5 : 1);
+        dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 5 : 1);
         barrier(compute, write, compute, read | write);
         bool spatial = pyramid && c.partitions == 0 && c.subpel;
         dispatch(Spatial, spatial ? mbCount : 0);
         if (spatial) barrier(compute, write, compute, read | write);
-        bool olderReferences = paired && c.references > 1 && c.frameIndex % c.gop > 1;
+        bool olderReferences = paired && !isB && c.references > 1 && c.frameIndex % c.gop > 1;
         dispatch(OlderReferences, olderReferences ? mbCount : 0);
         if (olderReferences) barrier(compute, write, compute, read | write);
         if (intra && c.gop > 1u) dispatchIdrWaves(c);
@@ -655,8 +677,9 @@ struct EncoderGpu::Impl {
         bool flatIntra = paired && c.flatIntra;
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
         if (flatIntra) barrier(compute, write, compute, read | write);
-        dispatch(MbFlags, paired ? c.sliceCount : 0);
-        if (paired) barrier(compute, write, compute, read | write);
+        bool mbFlags = paired || isB;
+        dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
+        if (mbFlags) barrier(compute, write, compute, read | write);
         dispatchDeblock(c);
         dispatch(MbEntropy, parallelSlices ? (mbCount + 31) / 32 : 0);
         if (parallelSlices) barrier(compute, write, compute, read | write);
@@ -780,6 +803,7 @@ void EncoderGpu::beginFrame(std::uint32_t frameIndex) {
 #endif
 }
 EncodedFrame EncoderGpu::encode(const FrameConfig& c) { return impl_->encode(c); }
+EncodedFrame EncoderGpu::encode(const FrameConfig& c, const PictureInfo& info) { return impl_->encode(c, info); }
 std::string EncoderGpu::deviceName() const { return impl_->properties.deviceName; }
 #ifdef WX_RING
 bool EncoderGpu::ringEnabled() const { return impl_->ringActive; }

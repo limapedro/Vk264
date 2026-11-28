@@ -18,8 +18,8 @@ void main() {
         uint ref = referenceIndex(mb);
         uint pattern = patterns(mb * mbCoefficients);
         bool intra = isIntraMb(mb);
-        bool isSkip = !intra && ref == 0u && pattern == 0u &&
-            all(equal(matches[mb * 5u].mv, pairedPredictor(mb, local, 0, true)));
+        bool isSkip = bFrame() || (!intra && ref == 0u && pattern == 0u &&
+            all(equal(matches[mb * 5u].mv, pairedPredictor(mb, local, 0, true))));
         mbSyntax[mb].x = pattern | (isSkip ? mbSkipFlag : 0u);
         if (aq) qpAt[local] = intra || pattern != 0u ? int(mbSyntax[mb].y) : -1;
         stats.x = max(stats.x, ref + 1u);

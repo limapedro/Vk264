@@ -75,7 +75,7 @@ void usage() {
  << "             [--twopass 1] (opt-in offline two-pass ABR; requires --bitrate)\n"
  << "             [--twopass-alpha X (0.3-1.0, default 1.0; lower varies QP but overshoots rate)]\n"
   << "             [--twopass-slope X] [--twopass-smooth N] [--twopass-idr-boost X] [--twopass-dither 0|1]\n"
-              << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--recon padded.yuv]\n"
+              << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--bframes 0|1] [--recon padded.yuv]\n"
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
@@ -98,6 +98,7 @@ int main(int argc, char** argv) try {
     if (argc < 7 || (argc - 7) % 2 != 0) { usage(); return 1; }
 
     Preset preset = defaultPreset;
+    std::uint32_t bFrames = 0;
     bool useVulkanPort = false;
     bool useCavlc = false;
     bool smoothAbr = false;
@@ -135,7 +136,7 @@ int main(int argc, char** argv) try {
         if (useVulkanPort && (option == "--preset" || option == "--search" || option == "--satd-candidates" ||
             option == "--ref" || option == "--subpel" || option == "--partitions" || option == "--deblock" ||
             option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
-            option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
+            option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
             option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
             option == "--twopass-dither"))
             throw std::runtime_error("The Vulkan port does not support " + std::string(option));
@@ -156,6 +157,7 @@ int main(int argc, char** argv) try {
         else if (option == "--subpel") config.subpel = number(argv[i + 1], 0, 1, "subpixel refinement flag");
         else if (option == "--partitions") config.partitions = number(argv[i + 1], 0, 1, "8x8 partition flag");
         else if (option == "--deblock") config.deblock = number(argv[i + 1], 0, 2, "deblocking mode");
+        else if (option == "--bframes") bFrames = number(argv[i + 1], 0, 1, "B frames between anchors");
         else if (option == "--flat-intra") config.flatIntra = number(argv[i + 1], 0, 1, "flat intra flag");
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
@@ -186,6 +188,7 @@ int main(int argc, char** argv) try {
         else if (option == "--recon") reconPath = argv[i + 1];
         else throw std::runtime_error("Unknown option " + std::string(option));
     }
+    if (bFrames) config.aq |= 1u << 19; // stream uses B pictures; also disables the async ring
     config.smoothAbr = smoothAbr ? 1u : 0u;
     if (twoPass && config.targetBits == 0u)
         throw std::runtime_error("--twopass requires --bitrate");
@@ -573,15 +576,57 @@ int main(int argc, char** argv) try {
     std::array<unsigned char, 256> thumbnail{}, previousThumbnail{};
     bool haveThumbnail = false;
     const std::uint32_t baseAq = config.aq;
-    for (config.frameIndex = 0; config.frameIndex < frameCount; ++config.frameIndex) {
+    // Encode schedule.  Without B frames this is plain display order and the
+    // existing bitstream is byte-identical.  With one B, each GOP is emitted
+    // I, P, B, P, B ... so the B can predict from its future anchor.
+    struct Pic { std::uint32_t display; bool b; std::uint32_t frameNum, poc, l0, l1, col; };
+    std::vector<Pic> order;
+    if (bFrames != 0u) {
+        const std::uint32_t slotCount = config.references + 1u;
+        std::uint32_t anchorCount = 0;
+        for (std::uint32_t base = 0; base < frameCount; base += config.gop) {
+            const std::uint32_t end = std::min(frameCount, base + config.gop);
+            for (std::uint32_t d = base; d < end; ++d) {
+                const bool last = d + 1u >= end;
+                const bool anchor = ((d - base) % 2u == 0u) || last;
+                if (anchor) {
+                    order.push_back({d, false, anchorCount, 2u * (d - base), 0u, 0u, 0u});
+                    anchorCount = (anchorCount + 1u) % slotCount;
+                } else {
+                    order.push_back({d, true, anchorCount, 2u * (d - base),
+                                     (anchorCount + slotCount - 1u) % slotCount,
+                                     anchorCount % slotCount, anchorCount % slotCount});
+                }
+            }
+        }
+        // Reorder to encode order: a B displayed before an anchor must wait
+        // for that anchor (its L1 reference) to be encoded first.
+        std::vector<Pic> encodeOrder;
+        for (std::size_t i = 0; i < order.size(); ++i)
+            if (!order[i].b) {
+                encodeOrder.push_back(order[i]);
+                if (i > 0u && order[i - 1u].b) encodeOrder.push_back(order[i - 1u]);
+            }
+        order = std::move(encodeOrder);
+    } else {
+        for (std::uint32_t d = 0; d < frameCount; ++d)
+            order.push_back({d, false, d % config.gop, 0u, 0u, 0u, 0u});
+    }
+    std::vector<std::vector<char>> reconByDisplay(bFrames ? frameCount : 0u);
+    std::uint32_t lastAnchorQp = config.initialQp;
+    for (const auto& pic : order) {
+        config.frameIndex = pic.display;
         auto start = Clock::now();
-        if (twoPass) {
-            // QP+1 on the wire: 0 is reserved for "no plan".
-            config.plannedQp = plannedQp[config.frameIndex] + 1u;
-            config.twoPass = 1u;
+        FrameConfig frameConfig = config;
+        if (twoPass || pic.b) {
+            // QP+1 on the wire: 0 means "no plan".  B frames borrow their
+            // anchor's QP; setting twoPass freezes feedback for that picture.
+            const std::uint32_t src = twoPass ? config.frameIndex : (lastAnchorQp ? lastAnchorQp : config.initialQp);
+            frameConfig.plannedQp = (twoPass ? plannedQp[src] + 1u : src + 1u);
+            frameConfig.twoPass = 1u;
         }
 #ifdef WX_RING
-        gpu.beginFrame(config.frameIndex);
+        if (!pic.b) gpu.beginFrame(config.frameIndex);
 #endif
         const auto* luma = reinterpret_cast<const unsigned char*>(
             source.data() + static_cast<std::size_t>(config.frameIndex) * frameBytes);
@@ -589,7 +634,7 @@ int main(int argc, char** argv) try {
         const bool duplicate = haveThumbnail && thumbnailDuplicate(previousThumbnail, thumbnail);
         previousThumbnail = thumbnail;
         haveThumbnail = true;
-        config.aq = baseAq | (duplicate ? duplicateFrameFlag : 0u);
+        frameConfig.aq = baseAq | (duplicate ? duplicateFrameFlag : 0u);
         WX_PROF_START(copyIn);
         std::copy_n(source.data() + static_cast<std::size_t>(config.frameIndex) * frameBytes,
                     frameBytes,
@@ -600,22 +645,30 @@ int main(int argc, char** argv) try {
 #endif
         );
         WX_PROF_ADD(copyIn);
-        auto frame = gpu.encode(config);
+        PictureInfo info{};
+        info.b = pic.b; info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
+        info.list0Slot = pic.l0; info.list1Slot = pic.l1; info.colSlot = pic.col;
+        auto frame = gpu.encode(frameConfig, info);
+        if (pic.b) std::cerr << "BFRAME display=" << config.frameIndex << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         WX_PROF_START(h264Write);
-#ifdef WX_RING
         if (frame.bytes && !output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write H.264 frame");
-#else
-        if (!output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write H.264 frame");
-#endif
         WX_PROF_ADD(h264Write);
+        if (!pic.b) lastAnchorQp = frame.qp;
         WX_PROF_START(reconWrite);
-        if (frame.reconstruction && !recon.write(frame.reconstruction, reconBytes))
+        if (bFrames) {
+            if (frame.reconstruction)
+                reconByDisplay[config.frameIndex].assign(frame.reconstruction,
+                                                         frame.reconstruction + reconBytes);
+        } else if (frame.reconstruction && !recon.write(frame.reconstruction, reconBytes))
             throw std::runtime_error("Could not write reconstruction frame");
         WX_PROF_ADD(reconWrite);
         account(frame);
         frameMs.push_back(seconds(start) * 1000);
     }
+    if (bFrames) for (const auto& bytes : reconByDisplay)
+        if (!bytes.empty() && !recon.write(bytes.data(), bytes.size()))
+            throw std::runtime_error("Could not write reconstruction frame");
 #ifdef WX_RING
     for (const auto& frame : gpu.drainAll(frameCount)) {
         WX_PROF_START(h264Write);
@@ -644,7 +697,7 @@ int main(int argc, char** argv) try {
               << ",\"p_slice_rows\":" << (config.partitions ? 1 : config.sliceRows)
               << ",\"requested_reference_frames\":" << requestedReferences
               << ",\"reference_frames\":" << config.references << ",\"level_idc\":" << config.levelIdc
-              << ",\"b_frames\":0,\"lookahead_frames\":0"
+              << ",\"b_frames\":" << bFrames << ",\"lookahead_frames\":" << (bFrames ? 1u : 0u)
               << ",\"entropy\":\"cavlc\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":0,\"vbv\":0"
               << ",\"gop\":" << config.gop << ",\"initial_qp\":" << config.initialQp
               << ",\"rate_control\":\"" << (twoPass ? "two-pass offline"

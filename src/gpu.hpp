@@ -26,6 +26,17 @@ struct FrameConfig {
     std::uint32_t plannedQp, twoPass;
 };
 
+// Decode-order metadata for one picture.  FrameConfig stays at 32 words;
+// B-frame fields travel through this side channel and a small BAux SSBO.
+struct PictureInfo {
+    bool b = false;                 // non-reference B picture (temporal direct)
+    std::uint32_t frameNum = 0;     // decode-order frame_num (I/P only increment)
+    std::uint32_t pocLsb = 0;       // pic_order_cnt_lsb = 2 * display offset in GOP
+    std::uint32_t list0Slot = 0;    // previous anchor recon slot
+    std::uint32_t list1Slot = 0;    // future anchor recon slot
+    std::uint32_t colSlot = 0;      // anchor whose MV map is collocated
+};
+
 struct EncodedFrame {
     const char* annexB;
     std::uint32_t bytes, qp, olderReferenceBlocks, selectedReferenceDepth, flatIntraBlocks;
@@ -41,6 +52,7 @@ public:
     char* input(std::uint32_t frameIndex);
     void beginFrame(std::uint32_t frameIndex);
     EncodedFrame encode(const FrameConfig& config);
+    EncodedFrame encode(const FrameConfig& config, const PictureInfo& info);
     std::string deviceName() const;
 #ifdef WX_RING
     bool ringEnabled() const;

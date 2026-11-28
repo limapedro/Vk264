@@ -43,6 +43,13 @@ int strength(uint mb, int along, int edge, bool vertical, bool intra) {
     uint neighbor = mb;
     if (p.x < 0) { p.x = 3; --neighbor; }
     if (p.y < 0) { p.y = 3; neighbor -= pc.mbWidth; }
+    if (bFrame()) {
+        // Milestone B pictures contain only B_L1_16x16 blocks with zero MV
+        // and one active reference: bS is 2 if either block has coefficients,
+        // otherwise 0 (H.264 8.7.2.1).
+        if (nonzero(mb, q) != 0 || nonzero(neighbor, p) != 0) return 2;
+        return 0;
+    }
     if (pc.flatIntra != 0u && (isIntraMb(mb) || isIntraMb(neighbor))) return edge == 0 ? 4 : 3;
     if (nonzero(mb, q) != 0 || nonzero(neighbor, p) != 0) return 2;
     if (referenceIndex(mb) != referenceIndex(neighbor)) return 1;

@@ -44,7 +44,8 @@ void main() {
         uint meta = parallelMetaBase(writeSlot);
         scratchWords[meta] = first;
         scratchWords[meta + 1u] = count;
-        scratchWords[meta + 4u] = parallelFlagActive | (intra ? parallelFlagIntra : 0u);
+        scratchWords[meta + 4u] = parallelFlagActive | (intra ? parallelFlagIntra : 0u)
+                                  | (bFrame() ? parallelFlagB : 0u);
         rawWordBase = parallelRawBase(writeSlot);
         rawPos = 0u;
         rawSliceHeader(first, intra, activeRefs);

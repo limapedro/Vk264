@@ -49,6 +49,20 @@ layout(std430, binding=10) buffer HalfPel { uint halfPel[]; };
 layout(std430, binding=11) buffer QuarterLuma { uint quarterLuma[]; };
 layout(std430, binding=12) buffer MacroblockSyntax { uvec2 mbSyntax[]; }; // CBP/skip/QP, proposed QP then body bits
 layout(std430, binding=13) buffer MacroblockBodies { uint mbBody[]; };
+// B-picture side channel: 16 config words updated by the host per picture.
+// [0] isB, [1] list0 word offset, [2] list1 word offset, [3] frame_num,
+// [4] poc_lsb, [5] collocated slot, [6] mv scale (128 = 2:1 temporal direct).
+layout(std430, binding=14) buffer BAux { uint bWords[]; };
+// bit 17 marks a B picture, bit 19 marks a stream that uses B pictures.
+bool bEnabled() { return (pc.aq & (1u << 19u)) != 0u; }
+bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
+uint bList0() { return bWords[1]; }
+uint bList1() { return bWords[2]; }
+uint bFrameNum() { return bWords[3]; }
+uint bPocLsb() { return bWords[4]; }
+uint bDistScale() { return bWords[6] == 0u ? 128u : bWords[6]; }
+bool bIsSkip(uint mb) { return (matches[5u * mb].mode & (1u << 9u)) != 0u; }
+bool bIsDirect(uint mb) { return (matches[5u * mb].mode & (1u << 8u)) != 0u; }
 
 const uint sliceWidth = 64u;
 const uint maxPairedSliceMbs = 512u; // up to four rows of 128 macroblocks (or two of 256)

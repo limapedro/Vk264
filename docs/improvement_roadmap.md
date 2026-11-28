@@ -71,6 +71,39 @@ and the build/test baseline. Concrete fixes landed in the working tree:
 | Zero-motion skip penalised on source edges (BS stays spec-correct); deblock mode 1 forced to mode 2 on one-row/partition slices; subgroup optimisation guarded for non-32-lane GPUs | Conservative penalty 0.004. A 0.03 penalty was measured and rejected: VMAF 59.46 -> 57.88 on `latest_src`. Default 2-row/4-row path unchanged in seam metric (h 3.449 -> 3.460, v 3.308 -> 3.332).
 | Harness: `matrix.py` forwards all two-pass flags; `summary.json` labels two-pass/smoothed ABR correctly | `harness/benchmark.py --twopass 1` now self-describes. |
 
+Visual-artifact experiments (2026-11-28 late): the user's 6000 kbit/s
+recording `2026-11-28 07-57-08.mp4` was measured directly: chroma seam ratio
+1.87, luma seam 1.15–1.17, and a strong rate correlation (the low-rate second
+had chroma seam 2.75 and gradient 3.51 versus 1.22/8.18 in the high-rate
+second). Two zero-cost conformant levers were implemented and rejected:
+(a) chroma-only AC dead zone (x264 uses ~half the luma bias) gave VMAF
+90.841→90.845 @6000 and chroma MAE 1.0632→1.0642 — no visible change;
+(b) signalled deblock alpha/beta offsets broken out into `aq` bits gave
+non-zero reconstructed pictures that FFmpeg's decoder reproduced differently
+(recon mismatch on 363k+ luma pixels), so it was reverted rather than shipped.
+Both are recorded here as failed, not available knobs. The visual deficit is
+therefore rate/prediction structure, not a chroma-table or deblock-signalling
+bug; closing it requires the scope decision taken above (B/lookahead,
+reconstruction RD), not another small shader tweak.
+
+Quality-parity investigation (2026-11-28 evening): matched-rate A/B on
+`obs_master600.yuv` (600f 1080p60) with the new CBR-like build gives wx264
+7425 kb/s / VMAF 93.998 / PSNR-Y 42.66 vs x264-slow 7586 / 96.66 / 47.34 and
+x264-veryslow 7275 / 96.68 / 47.20 — **−2.62 VMAF** at matched rate, **+21.8%
+BD-rate**. x264-veryslow is only +0.01 VMAF over slow here. 66% of the
+frame-summed VMAF deficit sits in frames 180-359 (a high-motion burst); the
+deficit is VIF-scale0 fine detail (0.809 vs 0.889), not blocking. wx264 spends
+*more* bits on hard frames (56 kB vs 14 kB) and still loses; correlation of
+VMAF gap with bit difference is −0.134, so bit reallocation cannot fix it. The
+rank-1 untried conformant lever — exact CAVLC VLC-length bit cost in the
+existing RD decisions (no reconstruction loop) — was implemented and measured:
+A/B at 6000 gave VMAF 90.841 → 90.783 (−0.058) and at 8000 93.998 → 93.879
+(−0.119), with PSNR-Y +0.04…+0.08 dB. Killed and reverted per the +0.3 gate.
+Conclusion: within the current I/P CAVLC architecture the remaining conformant
+levers total at most +0.4…+0.9 VMAF; real parity requires B-frames/lookahead
+and reconstruction-domain RD, which need a dual-reference ABI, host DPB
+reorder, and relaxing the 100 fps gate.
+
 Rate-control follow-up (2026-11-28 evening): the OBS path stayed on the legacy
 controller because `RateState` (a storage buffer) was never zero-initialized;
 Vulkan left `dupMode` undefined so the model latch never engaged. Fixed by

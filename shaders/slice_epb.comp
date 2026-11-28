@@ -59,8 +59,9 @@ void indexChunks(uint slot, uint bytes, uint chunks) {
     }
     uint finalBase = slot * pc.slotWords;
     scratchWords[finalBase] = 0x01000000u; // 00 00 00 01
-    scratchWords[finalBase + 1u] = (scratchWords[parallelMetaBase(slot) + 4u] & parallelFlagIntra) != 0u
-                                   ? 0x65u : 0x41u;
+    uint metaFlags = scratchWords[parallelMetaBase(slot) + 4u];
+    scratchWords[finalBase + 1u] = (metaFlags & parallelFlagB) != 0u ? 0x01u
+                                 : (metaFlags & parallelFlagIntra) != 0u ? 0x65u : 0x41u;
     scratchWords[parallelMetaBase(slot) + 10u] = offset;
     slices[slot].x = offset > pc.slotWords * 4u ? 0xffffffffu : (offset + 3u) / 4u;
 }
