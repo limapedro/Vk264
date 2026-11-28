@@ -10,6 +10,14 @@ distortion and an extreme low-bitrate look; "x264 superfast might look better".
 This clip is the reference for all further quality work. Rate accuracy alone
 is not a passing result — visual parity at matched bitrate is the goal.
 
+**Compression-efficiency floor (2026-11-28):** matched-rate streams have
+mean slice QP 28.25 (wx264) vs 25.12 (x264-slow) — x264 needs ~3 QP fewer
+steps for the same 5985 kb/s, i.e. ~25% better coding efficiency. Fixed-QP
+bitrate curve on this clip: QP20 9754, QP26 6485, QP30 4902, QP34 3634,
+QP38 2376, QP44 1305 kb/s — so at QP34 ~3.6 Mb/s is spent on syntax (slice
+headers, mb_type, MVD) rather than residual. CAVLC is the bottleneck;
+x264-slow's CABAC/RDO is what lets it spend that budget on coefficients.
+
 **Chroma QP mapping solved, but not the cause (2026-11-28):** FFmpeg builds
 `chroma_qp_table[i] = ff_h264_chroma_qp[clip(i + offset)]` — the offset is
 applied BEFORE the qP→qPC table lookup. Implementing
