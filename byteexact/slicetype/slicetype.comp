@@ -1,0 +1,684 @@
+#version 450
+// slicetype.comp -- U16 byte-exact port of the DECISION logic of
+// x264-vulkan/encoder/slicetype.c (+ pure decision parts of lookahead.c).
+//
+// Single invocation (gid 0) owns the whole lookahead window sequentially,
+// preserving upstream candidate order, < vs <=, early termination and the
+// bframes-- IDR quirk in decide, exactly as in the C reference inside
+// slicetype_parity.cpp (which is the verbatim adapted upstream code).
+//
+// Input contract (U11 lowres integration): slicetype_frame_cost's per-MB
+// lowres ME is NOT done here.  Buffers 1..3 carry its summed outputs:
+//   intra_cost[b]                 upstream i_cost_est[0][0] for frame b
+//   inter_cost[b][b-p0][p1-b]     upstream i_cost_est raw sum (pre-bias)
+//   intra_mbs[b][b-p0]            upstream i_intra_mbs[b-p0]
+// The B-frame bias (uint64)i_score*100/(120+i_bframe_bias) is applied
+// here with exact 32-bit limb arithmetic (result must fit uint32; raw
+// costs are int frame sums in upstream).  Path costs are accumulated as
+// (hi,lo) uint32 pairs (upstream uint64_t, COST_MAX64=(1<<60) sentinel).
+// scenecut's f_bias is float32 arithmetic in the same operation order as
+// C; the final comparison pcost >= (1.0-f_bias)*icost is double in C and
+// float here (documented residual; see README).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Frames { uint buf_frames[]; };
+// per frame stride 6: [0]poc [1]forced [2]i_type(mut) [3]b_scenecut(mut) [4]rc_type [5]unused
+layout(set = 0, binding = 1) buffer IntraCost { uint buf_intra[]; };
+layout(set = 0, binding = 2) buffer InterCost { uint buf_inter[]; }; // ((b*18)+d0)*18+d1
+layout(set = 0, binding = 3) buffer IntraMbs { uint buf_imb[]; };    // b*18+d0
+layout(set = 0, binding = 4) buffer OutFrames { uint buf_out[]; };   // stride4 [type,b_key,lminigop,i_bframes]
+layout(set = 0, binding = 5) buffer OutMisc { uint buf_misc[]; };
+layout(set = 0, binding = 6) buffer Scratch { uint buf_scr[]; };     // best_paths 17*256, paths 2*256, fastpath 256
+
+layout(push_constant) uniform Push {
+    uint i_bframe; uint i_bframe_adaptive; uint i_bframe_pyramid; uint i_frame_reference;
+    uint i_keyint_max; uint i_keyint_min; uint i_scenecut_threshold; uint i_bframe_bias;
+    uint b_open_gop; uint b_intra_refresh; uint b_bluray_compat; uint i_frame_packing;
+    uint b_mb_tree; uint b_vbv_lookahead; uint b_psy; uint b_stat_read;
+    uint i_max_search; uint next_size; uint _pad18; uint last_keyframe_init; uint mode;
+} P;
+
+const int TYPE_AUTO = 0;
+const int TYPE_IDR = 1;
+const int TYPE_I = 2;
+const int TYPE_P = 3;
+const int TYPE_BREF = 4;
+const int TYPE_B = 5;
+const int TYPE_KEYFRAME = 6;
+const int BFRAME_MAX = 16;
+const int MAXD = 18;
+
+int g_last_keyframe;
+int g_num_frames_used;
+int g_reset_start;
+int g_early_return;
+
+bool isI(int x) { return x == TYPE_I || x == TYPE_IDR || x == TYPE_KEYFRAME; }
+bool isB(int x) { return x == TYPE_B || x == TYPE_BREF; }
+bool autoOrI(int x) { return x == TYPE_AUTO || isI(x); }
+bool autoOrB(int x) { return x == TYPE_AUTO || isB(x); }
+
+int framePoc(int i) { return int(buf_frames[i * 6 + 0]); }
+int forcedType(int i) { return int(buf_frames[i * 6 + 1]); }
+int ftype(int i) { return int(buf_frames[i * 6 + 2]); }
+void setFtype(int i, int v) { buf_frames[i * 6 + 2] = uint(v); }
+int fscenecut(int i) { return int(buf_frames[i * 6 + 3]); }
+void setScenecut(int i, int v) { buf_frames[i * 6 + 3] = uint(v); }
+
+// exact (raw*100)/denom for uint32 raw, denom<65536, result fits uint32
+uint mul100div(uint raw, uint denom)
+{
+    uint hi = raw >> 16;
+    uint lo = raw & 0xffffu;
+    uint A = hi * 100u;
+    uint B = lo * 100u;
+    uint q1 = A / denom;
+    uint r1 = A - q1 * denom;
+    uint r = r1 * 65536u + B;
+    uint q2 = r / denom;
+    return q1 * 65536u + q2;
+}
+
+int slicetype_frame_cost(int p0, int p1, int b)
+{
+    uint i_score;
+    if (p0 == p1)
+        i_score = buf_intra[b];
+    else
+        i_score = buf_inter[(b * MAXD + (b - p0)) * MAXD + (p1 - b)];
+    if (b != p1)
+        i_score = mul100div(i_score, uint(120 + int(P.i_bframe_bias)));
+    return int(i_score);
+}
+
+// (hi,lo) uint64-as-pair helpers
+void addCost(inout uint hi, inout uint lo, uint v)
+{
+    uint nlo = lo + v;
+    if (nlo < lo) hi += 1u;
+    lo = nlo;
+}
+bool costGt(uint hi, uint lo, uint thi, uint tlo)
+{
+    return hi > thi || (hi == thi && lo > tlo);
+}
+bool costLt(uint hi, uint lo, uint thi, uint tlo)
+{
+    return hi < thi || (hi == thi && lo < tlo);
+}
+
+uint pathChar(int slot, int i) { return buf_scr[slot * 256 + i]; } // slot>=17: paths/fastpath area
+
+// slicetype_path_cost: path stored in scratch slot `slot` (chars 'B'/'P'/'I', 0-term).
+// base = frames offset (upstream frames+last_nonb). Outputs cost pair.
+void slicetype_path_cost(int slot, int base, uint thi, uint tlo, out uint ohi, out uint olo)
+{
+    uint hi = 0u, lo = 0u;
+    int loc = 1;
+    int cur_nonb = 0;
+    // upstream: path--; while (path[loc]) -- stored index is loc-1 here.
+    while (pathChar(slot, loc - 1) != 0u)
+    {
+        int next_nonb = loc;
+        while (pathChar(slot, next_nonb - 1) == 66u)
+            next_nonb++;
+
+        if (pathChar(slot, next_nonb - 1) == 80u)
+            addCost(hi, lo, uint(slicetype_frame_cost(base + cur_nonb, base + next_nonb, base + next_nonb)));
+        else
+            addCost(hi, lo, uint(slicetype_frame_cost(base + next_nonb, base + next_nonb, base + next_nonb)));
+        if (costGt(hi, lo, thi, tlo))
+            break;
+
+        if (int(P.i_bframe_pyramid) != 0 && next_nonb - cur_nonb > 2)
+        {
+            int middle = cur_nonb + (next_nonb - cur_nonb) / 2;
+            addCost(hi, lo, uint(slicetype_frame_cost(base + cur_nonb, base + next_nonb, base + middle)));
+            for (int next_b = loc; next_b < middle && costLt(hi, lo, thi, tlo); next_b++)
+                addCost(hi, lo, uint(slicetype_frame_cost(base + cur_nonb, base + middle, base + next_b)));
+            for (int next_b = middle + 1; next_b < next_nonb && costLt(hi, lo, thi, tlo); next_b++)
+                addCost(hi, lo, uint(slicetype_frame_cost(base + middle, base + next_nonb, base + next_b)));
+        }
+        else
+            for (int next_b = loc; next_b < next_nonb && costLt(hi, lo, thi, tlo); next_b++)
+                addCost(hi, lo, uint(slicetype_frame_cost(base + cur_nonb, base + next_nonb, base + next_b)));
+
+        loc = next_nonb + 1;
+        cur_nonb = next_nonb;
+    }
+    ohi = hi; olo = lo;
+}
+
+// slicetype_path (trellis). best_paths ring lives in scratch slots 0..16.
+void slicetype_path(int length)
+{
+    int num_paths = min(int(P.i_bframe) + 1, length);
+    uint best_hi = uint(1u << 28), best_lo = 0u; // COST_MAX64 hi word (1<<60 -> hi=1<<28)
+    int best_possible = 0;
+    int idx = 0;
+
+    for (int path = 0; path < num_paths; path++)
+    {
+        int slot = 17 + idx; // paths[idx] in scratch
+        int len = length - (path + 1);
+        int srcSlot = len % (BFRAME_MAX + 1);
+        for (int i = 0; i < len; i++)
+            buf_scr[slot * 256 + i] = buf_scr[srcSlot * 256 + i];
+        for (int i = 0; i < path; i++)
+            buf_scr[slot * 256 + len + i] = 66u;
+        buf_scr[slot * 256 + len + path] = 80u;
+        buf_scr[slot * 256 + len + path + 1] = 0u;
+
+        int possible = 1;
+        for (int i = 1; i <= length; i++)
+        {
+            int i_type = ftype(i);
+            if (i_type == TYPE_AUTO)
+                continue;
+            if (isB(i_type))
+                possible = possible & ((i < len || i == length || pathChar(slot, i - 1) == 66u) ? 1 : 0);
+            else
+            {
+                possible = possible & ((i < len || pathChar(slot, i - 1) != 66u) ? 1 : 0);
+                buf_scr[slot * 256 + (i - 1)] = isI(i_type) ? 73u : 80u;
+            }
+        }
+
+        if (possible != 0 || best_possible == 0)
+        {
+            if (possible != 0 && best_possible == 0)
+            {
+                best_hi = uint(1u << 28); best_lo = 0u;
+            }
+            uint chi, clo;
+            slicetype_path_cost(slot, 0, best_hi, best_lo, chi, clo);
+            if (costLt(chi, clo, best_hi, best_lo))
+            {
+                best_hi = chi; best_lo = clo;
+                best_possible = possible;
+                idx ^= 1;
+            }
+        }
+    }
+
+    int dstSlot = length % (BFRAME_MAX + 1);
+    int srcSlot2 = 17 + (idx ^ 1);
+    for (int i = 0; i < length; i++)
+        buf_scr[dstSlot * 256 + i] = buf_scr[srcSlot2 * 256 + i];
+}
+
+int scenecut_internal(int p0, int p1, int real_scenecut)
+{
+    if (real_scenecut != 0 && int(P.i_frame_packing) == 5 && (framePoc(p1) & 1) != 0)
+        return 0;
+
+    slicetype_frame_cost(p0, p1, p1); // (side-effect-only in upstream; oracle is pure)
+
+    int icost = int(buf_intra[p1]);
+    int pcost = slicetype_frame_cost(p0, p1, p1);
+    int i_gop_size = framePoc(p1) - g_last_keyframe;
+    float f_thresh_max = float(int(P.i_scenecut_threshold)) / 100.0;
+    float f_thresh_min = f_thresh_max * 0.25;
+    float f_bias;
+
+    if (int(P.i_keyint_min) == int(P.i_keyint_max))
+        f_thresh_min = f_thresh_max;
+    bool force_false = false;
+    if (i_gop_size <= int(P.i_keyint_min) / 4 || int(P.b_intra_refresh) != 0)
+        f_bias = f_thresh_min / 4.0;
+    else if (i_gop_size <= int(P.i_keyint_min))
+        f_bias = f_thresh_min * float(i_gop_size) / float(int(P.i_keyint_min));
+    else
+    {
+        float denom = float(int(P.i_keyint_max) - int(P.i_keyint_min));
+        // C: denom==0 <=> kmin==kmax, so f_thresh_max-f_thresh_min==0 and
+        // the term is 0/0==NaN, making the comparison false. GPUs/optimizers
+        // fold the runtime 0/0 to +Inf instead, so force the result here.
+        if (denom == 0.0)
+        {
+            force_false = true;
+            f_bias = f_thresh_min;
+        }
+        else
+            f_bias = f_thresh_min
+                     + (f_thresh_max - f_thresh_min)
+                     * float(i_gop_size - int(P.i_keyint_min)) / denom;
+    }
+
+    // NOTE: C compares in double: pcost >= (1.0 - f_bias) * icost.
+    int res = force_false ? 0
+                          : ((float(pcost) >= (1.0 - f_bias) * float(icost)) ? 1 : 0);
+    buf_misc[90] = uint(pcost);
+    buf_misc[91] = uint(icost);
+    buf_misc[92] = floatBitsToUint(f_bias);
+    buf_misc[93] = uint(i_gop_size);
+    buf_misc[94] = uint(res);
+    return res;
+}
+
+int scenecut(int p0, int p1, int real_scenecut, int num_frames, int i_max_search)
+{
+    if (real_scenecut != 0 && int(P.i_bframe) != 0)
+    {
+        int origmaxp1 = p0 + 1;
+        if (int(P.i_bframe_adaptive) == 2) // X264_B_ADAPT_TRELLIS
+            origmaxp1 += int(P.i_bframe);
+        else
+            origmaxp1++;
+        int maxp1 = min(origmaxp1, num_frames);
+
+        for (int curp1 = p1; curp1 <= maxp1; curp1++)
+            if (scenecut_internal(p0, curp1, 0) == 0)
+                for (int i = curp1; i > p0; i--)
+                    setScenecut(i, 0);
+
+        for (int curp0 = p0; curp0 <= maxp1; curp0++)
+            if (origmaxp1 > i_max_search || (curp0 < maxp1 && scenecut_internal(curp0, maxp1, 0) != 0))
+                setScenecut(curp0, 0);
+    }
+
+    if (fscenecut(p1) == 0)
+        return 0;
+    return scenecut_internal(p0, p1, real_scenecut);
+}
+
+// x264_slicetype_analyse(h, 0) decision core (intra_minigop==0).
+void slicetype_analyse()
+{
+    int i_max_search = int(P.i_max_search);
+    int framecnt = i_max_search;
+    g_num_frames_used = 0;
+    g_reset_start = -1;
+    g_early_return = 0;
+    if (framecnt == 0)
+        return;
+
+    int keyint_limit = int(P.i_keyint_max) - framePoc(0) + g_last_keyframe - 1;
+    int num_frames = int(P.b_intra_refresh) != 0 ? framecnt : min(framecnt, keyint_limit);
+    int orig_num_frames = num_frames;
+
+    if ((int(P.b_psy) != 0 && int(P.b_mb_tree) != 0) || int(P.b_vbv_lookahead) != 0)
+        num_frames = framecnt;
+    else if (int(P.b_open_gop) != 0 && num_frames < framecnt)
+        num_frames++;
+    else if (num_frames == 0)
+    {
+        setFtype(1, TYPE_I);
+        g_num_frames_used = num_frames;
+        g_early_return = 1;
+        return;
+    }
+
+    if (autoOrI(ftype(1)) && int(P.i_scenecut_threshold) != 0 &&
+        scenecut(0, 1, 1, orig_num_frames, i_max_search) != 0)
+    {
+        if (ftype(1) == TYPE_AUTO)
+            setFtype(1, TYPE_I);
+        g_num_frames_used = num_frames;
+        g_early_return = 2;
+        return;
+    }
+
+    for (int j = 1; j <= num_frames; j++)
+        if (ftype(j) == TYPE_KEYFRAME)
+            setFtype(j, int(P.b_open_gop) != 0 ? TYPE_I : TYPE_IDR);
+
+    for (int j = 2; j <= num_frames; j++)
+        if (ftype(j) == TYPE_IDR && autoOrB(ftype(j - 1)))
+            setFtype(j - 1, TYPE_P);
+
+    int num_analysed_frames = num_frames;
+    int reset_start = 0;
+
+    if (int(P.i_bframe) != 0)
+    {
+        if (int(P.i_bframe_adaptive) == 2)
+        {
+            if (num_frames > 1)
+            {
+                // best_paths init {"","P"} and zero rest: scratch was zeroed
+                // by host; slot0 stays "", slot1 gets "P".
+                buf_scr[1 * 256 + 0] = 80u;
+                buf_scr[1 * 256 + 1] = 0u;
+                int best_path_index = num_frames % (BFRAME_MAX + 1);
+                for (int j = 2; j <= num_frames; j++)
+                    slicetype_path(j);
+                for (int j = 1; j < num_frames; j++)
+                {
+                    if (buf_scr[best_path_index * 256 + (j - 1)] != 66u)
+                    {
+                        if (autoOrB(ftype(j)))
+                            setFtype(j, TYPE_P);
+                    }
+                    else
+                    {
+                        if (ftype(j) == TYPE_AUTO)
+                            setFtype(j, TYPE_B);
+                    }
+                }
+            }
+        }
+        else if (int(P.i_bframe_adaptive) == 1)
+        {
+            int last_nonb = 0;
+            int num_bframes = int(P.i_bframe);
+            int slot = 19; // dedicated fastpath scratch slot
+            for (int j = 1; j < num_frames; j++)
+            {
+                if (j - 1 > 0 && isB(ftype(j - 1)))
+                    num_bframes--;
+                else
+                {
+                    last_nonb = j - 1;
+                    num_bframes = int(P.i_bframe);
+                }
+                if (num_bframes == 0)
+                {
+                    if (autoOrB(ftype(j)))
+                        setFtype(j, TYPE_P);
+                    continue;
+                }
+                if (ftype(j) != TYPE_AUTO)
+                    continue;
+                if (isB(ftype(j + 1)))
+                {
+                    setFtype(j, TYPE_P);
+                    continue;
+                }
+                int bframes = j - last_nonb - 1;
+                for (int i = 0; i < bframes; i++) buf_scr[slot * 256 + i] = 66u;
+                buf_scr[slot * 256 + bframes + 0] = 80u;
+                buf_scr[slot * 256 + bframes + 1] = 80u;
+                buf_scr[slot * 256 + bframes + 2] = 0u;
+                uint phi, plo, bhi, blo;
+                slicetype_path_cost(slot, last_nonb, uint(1u << 28), 0u, phi, plo);
+                buf_scr[slot * 256 + bframes + 0] = 66u;
+                buf_scr[slot * 256 + bframes + 1] = 80u;
+                slicetype_path_cost(slot, last_nonb, phi, plo, bhi, blo);
+                if (costLt(bhi, blo, phi, plo))
+                    setFtype(j, TYPE_B);
+                else
+                    setFtype(j, TYPE_P);
+            }
+        }
+        else
+        {
+            int num_bframes = int(P.i_bframe);
+            for (int j = 1; j <= num_frames; j++)
+            {
+                if (num_bframes == 0)
+                {
+                    if (autoOrB(ftype(j)))
+                        setFtype(j, TYPE_P);
+                }
+                else if (ftype(j) == TYPE_AUTO)
+                {
+                    if (isB(ftype(j + 1)))
+                        setFtype(j, TYPE_P);
+                    else
+                        setFtype(j, TYPE_B);
+                }
+                if (isB(ftype(j)))
+                    num_bframes--;
+                else
+                    num_bframes = int(P.i_bframe);
+            }
+        }
+        if (autoOrB(ftype(num_frames)))
+            setFtype(num_frames, TYPE_P);
+
+        int num_bframes2 = 0;
+        while (num_bframes2 < num_frames && isB(ftype(num_bframes2 + 1)))
+            num_bframes2++;
+
+        for (int j = 1; j < num_bframes2 + 1; j++)
+        {
+            if (forcedType(j) == TYPE_AUTO && autoOrI(forcedType(j + 1)) &&
+                int(P.i_scenecut_threshold) != 0 &&
+                scenecut(j, j + 1, 0, orig_num_frames, i_max_search) != 0)
+            {
+                setFtype(j, TYPE_P);
+                num_analysed_frames = j;
+                break;
+            }
+        }
+
+        // debug snapshot taken post-loop in main via buf_misc[32..] is not
+        // available here; record reset inputs in misc[96..] slots instead.
+        buf_misc[96] = uint(num_bframes2);
+        buf_misc[97] = uint(num_analysed_frames);
+        reset_start = min(num_bframes2 + 2, num_analysed_frames + 1); // keyframe==0
+    }
+    else
+    {
+        for (int j = 1; j <= num_frames; j++)
+            if (autoOrB(ftype(j)))
+                setFtype(j, TYPE_P);
+        reset_start = 2; // !keyframe + 1, keyframe==0
+    }
+
+    if (int(P.b_intra_refresh) == 0)
+    {
+        int last_keyframe = g_last_keyframe;
+        int last_possible = 0;
+        for (int j = 1; j <= num_frames; j++)
+        {
+            int jj = j;
+            int keyframe_dist = framePoc(jj) - last_keyframe;
+
+            if (autoOrI(forcedType(jj)))
+            {
+                if (int(P.b_open_gop) != 0 || !isB(forcedType(jj - 1)))
+                    last_possible = jj;
+            }
+            if (keyframe_dist >= int(P.i_keyint_max))
+            {
+                if (last_possible != 0 && last_possible != jj)
+                {
+                    jj = last_possible;
+                    keyframe_dist = framePoc(jj) - last_keyframe;
+                }
+                last_possible = 0;
+                if (ftype(jj) != TYPE_IDR)
+                    setFtype(jj, int(P.b_open_gop) != 0 ? TYPE_I : TYPE_IDR);
+            }
+            if (ftype(jj) == TYPE_I && keyframe_dist >= int(P.i_keyint_min))
+            {
+                if (int(P.b_open_gop) != 0)
+                {
+                    last_keyframe = framePoc(jj);
+                    if (int(P.b_bluray_compat) != 0)
+                    {
+                        int bf = 0;
+                        while (bf < jj - 1 && isB(ftype(jj - 1 - bf)))
+                            bf++;
+                        last_keyframe -= bf;
+                    }
+                }
+                else if (forcedType(jj) != TYPE_I)
+                    setFtype(jj, TYPE_IDR);
+            }
+            if (ftype(jj) == TYPE_IDR)
+            {
+                last_keyframe = framePoc(jj);
+                if (jj > 1 && isB(ftype(jj - 1)))
+                    setFtype(jj - 1, TYPE_P);
+            }
+            // upstream for-loop continues at j = last_possible+1 after a
+            // rewind (j is modified by the assignment); GLSL for-loop with
+            // jj local does not rewind. Emulate: if rewound, jump j.
+            if (jj != j)
+                j = jj;
+        }
+    }
+
+    for (int j = reset_start; j <= num_frames; j++)
+        setFtype(j, forcedType(j));
+
+    g_num_frames_used = num_frames;
+    g_reset_start = reset_start;
+}
+
+// x264_slicetype_decide decision core. list[k] == frame k+1.
+void slicetype_decide(out int out_bframes)
+{
+    int next_size = int(P.next_size);
+    out_bframes = 0;
+    if (next_size == 0)
+        return;
+
+    int bframes = 0;
+    int brefs = 0;
+    for (;;)
+    {
+        int frm = bframes + 1;
+        int t = ftype(frm);
+
+        if (t == TYPE_BREF && int(P.i_bframe_pyramid) < 2 && brefs == int(P.i_bframe_pyramid))
+        {
+            t = TYPE_B; setFtype(frm, t);
+        }
+        else if (t == TYPE_BREF && int(P.i_bframe_pyramid) == 2 &&
+                 brefs != 0 && int(P.i_frame_reference) <= (brefs + 3))
+        {
+            t = TYPE_B; setFtype(frm, t);
+        }
+
+        if (t == TYPE_KEYFRAME)
+        {
+            t = int(P.b_open_gop) != 0 ? TYPE_I : TYPE_IDR; setFtype(frm, t);
+        }
+
+        if ((int(P.b_intra_refresh) == 0 || framePoc(frm) == 0) &&
+            framePoc(frm) - g_last_keyframe >= int(P.i_keyint_max))
+        {
+            if (t == TYPE_AUTO || t == TYPE_I)
+            {
+                t = (int(P.b_open_gop) != 0 && g_last_keyframe >= 0) ? TYPE_I : TYPE_IDR;
+                setFtype(frm, t);
+            }
+            int warn = t != TYPE_IDR ? 1 : 0;
+            if (warn != 0 && int(P.b_open_gop) != 0)
+                warn = warn & (t != TYPE_I ? 1 : 0);
+            if (warn != 0)
+            {
+                t = (int(P.b_open_gop) != 0 && g_last_keyframe >= 0) ? TYPE_I : TYPE_IDR;
+                setFtype(frm, t);
+            }
+        }
+        if (t == TYPE_I && framePoc(frm) - g_last_keyframe >= int(P.i_keyint_min))
+        {
+            if (int(P.b_open_gop) != 0)
+            {
+                g_last_keyframe = framePoc(frm);
+                if (int(P.b_bluray_compat) != 0)
+                    g_last_keyframe -= bframes;
+                buf_out[frm * 4 + 1] = 1u; // b_keyframe
+            }
+            else
+            {
+                t = TYPE_IDR; setFtype(frm, t);
+            }
+        }
+        if (t == TYPE_IDR)
+        {
+            g_last_keyframe = framePoc(frm);
+            buf_out[frm * 4 + 1] = 1u;
+            if (bframes > 0)
+            {
+                bframes--;
+                setFtype(bframes + 1, TYPE_P);
+            }
+        }
+
+        // refresh t after possible mutations above (frm may have changed)
+        t = ftype(frm);
+        if (bframes == int(P.i_bframe) || bframes + 1 >= next_size)
+        {
+            if (t == TYPE_AUTO || isB(t))
+            {
+                t = TYPE_P; setFtype(frm, t);
+            }
+        }
+
+        if (t == TYPE_BREF)
+            brefs++;
+
+        if (t == TYPE_AUTO)
+        {
+            setFtype(frm, TYPE_B);
+        }
+        else if (!isB(t))
+            break;
+
+        bframes++;
+    }
+
+    if (bframes > 0)
+        buf_out[bframes * 4 + 2] = 1u; // list[bframes-1] == frame bframes
+    buf_out[(bframes + 1) * 4 + 3] = uint(bframes);
+
+    if (int(P.i_bframe_pyramid) != 0 && bframes > 1 && brefs == 0)
+    {
+        setFtype((bframes - 1) / 2 + 1, TYPE_BREF);
+        brefs++;
+    }
+
+    // coded-order permutation of first minigop (display indices)
+    int idx0 = brefs + 1;
+    int idx1 = 1;
+    for (int i = 0; i < bframes; i++)
+    {
+        int isref = ftype(i + 1) == TYPE_BREF ? 1 : 0;
+        int idx;
+        if (isref != 0) { idx = idx1; idx1++; }
+        else { idx = idx0; idx0++; }
+        buf_misc[5 + idx] = uint(i);
+    }
+    buf_misc[5 + 0] = uint(bframes);
+
+    out_bframes = bframes;
+}
+
+void main()
+{
+    if (gl_GlobalInvocationID.x != 0u)
+        return;
+
+    int NF = int(P.next_size) + 1;
+    g_last_keyframe = int(P.last_keyframe_init);
+    g_num_frames_used = 0; g_reset_start = -1; g_early_return = 0;
+
+    for (int i = 0; i < NF; i++)
+    {
+        buf_out[i * 4 + 0] = 0u; buf_out[i * 4 + 1] = 0u;
+        buf_out[i * 4 + 2] = 0u; buf_out[i * 4 + 3] = 0u;
+        // i_type already == forced via host init (type0 slot)
+    }
+
+    if (int(P.b_stat_read) != 0)
+    {
+        for (int i = 1; i <= int(P.next_size); i++)
+            setFtype(i, int(buf_frames[i * 6 + 4]));
+    }
+    else if ((int(P.i_bframe) != 0 && int(P.i_bframe_adaptive) != 0) ||
+             int(P.i_scenecut_threshold) != 0 || int(P.b_mb_tree) != 0 ||
+             int(P.b_vbv_lookahead) != 0)
+        slicetype_analyse();
+
+    for (int i = 0; i < NF; i++)
+        buf_misc[16 + i] = uint(ftype(i)); // debug snapshot: post-analyse types
+
+    int bframes_out;
+    slicetype_decide(bframes_out);
+
+    for (int i = 0; i < NF; i++)
+        buf_out[i * 4 + 0] = buf_frames[i * 6 + 2];
+
+    buf_misc[0] = uint(bframes_out);
+    buf_misc[1] = uint(g_last_keyframe);
+    buf_misc[2] = uint(g_num_frames_used);
+    buf_misc[3] = uint(g_reset_start);
+    buf_misc[4] = uint(g_early_return);
+}
