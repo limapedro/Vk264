@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Byte-exact port of x264 encoder/ratecontrol.c (1-pass core) to Vulkan GLSL.
+// Single invocation (local_size 1) owns the whole sequential RC state.
+// Double-precision C computations are replicated with double-single
+// (two-float, ~47-bit mantissa) arithmetic; int64 VBV buffer arithmetic is
+// replicated exactly with 32-bit hi/lo limbs. See README.md for the audit,
+// scope exclusions (2-pass, threads, lookahead VBV, row MB RC, AQ/mbtree,
+// zones) and measured float divergence.
+#version 450
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) buffer State { uint S[]; } st;
+layout(std430, binding = 1) buffer Frames { uint F[]; } fr;
+layout(std430, binding = 2) buffer Out { uint O[]; } ou;
+
+layout(push_constant) uniform Push { uint nFrames; uint initScaled; } pc;
+
+// ---- config word indices (binding 0) -------------------------------------
+const int C_BABR=0, C_BVBV=1, C_BVBVMIN=2, C_METHOD=3, C_QPMIN=4, C_QPMAX=5,
+  C_QPSTEP=6, C_NMB=7, C_QPCONST_P=8, C_QPCONST_B=9, C_QPCONST_I=10,
+  C_IPF=11, C_PBF=12, C_IPOFF=13, C_PBOFF=15, C_FPS=17, C_BITRATE=19,
+  C_RTOL=21, C_QCOMPRESS=23, C_CBRDECAY=25, C_BUFSIZE=27, C_VBVMAX=29,
+  C_BUFRATE=31, C_SINGLEVBV=33, C_RFC=34, C_RFMAXINC=36,
+  C_LMIN0=37, C_LMAX0=43, C_LSTEP=49, C_TIMESCALE=51, C_NUMUNITS=52,
+  C_BITRATE_RAW=53, C_CPB_RAW=54, C_FILLER=55, C_AVCINTRA=56, C_ANNEXB=57,
+  C_VBVBUFKB=58, C_VBVMAXKB=59, C_VARQP=60, C_KEYINT=61, C_ABRINITQP=62,
+  C_RFCONST=63;
+// ---- mutable state word indices ------------------------------------------
+const int M_CPLXR=64, M_WANTED=66, M_LASTRCEQ=68, M_STCPLXSUM=70,
+  M_STCPLXCNT=72, M_LASTQ=74, M_LASTQF0=76, M_ACCUMPQP=82, M_ACCUMPN=84,
+  M_LASTNONB=86, M_BFRAMES=87, M_BFRAMEBITS=88, M_LASTSATD=89,
+  M_QPNOBVB=90, M_QPM=91, M_QPARC=92, M_BUFFILL=93, M_FSP=95, M_FSM=97,
+  M_FILLERSUM_LO=99, M_FILLERSUM_HI=100, M_STATBYTES_LO=101, M_STATBYTES_HI=102,
+  M_BFF_LO=103, M_BFF_HI=104, M_BFFMIN_LO=105, M_BFFMIN_HI=106,
+  M_BUFSIZE_SCALED_LO=107, M_BUFSIZE_SCALED_HI=108,
+  M_PRED0=109, M_PREDBP=124;
+// frame stride (binding 1)
+const int FSTRIDE=48;
+// output stride (binding 2)
+const int OSTRIDE=20;
+// slice types
+const int SL_P=0, SL_B=1, SL_I=2;
+// rc methods
+const int RC_CQP=0, RC_CRF=1, RC_ABR=2;
+
+int si(int idx){ return int(st.S[idx]); }
+float sf(int idx){ return uintBitsToFloat(st.S[idx]); }
+void put(int idx, uint v){ st.S[idx]=v; }
+void puti(int idx, int v){ st.S[idx]=uint(v); }
+void putf(int idx, float v){ st.S[idx]=floatBitsToUint(v); }
+
+// ---- double-single arithmetic --------------------------------------------
+vec2 ds_norm(float hi, float lo){
+    float s = hi + lo;
+    float bb = s - hi;
+    float err = (hi - (s - bb)) + (lo - bb);
+    return vec2(s, err);
+}
+vec2 ds_f(float f){ return vec2(f, 0.0); }
+vec2 ds_from_int(int v){
+    float hi = float(v);
+    float lo = float(v - int(hi));
+    return vec2(hi, lo);
+}
+vec2 ds_add(vec2 a, vec2 b){
+    float s = a.x + b.x;
+    float bb = s - a.x;
+    float e = (a.x - (s - bb)) + (b.x - bb);
+    e += a.y + b.y;
+    return ds_norm(s, e);
+}
+vec2 ds_neg(vec2 a){ return vec2(-a.x, -a.y); }
+vec2 ds_sub(vec2 a, vec2 b){ return ds_add(a, ds_neg(b)); }
+vec2 ds_mul(vec2 a, vec2 b){
+    float p = a.x * b.x;
+    // Dekker split (24-bit mantissa, s=12)
+    float ca = 4097.0 * a.x; float ah = ca - (ca - a.x); float al = a.x - ah;
+    float cb = 4097.0 * b.x; float bh = cb - (cb - b.x); float bl = b.x - bh;
+    float e = ((ah*bh - p) + ah*bl + al*bh) + al*bl;
+    e += (a.x*b.y + a.y*b.x);
+    return ds_norm(p, e);
+}
+vec2 ds_mul_f(vec2 a, float b){ return ds_mul(a, vec2(b,0.0)); }
+vec2 ds_mul_i(vec2 a, int b){ return ds_mul(a, ds_from_int(b)); }
+vec2 ds_div(vec2 a, vec2 b){
+    float q1 = a.x / b.x;
+    vec2 r = ds_sub(a, ds_mul_f(b, q1));
+    float q2 = r.x / b.x;
+    r = ds_sub(r, ds_mul_f(b, q2));
+    float q3 = r.x / b.x;
+    vec2 q = ds_norm(q1, q2);
+    return ds_add(q, vec2(q3, 0.0));
+}
+vec2 ds_div_f(vec2 a, float b){ return ds_div(a, vec2(b,0.0)); }
+vec2 ds_div_i(vec2 a, int b){ return ds_div_f(a, float(b)); }
+bool ds_lt(vec2 a, vec2 b){ return ds_sub(a,b).x < 0.0 || (ds_sub(a,b).x==0.0 && ds_sub(a,b).y<0.0); }
+bool ds_gt(vec2 a, vec2 b){ return ds_lt(b,a); }
+vec2 ds_min(vec2 a, vec2 b){ return ds_lt(a,b) ? a : b; }
+vec2 ds_max(vec2 a, vec2 b){ return ds_gt(a,b) ? a : b; }
+vec2 ds_clip(vec2 a, vec2 lo, vec2 hi){ return ds_min(ds_max(a,lo),hi); }
+float ds_to_f(vec2 a){ return a.x + a.y; }
+bool ds_is_finite(vec2 a){ return !(a.x != a.x) && abs(a.x) < 3.4028235e38; }
+
+vec2 ds_get(int idx){ return vec2(sf(idx), sf(idx+1)); }
+void ds_put(int idx, vec2 v){ putf(idx, v.x); putf(idx+1, v.y); }
+
+// ln(2) as double-single
+const float LN2_HI = 0.6931471824645996;
+const float LN2_LO = -1.9046542121259336e-09;
+
+vec2 ds_log(vec2 x){
+    // frexp-style decomposition of hi, scale both parts by 2^-e (exact)
+    uint bits = floatBitsToUint(x.x);
+    int e = int((bits>>23)&0xffu) - 127;
+    uint mbits = (bits & 0x007fffffu) | 0x3f800000u;
+    float scale = uintBitsToFloat(uint(127 - e) << 23);
+    vec2 m = ds_mul_f(x, scale);            // in [1,2)
+    // t = (m-1)/(m+1); ln m = 2*(t + t^3/3 + t^5/5 + ...)
+    vec2 t = ds_div(ds_sub(m, ds_f(1.0)), ds_add(m, ds_f(1.0)));
+    vec2 t2 = ds_mul(t,t);
+    vec2 sum = ds_f(0.0);
+    for(int k=21;k>=1;k--){
+        sum = ds_add(ds_mul(sum,t2), ds_f(1.0/float(2*k-1)));
+    }
+    // sum = 1 + t^2/3 + ... + t^40/41 ; ln m = 2*t*sum
+    vec2 lnm = ds_mul_f(ds_mul(t,sum), 2.0);
+    return ds_add(lnm, ds_mul_i(vec2(LN2_HI,LN2_LO), e));
+}
+
+vec2 ds_exp(vec2 z){
+    int k = int(round(z.x / LN2_HI));
+    vec2 r = ds_sub(z, ds_mul_i(vec2(LN2_HI,LN2_LO), k));
+    vec2 sum = ds_f(1.0);
+    vec2 term = ds_f(1.0);
+    for(int i=1;i<=20;i++){
+        term = ds_div_i(ds_mul(term, r), i);
+        sum = ds_add(sum, term);
+    }
+    float scale;
+    if(k >= -126 && k <= 127) scale = uintBitsToFloat(uint(k+127) << 23);
+    else scale = exp2(float(k));
+    return ds_mul_f(sum, scale);
+}
+
+vec2 ds_pow(vec2 x, vec2 y){
+    if(x.x == 0.0 && x.y == 0.0) return ds_f(0.0);
+    if(x.x < 0.0) return vec2(0.0/0.0, 0.0); // NaN like C pow(neg, non-int)
+    return ds_exp(ds_mul(ds_log(x), y));
+}
+vec2 ds_pow_f(vec2 x, float y){ return ds_pow(x, ds_f(y)); }
+vec2 ds_sqrt(vec2 x){ return ds_exp(ds_mul_f(ds_log(x), 0.5)); }
+
+// ---- x264 float helpers (verbatim formulas, float return) -----------------
+float qp2qscale_f(float qp){
+    float e = (qp - 12.0f) / 6.0f;
+    vec2 v = ds_exp(ds_mul_f(vec2(LN2_HI,LN2_LO), e));
+    v = ds_mul_f(v, 0.85f);
+    return ds_to_f(v);
+}
+float qscale2qp_f(float qscale){
+    float v = qscale / 0.85f;
+    vec2 l = ds_log(ds_f(v));
+    vec2 q = ds_add(ds_f(12.0f), ds_mul_f(ds_div(l, vec2(LN2_HI,LN2_LO)), 6.0f));
+    return ds_to_f(q);
+}
+float clip3f_f(float v, float lo, float hi){ return v < lo ? lo : (v > hi ? hi : v); }
+int clip3_i(int v, int lo, int hi){ return v < lo ? lo : (v > hi ? hi : v); }
+
+// ---- predictor_t (float, mirroring C exactly) ------------------------------
+struct Pred { float coeff_min, coeff, count, decay, offset; };
+Pred pred_get(int base){
+    Pred p;
+    p.coeff_min = sf(base+0); p.coeff = sf(base+1); p.count = sf(base+2);
+    p.decay = sf(base+3); p.offset = sf(base+4);
+    return p;
+}
+void pred_put(int base, Pred p){
+    putf(base+0,p.coeff_min); putf(base+1,p.coeff); putf(base+2,p.count);
+    putf(base+3,p.decay); putf(base+4,p.offset);
+}
+int pred_base(int pict_type){ return M_PRED0 + pict_type*5; }
+float predict_size(Pred p, float q, float var){
+    return (p.coeff*var + p.offset) / (q*p.count);
+}
+void update_predictor(int base, float q, float var, float bits){
+    Pred p = pred_get(base);
+    float range = 1.5;
+    if(var < 10) return;
+    float old_coeff = p.coeff / p.count;
+    float old_offset = p.offset / p.count;
+    float new_coeff = max((bits*q - old_offset) / var, p.coeff_min);
+    float new_coeff_clipped = clip3f_f(new_coeff, old_coeff/range, old_coeff*range);
+    float new_offset = bits*q - new_coeff_clipped * var;
+    if(new_offset >= 0) new_coeff = new_coeff_clipped; else new_offset = 0;
+    p.count *= p.decay; p.coeff *= p.decay; p.offset *= p.decay;
+    p.count += 1.0; p.coeff += new_coeff; p.offset += new_offset;
+    pred_put(base, p);
+}
+
+// ---- int64 emulation (lo,hi uint limbs, two's complement) -----------------
+uvec2 i64_zero(){ return uvec2(0u,0u); }
+uvec2 i64_add(uvec2 a, uvec2 b){
+    uint lo = a.x + b.x;
+    uint carry = (lo < a.x) ? 1u : 0u;
+    return uvec2(lo, a.y + b.y + carry);
+}
+uvec2 i64_sub(uvec2 a, uvec2 b){
+    uint lo = a.x - b.x;
+    uint borrow = (lo > a.x) ? 1u : 0u;
+    return uvec2(lo, a.y - b.y - borrow);
+}
+uvec2 mul_u32_u32(uint a, uint b){
+    uint a_lo = a & 0xffffu, a_hi = a >> 16;
+    uint b_lo = b & 0xffffu, b_hi = b >> 16;
+    uint p0 = a_lo*b_lo;
+    uint p1 = a_lo*b_hi;
+    uint p2 = a_hi*b_lo;
+    uint p3 = a_hi*b_hi;
+    uint mid = p1 + p2;
+    uint mid_carry = (mid < p1) ? 1u : 0u;
+    uint lo = p0 + (mid << 16);
+    uint carry = (lo < p0) ? 1u : 0u;
+    uint hi = p3 + (mid >> 16) + (mid_carry << 16) + carry;
+    return uvec2(lo, hi);
+}
+bool i64_lt(uvec2 a, uvec2 b){
+    int ah = int(a.y), bh = int(b.y);
+    if(ah != bh) return ah < bh;
+    return a.x < b.x;
+}
+bool i64_gt(uvec2 a, uvec2 b){ return i64_lt(b,a); }
+uvec2 i64_min(uvec2 a, uvec2 b){ return i64_lt(a,b) ? a : b; }
+// unsigned divmod of nonnegative i64 (hi small) by uint32, base-256 digits.
+uint i64_div_u32(uvec2 a, uint d){
+    uint rem = 0u; uint quo_lo = 0u; uint quo_hi = 0u;
+    for(int i=3;i>=0;i--){
+        uint byte_hi = (i==3) ? ((a.y>>24)&0xffu) : (i==2) ? ((a.y>>16)&0xffu) : (i==1) ? ((a.y>>8)&0xffu) : (a.y&0xffu);
+        uint cur = rem*256u + byte_hi;
+        uint q = (d==0u)?0u:cur/d; rem = (d==0u)?cur:cur-(q*d);
+        quo_hi = (quo_hi<<8) | q;
+    }
+    for(int i=3;i>=0;i--){
+        uint by = (i==3) ? ((a.x>>24)&0xffu) : (i==2) ? ((a.x>>16)&0xffu) : (i==1) ? ((a.x>>8)&0xffu) : (a.x&0xffu);
+        uint cur = rem*256u + by;
+        uint q = (d==0u)?0u:cur/d; rem = (d==0u)?cur:cur-(q*d);
+        quo_lo = (quo_lo<<8) | q;
+    }
+    // quotient is known to fit 32 bits at all call sites (filler bytes)
+    return quo_lo;
+}
+uvec2 get_i64(int lo_idx){ return uvec2(st.S[lo_idx], st.S[lo_idx+1]); }
+void put_i64(int lo_idx, uvec2 v){ st.S[lo_idx]=v.x; st.S[lo_idx+1]=v.y; }
+
+// i64 (scaled bits) -> double-single bits value = v / time_scale
+vec2 ds_from_i64_div_u32(uvec2 v, uint d){
+    // v = hi*2^32 + lo ; split into exact float chunks
+    vec2 acc = ds_f(0.0);
+    acc = ds_add(acc, ds_mul_f(ds_from_int(int(v.y)), 4294967296.0));
+    acc = ds_add(acc, ds_mul_f(ds_f(float(v.x>>16)), 65536.0));
+    acc = ds_add(acc, ds_f(float(v.x & 0xffffu)));
+    return ds_div_i(acc, int(d));
+}
+
+// ---- frame input accessors --------------------------------------------------
+uint frw(int f, int idx){ return fr.F[f*FSTRIDE+idx]; }
+int fri(int f, int idx){ return int(frw(f,idx)); }
+float frf(int f, int idx){ return uintBitsToFloat(frw(f,idx)); }
+
+// ---- get_qscale / clip_qscale / vbv_pass1 ----------------------------------
+vec2 get_qscale(vec2 blurred_cplx, int tex_bits, vec2 rate_factor, int pict_type){
+    vec2 q = ds_pow(blurred_cplx, ds_sub(ds_f(1.0), ds_get(C_QCOMPRESS)));
+    if(!ds_is_finite(q) || (tex_bits + 0 == 0)){
+        q = ds_get(M_LASTQF0 + pict_type*2);
+    } else {
+        ds_put(M_LASTRCEQ, q);
+        q = ds_div(q, rate_factor);
+        ds_put(M_LASTQ, q);
+    }
+    return q;
+}
+
+vec2 clip_qscale(int pict_type, vec2 q){
+    vec2 lmin = ds_get(C_LMIN0 + pict_type*2);
+    vec2 lmax = ds_get(C_LMAX0 + pict_type*2);
+    float rmi = sf(C_RFMAXINC);
+    if(rmi != 0.0){
+        float lim_qp = sf(M_QPNOBVB) + rmi;
+        vec2 lmax2 = ds_f(qp2qscale_f(lim_qp));
+        lmax = ds_min(lmax, lmax2);
+    }
+    if(lmin.x==lmax.x && lmin.y==lmax.y) return lmin;
+    return ds_clip(q, lmin, lmax); // 1-pass branch: x264_clip3f(q,lmin,lmax) (double)
+}
+
+// vbv_pass1, no-lookahead branch only (fixtures have i_lookahead=0)
+vec2 vbv_pass1(int pict_type, vec2 q, int frame_idx){
+    vec2 buffer_size = ds_get(C_BUFSIZE);
+    vec2 buffer_fill = ds_get(M_BUFFILL);
+    vec2 buffer_rate = ds_get(C_BUFRATE);
+    int last_satd = si(M_LASTSATD);
+    if(si(C_BVBV)!=0 && last_satd>0){
+        vec2 q0 = q;
+        float fenc_cpb_duration = float(fri(frame_idx,3)) * float(si(C_NUMUNITS)) / float(si(C_TIMESCALE));
+        vec2 fenc_dur = ds_f(fenc_cpb_duration);
+        // NOTE: C computes (double)cpb * num / scale in double; ds_f(float)
+        // rounds that quotient to float first only if we do it in float.
+        // Recompute in DS for fidelity:
+        fenc_dur = ds_div_i(ds_mul_i(ds_f(float(fri(frame_idx,3))), si(C_NUMUNITS)), si(C_TIMESCALE));
+        if( (pict_type==SL_P || (pict_type==SL_I && si(M_LASTNONB)==SL_I)) &&
+            ds_lt(ds_div(buffer_fill, buffer_size), ds_f(0.5)) ){
+            vec2 ratio = ds_clip(ds_mul_f(ds_div(buffer_fill, buffer_size), 2.0), ds_f(0.5), ds_f(1.0));
+            q = ds_div(q, ratio);
+        }
+        float bits_f = predict_size(pred_get(pred_base(pict_type)), ds_to_f(q), float(last_satd));
+        vec2 bits = ds_f(bits_f);
+        int vbv_buf_kb = si(C_VBVBUFKB); int vbv_max_kb = si(C_VBVMAXKB);
+        vec2 fps_ds = ds_get(C_FPS);
+        // max_fill_factor = vbv_buffer_size >= 5*vbv_max_bitrate/fps ? 2:1
+        vec2 thr = ds_div(ds_f(float(5*vbv_max_kb)), fps_ds);
+        float max_fill = (!ds_lt(ds_f(float(vbv_buf_kb)), thr)) ? 2.0 : 1.0;
+        float min_fill = si(C_SINGLEVBV)!=0 ? 1.0 : 2.0;
+        if(ds_gt(bits, ds_div_f(buffer_fill, max_fill))){
+            vec2 qf = ds_clip(ds_div(buffer_fill, ds_mul_f(bits, max_fill)), ds_f(0.2), ds_f(1.0));
+            q = ds_div(q, qf); bits = ds_mul(bits, qf);
+        }
+        if(ds_lt(bits, ds_div_f(buffer_rate, min_fill))){
+            vec2 qf = ds_clip(ds_div(ds_mul_f(bits,min_fill), buffer_rate), ds_f(0.001), ds_f(1.0));
+            q = ds_mul(q, qf);
+        }
+        q = ds_max(q0, q);
+        // B-frame minigop space check for P frames
+        if(pict_type==SL_P && si(C_SINGLEVBV)==0){
+            int nb = si(M_BFRAMES);
+            float bits2f = predict_size(pred_get(pred_base(SL_P)), ds_to_f(q), float(last_satd));
+            vec2 bits2 = ds_f(bits2f);
+            vec2 pbbits = bits2;
+            float bbitsf = predict_size(pred_get(M_PREDBP), ds_to_f(ds_mul(q, ds_get(C_PBF))), float(last_satd));
+            vec2 bbits = ds_f(bbitsf);
+            vec2 bframe_dur = ds_f(0.0);
+            for(int i=0;i<nb && i<16;i++) bframe_dur = ds_add(bframe_dur, ds_f(frf(frame_idx,16+i)));
+            vec2 vbv_max = ds_get(C_VBVMAX);
+            if(ds_gt(ds_mul_i(bbits, nb), ds_mul(bframe_dur, vbv_max))){ nb=0; bframe_dur=ds_f(0.0); }
+            pbbits = ds_add(pbbits, ds_mul_i(bbits, nb));
+            vec2 minigop_dur = ds_add(bframe_dur, fenc_dur);
+            vec2 space = ds_sub(ds_add(buffer_fill, ds_mul(minigop_dur, vbv_max)), buffer_size);
+            if(ds_lt(pbbits, space)){
+                vec2 a1 = ds_div(pbbits, space);
+                vec2 a2 = ds_div(bits2, ds_mul_f(buffer_size, 0.5));
+                q = ds_mul(q, ds_max(a1,a2));
+            }
+            q = ds_max(ds_mul_f(q0,0.5), q);
+        }
+        if(si(C_BVBVMIN)==0) q = ds_max(q0, q);
+    }
+    return clip_qscale(pict_type, q);
+}
+
+// ---- rate_estimate_qscale (1-pass + B branch; returns float like C) -------
+float rate_estimate_qscale(int pict_type, int frame_idx, int satd_in){
+    if(pict_type==SL_B){
+        int flags = fri(frame_idx,14);
+        bool i0 = (flags&1)!=0, i1=(flags&2)!=0;
+        bool bref0=(flags&4)!=0, bref1=(flags&8)!=0;
+        bool kept=(flags&16)!=0;
+        float q0 = frf(frame_idx,10), q1 = frf(frame_idx,11);
+        int dt0 = fri(frame_idx,12), dt1 = fri(frame_idx,13);
+        vec2 ip_off = ds_get(C_IPOFF); vec2 pb_off = ds_get(C_PBOFF);
+        if(bref0) q0 -= ds_to_f(ds_mul_f(pb_off,0.5));
+        if(bref1) q1 -= ds_to_f(ds_mul_f(pb_off,0.5));
+        float qf;
+        if(i0 && i1) qf = (q0+q1)*0.5f + ds_to_f(ip_off);
+        else if(i0) qf = q1;
+        else if(i1) qf = q0;
+        else qf = (q0*float(dt1) + q1*float(dt0)) / float(dt0+dt1);
+        if(kept) qf += ds_to_f(ds_mul_f(pb_off,0.5)); else qf += ds_to_f(pb_off);
+        putf(M_QPNOBVB, qf);
+        vec2 q = ds_f(qp2qscale_f(qf));
+        vec2 planned;
+        // 1-pass: frame_size_planned = predict_size(pred_b_from_p, q, ref_satd)
+        planned = ds_f(predict_size(pred_get(M_PREDBP), ds_to_f(q), float(fri(frame_idx,15))));
+        if(si(C_BVBV)!=0){
+            vec2 fsm = ds_get(M_FSM);
+            vec2 fsm2 = ds_min(fsm, ds_max(ds_get(M_BUFFILL), ds_f(0.001)));
+            if(ds_gt(planned, fsm2)){
+                q = ds_mul(q, ds_div(planned, fsm2));
+                planned = fsm2;
+            }
+        }
+        ds_put(M_FSP, planned);
+        puti(M_LASTSATD, satd_in);
+        return ds_to_f(q);
+    }
+    // non-B
+    uvec2 stat_bytes = get_i64(M_STATBYTES_LO);
+    uvec2 fillersum = get_i64(M_FILLERSUM_LO);
+    // total_bits = 8*stat_bytes - filler_bits_sum (int64)
+    uvec2 eight = i64_add(mul_u32_u32(stat_bytes.x,8u), uvec2(0u, stat_bytes.y*8u));
+    uvec2 total_bits_i = i64_sub(eight, fillersum);
+    vec2 total_bits = ds_from_i64_div_u32(total_bits_i, 1u);
+    vec2 predicted_bits = total_bits;
+
+    puti(M_LASTSATD, satd_in);
+    vec2 st_sum = ds_mul_f(ds_get(M_STCPLXSUM), 0.5);
+    vec2 st_cnt = ds_mul_f(ds_get(M_STCPLXCNT), 0.5);
+    float dur_ratio = clip3f_f(frf(frame_idx,4), 0.01f, 1.0f) / 0.04f;
+    // last_satd / (CLIP_DURATION(f_duration)/BASE_FRAME_DURATION)
+    st_sum = ds_add(ds_mul_f(ds_get(M_STCPLXSUM),0.5), ds_div(ds_f(float(satd_in)), ds_f(dur_ratio)));
+    st_cnt = ds_add(st_cnt, ds_f(1.0));
+    ds_put(M_STCPLXSUM, st_sum); ds_put(M_STCPLXCNT, st_cnt);
+    vec2 blurred = ds_div(st_sum, st_cnt);
+
+    vec2 q;
+    float overflow = 1.0f;
+    if(si(C_METHOD)==RC_CRF){
+        q = get_qscale(blurred, satd_in, ds_get(C_RFC), pict_type);
+    } else {
+        vec2 rf = ds_div(ds_get(M_WANTED), ds_get(M_CPLXR));
+        q = get_qscale(blurred, satd_in, rf, pict_type);
+        if(si(C_BVBVMIN)==0 && satd_in!=0){
+            vec2 time_done = ds_div(ds_f(float(frame_idx)), ds_get(C_FPS));
+            vec2 wanted_bits = ds_mul(time_done, ds_get(C_BITRATE));
+            if(ds_gt(wanted_bits, ds_f(0.0))){
+                vec2 abr_buffer = ds_mul_f(ds_mul(ds_get(C_RTOL), ds_get(C_BITRATE)), 2.0);
+                vec2 sq = ds_max(ds_f(1.0), ds_sqrt(time_done));
+                abr_buffer = ds_mul(abr_buffer, sq);
+                vec2 ov = ds_add(ds_f(1.0), ds_div(ds_sub(predicted_bits, wanted_bits), abr_buffer));
+                ov = ds_clip(ov, ds_f(0.5), ds_f(2.0));
+                overflow = ds_to_f(ov);
+                q = ds_mul(q, ov);
+            }
+        }
+    }
+    // I-frame / asymmetric clipping (verbatim branch structure)
+    if(pict_type==SL_I && si(C_KEYINT)>1 && si(M_LASTNONB)!=SL_I){
+        float avg_qp = ds_to_f(ds_div(ds_get(M_ACCUMPQP), ds_get(M_ACCUMPN)));
+        q = ds_f(qp2qscale_f(avg_qp));
+        q = ds_div(q, ds_f(sf(C_IPF)));
+    } else if(frame_idx>0){
+        if(si(C_METHOD)!=RC_CRF){
+            vec2 lmin_d = ds_div(ds_get(M_LASTQF0+pict_type*2), ds_get(C_LSTEP));
+            vec2 lmax_d = ds_mul(ds_get(M_LASTQF0+pict_type*2), ds_get(C_LSTEP));
+            if(overflow > 1.1f && frame_idx>3) lmax_d = ds_mul(lmax_d, ds_get(C_LSTEP));
+            else if(overflow < 0.9f) lmin_d = ds_div(lmin_d, ds_get(C_LSTEP));
+            q = ds_clip(q, lmin_d, lmax_d);
+        }
+    } else if(si(C_METHOD)==RC_CRF && ds_get(C_QCOMPRESS).x != 1.0f){
+        q = ds_div(ds_f(qp2qscale_f(sf(C_ABRINITQP))), ds_f(sf(C_IPF)));
+    }
+    putf(M_QPNOBVB, qscale2qp_f(ds_to_f(q)));
+    q = vbv_pass1(pict_type, q, frame_idx);
+
+    ds_put(M_LASTQF0+pict_type*2, q);
+    ds_put(M_LASTQ, q);
+    if(frame_idx==0){
+        ds_put(M_LASTQF0+SL_P*2, ds_mul(q, ds_f(sf(C_IPF))));
+    }
+    vec2 planned = ds_f(predict_size(pred_get(pred_base(pict_type)), ds_to_f(q), float(satd_in)));
+    if(si(C_BVBV)!=0){
+        vec2 fsm = ds_min(ds_get(M_FSM), ds_max(ds_get(M_BUFFILL), ds_f(0.001)));
+        if(ds_gt(planned, fsm)){
+            q = ds_mul(q, ds_div(planned, fsm));
+            planned = fsm;
+        }
+        if(si(C_SINGLEVBV)!=0) planned = ds_min(ds_get(C_BUFRATE), fsm);
+    }
+    ds_put(M_FSP, planned);
+    return ds_to_f(q);
+}
+
+// ---- update_vbv_plan --------------------------------------------------------
+void update_vbv_plan(int frame_idx){
+    if(si(C_BVBV)==0) return;
+    uint ts = st.S[C_TIMESCALE];
+    vec2 bf = ds_from_i64_div_u32(get_i64(M_BFFMIN_LO), ts);
+    bf = ds_min(bf, ds_get(C_BUFSIZE));
+    bf = ds_sub(bf, ds_f(float(fri(frame_idx,7))));
+    ds_put(M_BUFFILL, bf);
+    // buffer_rate = cpb_duration * vbv_max_rate * num_units / time_scale
+    vec2 br = ds_mul_i(ds_get(C_VBVMAX), fri(frame_idx,3));
+    br = ds_mul_i(br, si(C_NUMUNITS));
+    br = ds_div_i(br, int(ts));
+    ds_put(C_BUFRATE, br);
+}
+
+// ---- update_vbv (exact int64) ----------------------------------------------
+int update_vbv(int bits, int pict_type, int frame_idx){
+    int filler = 0;
+    if(si(M_LASTSATD) >= si(C_NMB))
+        update_predictor(pred_base(pict_type), qp2qscale_f(sf(M_QPARC)), float(si(M_LASTSATD)), float(bits));
+    if(si(C_BVBV)==0) return 0;
+    uint ts = st.S[C_TIMESCALE];
+    uvec2 bff = get_i64(M_BFF_LO);
+    uvec2 bffmin = get_i64(M_BFFMIN_LO);
+    uvec2 bufsize_scaled = get_i64(M_BUFSIZE_SCALED_LO);
+    uint bitrate_raw = st.S[C_BITRATE_RAW];
+    uvec2 buffer_diff = mul_u32_u32(uint(bits), ts);
+    bff = i64_sub(bff, buffer_diff);
+    bffmin = i64_sub(bffmin, buffer_diff);
+    if(int(bffmin.y) < 0){ bff = i64_zero(); bffmin = i64_zero(); }
+    uvec2 refill;
+    if(si(C_AVCINTRA)!=0) refill = bufsize_scaled;
+    else {
+        refill = mul_u32_u32(bitrate_raw, st.S[C_NUMUNITS]);
+        // refill = bitrate * num_units * cpb_duration (64-bit):
+        uint cpb = uint(fri(frame_idx,3));
+        uvec2 lo_part = mul_u32_u32(refill.x, cpb);
+        uvec2 hi_part = mul_u32_u32(refill.y, cpb);
+        refill = i64_add(lo_part, uvec2(0u, hi_part.x)); // hi_part.y (bits>=64) is 0 at fixture ranges
+    }
+    bff = i64_add(bff, refill);
+    bffmin = i64_add(bffmin, refill);
+    if(i64_gt(bff, bufsize_scaled)){
+        if(si(C_FILLER)!=0){
+            uint scale = ts*8u;
+            uvec2 excess = i64_add(i64_sub(bff, bufsize_scaled), uvec2(scale-1u,0u));
+            filler = int(i64_div_u32(excess, scale));
+            int filler_hdr = 6 - si(C_ANNEXB);
+            int bits_out = si(C_AVCINTRA)!=0 ? filler*8 : max(filler_hdr, filler)*8;
+            uvec2 bd = mul_u32_u32(uint(bits_out), ts);
+            bff = i64_sub(bff, bd);
+            bffmin = i64_sub(bffmin, bd);
+        } else {
+            bff = i64_min(bff, bufsize_scaled);
+            bffmin = i64_min(bffmin, bufsize_scaled);
+        }
+    }
+    put_i64(M_BFF_LO, bff); put_i64(M_BFFMIN_LO, bffmin);
+    return filler;
+}
+
+// ---- main: sequential per-frame loop ----------------------------------------
+void main(){
+    if(pc.initScaled!=0u){
+        uvec2 sc = mul_u32_u32(st.S[C_CPB_RAW], st.S[C_TIMESCALE]);
+        put_i64(M_BUFSIZE_SCALED_LO, sc);
+    }
+    for(int f=0; f<int(pc.nFrames); f++){
+        int pict_type = fri(f,0);
+        int satd_in = fri(f,1);
+        int bits = fri(f,2);
+        // frame_size_maximum (fixture input, DS pair at words 5,6)
+        ds_put(M_FSM, vec2(frf(f,5), frf(f,6)));
+        // update_vbv_plan + buffer_rate (in start, vbv branch)
+        update_vbv_plan(f);
+        if(pict_type!=SL_B) puti(M_BFRAMES, fri(f,9));
+        float q;
+        float qscale_ret = 0.0;
+        if(si(C_BABR)!=0){
+            qscale_ret = rate_estimate_qscale(pict_type, f, satd_in);
+            q = qscale2qp_f(qscale_ret);
+        } else {
+            // CQP branch of x264_ratecontrol_start
+            bool bkept = (fri(f,14)&16)!=0;
+            if(pict_type==SL_B && bkept)
+                q = float((si(C_QPCONST_B) + si(C_QPCONST_P)) / 2); // C: int/int truncates
+            else if(pict_type==SL_B) q = float(si(C_QPCONST_B));
+            else if(pict_type==SL_I) q = float(si(C_QPCONST_I));
+            else q = float(si(C_QPCONST_P));
+        }
+        int force_qp = fri(f,8);
+        if(force_qp != 0) q = float(force_qp) - 1.0f;
+        q = clip3f_f(q, float(si(C_QPMIN)), float(si(C_QPMAX)));
+        putf(M_QPM, q);
+        // no row-MB RC in this port: qpa_rc = qpm * nmb (float), as if qpm constant
+        putf(M_QPARC, q * float(si(C_NMB)));
+        // accum_p_qp_update
+        {
+            vec2 apq = ds_mul_f(ds_get(M_ACCUMPQP), 0.95);
+            vec2 apn = ds_mul_f(ds_get(M_ACCUMPN), 0.95);
+            apn = ds_add(apn, ds_f(1.0));
+            if(pict_type==SL_I) apq = ds_add(apq, ds_add(ds_f(q), ds_get(C_IPOFF)));
+            else apq = ds_add(apq, ds_f(q));
+            ds_put(M_ACCUMPQP, apq); ds_put(M_ACCUMPN, apn);
+        }
+        if(pict_type!=SL_B) puti(M_LASTNONB, pict_type);
+
+        int qp_int = clip3_i(int(q + 0.5f), si(C_QPMIN), si(C_QPMAX));
+
+        // ---- ratecontrol_end subset ----
+        float qpa_rc = sf(M_QPARC) / float(si(C_NMB));
+        putf(M_QPARC, qpa_rc);
+        if(si(C_BABR)!=0){
+            vec2 cplxr = ds_get(M_CPLXR);
+            vec2 term = ds_mul_i(ds_f(qp2qscale_f(qpa_rc)), bits);
+            if(pict_type!=SL_B){
+                cplxr = ds_add(cplxr, ds_div(term, ds_get(M_LASTRCEQ)));
+            } else {
+                vec2 den = ds_mul(ds_get(M_LASTRCEQ), ds_f(sf(C_PBF)));
+                cplxr = ds_add(cplxr, ds_div(term, den));
+            }
+            cplxr = ds_mul(cplxr, ds_get(C_CBRDECAY));
+            ds_put(M_CPLXR, cplxr);
+            vec2 wanted = ds_get(M_WANTED);
+            wanted = ds_add(wanted, ds_mul_f(ds_get(C_BITRATE), frf(f,4)));
+            wanted = ds_mul(wanted, ds_get(C_CBRDECAY));
+            ds_put(M_WANTED, wanted);
+        }
+        if(si(C_VARQP)!=0 && pict_type==SL_B){
+            int bb = si(M_BFRAMEBITS) + bits;
+            puti(M_BFRAMEBITS, bb);
+            if((fri(f,14)&32)!=0){
+                int bf = si(M_BFRAMES);
+                float avg_bits = bf!=0 ? float(bb/bf) : 0.0;
+                update_predictor(M_PREDBP, qp2qscale_f(qpa_rc), float(fri(f,15)), avg_bits);
+                puti(M_BFRAMEBITS, 0);
+            }
+        }
+        int filler = update_vbv(bits, pict_type, f);
+        // filler_bits_sum += filler*8 ; stat_bytes += bits
+        {
+            uvec2 fs = get_i64(M_FILLERSUM_LO);
+            fs = i64_add(fs, mul_u32_u32(uint(filler*8), 1u));
+            put_i64(M_FILLERSUM_LO, fs);
+            uvec2 sb = get_i64(M_STATBYTES_LO);
+            sb = i64_add(sb, mul_u32_u32(uint(bits), 1u));
+            put_i64(M_STATBYTES_LO, sb);
+        }
+        // outputs
+        int base = f*OSTRIDE;
+        ou.O[base+0] = uint(qp_int);
+        ou.O[base+1] = floatBitsToUint(q);
+        ou.O[base+2] = floatBitsToUint(sf(M_QPNOBVB));
+        ou.O[base+3] = floatBitsToUint(qscale_ret);
+        uvec2 bff = get_i64(M_BFF_LO); uvec2 bffmin = get_i64(M_BFFMIN_LO);
+        ou.O[base+4]=bff.x; ou.O[base+5]=bff.y;
+        ou.O[base+6]=bffmin.x; ou.O[base+7]=bffmin.y;
+        ou.O[base+8]=uint(filler);
+        vec2 cx = ds_get(M_CPLXR); ou.O[base+9]=floatBitsToUint(cx.x); ou.O[base+10]=floatBitsToUint(cx.y);
+        vec2 lr = ds_get(M_LASTRCEQ); ou.O[base+11]=floatBitsToUint(lr.x); ou.O[base+12]=floatBitsToUint(lr.y);
+        vec2 bf2 = ds_get(M_BUFFILL); ou.O[base+13]=floatBitsToUint(bf2.x); ou.O[base+14]=floatBitsToUint(bf2.y);
+        vec2 fsp = ds_get(M_FSP); ou.O[base+15]=floatBitsToUint(fsp.x); ou.O[base+16]=floatBitsToUint(fsp.y);
+        vec2 wn = ds_get(M_WANTED); ou.O[base+17]=floatBitsToUint(wn.x); ou.O[base+18]=floatBitsToUint(wn.y);
+        ou.O[base+19]=floatBitsToUint(sf(M_QPARC));
+    }
+}

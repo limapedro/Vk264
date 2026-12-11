@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Frame-level deblock scheduling port of x264 common/deblock.c:
+// x264_frame_deblock_row + macroblock_cache_load_neighbours_deblock over a
+// whole small 4:2:0 frame (progressive and MBAFF), sequential single
+// invocation, x264 edge order per MB:
+//   left edge (0,0) [or MBAFF left pair], vertical internal 0,1..3,
+//   top edge (1,0) [or MBAFF top pair], horizontal internal 1,1..3.
+// Edge primitives are translations of deblock_edge_*_c in deblock.c.
+// Tables are NOT compiled in: binding 5 carries alpha[88], beta[88],
+// tc0[88][4] re-derived by the driver from the verbatim C tables.
+// Buffer layout (uint32 word per pixel, x264 spaced chroma layout):
+//   binding 0: Y plane, strideY words/row, pad 16 around
+//   binding 1: semi-planar interleaved UV plane (this fork's 4:2:0 layout:
+//              U/V samples alternate; deblock_chroma pair loops cover both),
+//              strideUV == strideY, chroma MB pitch 16 samples x 8 rows
+//   binding 2: unused dummy
+//   binding 3: per-MB meta, 2 words/MB:
+//     [0] qp | qpc<<8 | sliceId<<16 | field<<24
+//     [1] intra | transform8x8<<1 | partitionD16<<2 | cbpNonzero<<3
+//   binding 4: per-MB strengths, 16 words/MB: word dir*8+edge, bytes = seg 0..3
+//   binding 5: tables (see above)
+// Push: mbW, mbH, strideY, strideUV, offY, offUV, aOff, bOff,
+//       chromaQpOffset, disableIdc, bMbaff, paramInterlaced
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Pass {
+    uint mbW, mbH, strideY, strideUV, offY, offUV;
+    int aOff, bOff, chromaQpOff;
+    uint disableIdc, bMbaff, paramInterlaced;
+};
+layout(std430, binding = 0) buffer BufY { uint pixY[]; };
+layout(std430, binding = 1) buffer BufU { uint pixU[]; };
+layout(std430, binding = 2) buffer BufV { uint pixV[]; };
+layout(std430, binding = 3) buffer Meta { uint meta[]; };
+layout(std430, binding = 4) buffer Bs { uint bsBuf[]; };
+layout(std430, binding = 5) buffer Tables { uint tables[]; };
+
+uint getPix(int plane, int idx) {
+    return plane == 0 ? pixY[idx] : plane == 1 ? pixU[idx] : pixV[idx];
+}
+void setPix(int plane, int idx, uint v) {
+    if (plane == 0) pixY[idx] = v; else if (plane == 1) pixU[idx] = v; else pixV[idx] = v;
+}
+int clip3i(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+int clipPix(int v) { return clamp(v, 0, 255); }
+
+// ---- verbatim translations of deblock_edge_*_c ----
+void edgeLuma(int plane, int pix, int xs, int alpha, int beta, int tc0) {
+    int p2 = int(getPix(plane, pix - 3*xs));
+    int p1 = int(getPix(plane, pix - 2*xs));
+    int p0 = int(getPix(plane, pix - 1*xs));
+    int q0 = int(getPix(plane, pix));
+    int q1 = int(getPix(plane, pix + 1*xs));
+    int q2 = int(getPix(plane, pix + 2*xs));
+    if (abs(p0-q0) < alpha && abs(p1-p0) < beta && abs(q1-q0) < beta) {
+        int tc = tc0;
+        if (abs(p2-p0) < beta) {
+            if (tc0 != 0) setPix(plane, pix - 2*xs, uint(clipPix(p1 + clip3i(((p2 + ((p0+q0+1)>>1))>>1) - p1, -tc0, tc0))));
+            tc++;
+        }
+        if (abs(q2-q0) < beta) {
+            if (tc0 != 0) setPix(plane, pix + 1*xs, uint(clipPix(q1 + clip3i(((q2 + ((p0+q0+1)>>1))>>1) - q1, -tc0, tc0))));
+            tc++;
+        }
+        int delta = clip3i((((q0-p0)*4) + (p1-q1) + 4) >> 3, -tc, tc);
+        setPix(plane, pix - 1*xs, uint(clipPix(p0 + delta)));
+        setPix(plane, pix + 0*xs, uint(clipPix(q0 - delta)));
+    }
+}
+void edgeChroma(int plane, int pix, int xs, int alpha, int beta, int tc) {
+    int p1 = int(getPix(plane, pix - 2*xs));
+    int p0 = int(getPix(plane, pix - 1*xs));
+    int q0 = int(getPix(plane, pix));
+    int q1 = int(getPix(plane, pix + 1*xs));
+    if (abs(p0-q0) < alpha && abs(p1-p0) < beta && abs(q1-q0) < beta) {
+        int delta = clip3i((((q0-p0)*4) + (p1-q1) + 4) >> 3, -tc, tc);
+        setPix(plane, pix - 1*xs, uint(clipPix(p0 + delta)));
+        setPix(plane, pix, uint(clipPix(q0 - delta)));
+    }
+}
+void edgeLumaIntra(int plane, int pix, int xs, int alpha, int beta) {
+    int p2 = int(getPix(plane, pix - 3*xs));
+    int p1 = int(getPix(plane, pix - 2*xs));
+    int p0 = int(getPix(plane, pix - 1*xs));
+    int q0 = int(getPix(plane, pix));
+    int q1 = int(getPix(plane, pix + 1*xs));
+    int q2 = int(getPix(plane, pix + 2*xs));
+    if (abs(p0-q0) < alpha && abs(p1-p0) < beta && abs(q1-q0) < beta) {
+        if (abs(p0-q0) < ((alpha >> 2) + 2)) {
+            if (abs(p2-p0) < beta) {
+                int p3 = int(getPix(plane, pix - 4*xs));
+                setPix(plane, pix - 1*xs, uint((p2 + 2*p1 + 2*p0 + 2*q0 + q1 + 4) >> 3));
+                setPix(plane, pix - 2*xs, uint((p2 + p1 + p0 + q0 + 2) >> 2));
+                setPix(plane, pix - 3*xs, uint((2*p3 + 3*p2 + p1 + p0 + q0 + 4) >> 3));
+            } else {
+                setPix(plane, pix - 1*xs, uint((2*p1 + p0 + q1 + 2) >> 2));
+            }
+            if (abs(q2-q0) < beta) {
+                int q3 = int(getPix(plane, pix + 3*xs));
+                setPix(plane, pix, uint((p1 + 2*p0 + 2*q0 + 2*q1 + q2 + 4) >> 3));
+                setPix(plane, pix + 1*xs, uint((p0 + q0 + q1 + q2 + 2) >> 2));
+                setPix(plane, pix + 2*xs, uint((2*q3 + 3*q2 + q1 + q0 + p0 + 4) >> 3));
+            } else {
+                setPix(plane, pix, uint((2*q1 + q0 + p1 + 2) >> 2));
+            }
+        } else {
+            setPix(plane, pix - 1*xs, uint((2*p1 + p0 + q1 + 2) >> 2));
+            setPix(plane, pix, uint((2*q1 + q0 + p1 + 2) >> 2));
+        }
+    }
+}
+void edgeChromaIntra(int plane, int pix, int xs, int alpha, int beta) {
+    int p1 = int(getPix(plane, pix - 2*xs));
+    int p0 = int(getPix(plane, pix - 1*xs));
+    int q0 = int(getPix(plane, pix));
+    int q1 = int(getPix(plane, pix + 1*xs));
+    if (abs(p0-q0) < alpha && abs(p1-p0) < beta && abs(q1-q0) < beta) {
+        setPix(plane, pix - 1*xs, uint((2*p1 + p0 + q1 + 2) >> 2));
+        setPix(plane, pix, uint((2*q1 + q0 + p1 + 2) >> 2));
+    }
+}
+// deblock_luma_c / deblock_chroma_c / deblock_*_intra_c traversals
+void lumaC(int plane, int pix, int xs, int ys, int alpha, int beta, int tc0, int tc1, int tc2, int tc3) {
+    int tc[4]; tc[0]=tc0; tc[1]=tc1; tc[2]=tc2; tc[3]=tc3;
+    for (int i = 0; i < 4; i++) {
+        if (tc[i] < 0) { pix += 4*ys; continue; }
+        for (int d = 0; d < 4; d++, pix += ys) edgeLuma(plane, pix, xs, alpha, beta, tc[i]);
+    }
+}
+void chromaC(int plane, int pix, int height, int xs, int ys, int alpha, int beta, int tc0, int tc1, int tc2, int tc3) {
+    int tc[4]; tc[0]=tc0; tc[1]=tc1; tc[2]=tc2; tc[3]=tc3;
+    for (int i = 0; i < 4; i++) {
+        int t = tc[i];
+        if (t <= 0) { pix += height*ys; continue; }
+        for (int d = 0; d < height; d++, pix += ys-2)
+            for (int e = 0; e < 2; e++, pix++) edgeChroma(plane, pix, xs, alpha, beta, tc[i]);
+    }
+}
+void lumaIntraC(int plane, int pix, int xs, int ys, int alpha, int beta) {
+    for (int d = 0; d < 16; d++, pix += ys) edgeLumaIntra(plane, pix, xs, alpha, beta);
+}
+void chromaIntraC(int plane, int pix, int width, int height, int xs, int ys, int alpha, int beta) {
+    for (int d = 0; d < height; d++, pix += ys-2)
+        for (int e = 0; e < width; e++, pix++) edgeChromaIntra(plane, pix, xs, alpha, beta);
+}
+void lumaMbaffC(int plane, int pix, int stride, int alpha, int beta, int tc0, int tc1, int tc2, int tc3, bool intra) {
+    int tc[4]; tc[0]=tc0; tc[1]=tc1; tc[2]=tc2; tc[3]=tc3;
+    for (int d = 0; d < 8; d++, pix += stride) {
+        if (intra) edgeLumaIntra(plane, pix, 1, alpha, beta);
+        else edgeLuma(plane, pix, 1, alpha, beta, tc[d>>1]);
+    }
+}
+
+// mode: 0 luma inter (dir), 1 luma intra (dir), 2 chroma inter (dir, 420),
+//       3 chroma intra (dir, 420), 4 luma mbaff inter, 5 luma mbaff intra,
+//       6 chroma mbaff inter, 7 chroma mbaff intra
+void deblockEdge(int plane, int pix, int stride, int mbxy, int dir, int edge,
+                 int qp, int bChroma, int mode) {
+    int ia = qp + aOff + 24;
+    int ib = qp + bOff + 24;
+    int alpha = int(tables[ia]);
+    int beta = int(tables[88 + ib]);
+    if (alpha == 0 || beta == 0) return;
+    if (mode == 1 || mode == 3 || mode == 5 || mode == 7) {
+        // deblock_edge_intra: no strength test
+        if (mode == 1) { // luma, dir 0 = h (xs=1,ys=stride), dir1 = v (xs=stride,ys=1)
+            if (dir == 0) lumaIntraC(plane, pix, 1, stride, alpha, beta);
+            else lumaIntraC(plane, pix, stride, 1, alpha, beta);
+        } else if (mode == 3) {
+            if (dir == 0) chromaIntraC(plane, pix, 2, 8, 2, stride, alpha, beta);
+            else chromaIntraC(plane, pix, 1, 16, stride, 2, alpha, beta);
+        } else if (mode == 5) {
+            lumaMbaffC(plane, pix, stride, alpha, beta, 0,0,0,0, true);
+        } else { // 7 chroma mbaff intra
+            chromaIntraC(plane, pix, 2, 4, 2, stride, alpha, beta);
+        }
+        return;
+    }
+    uint bsw = bsBuf[16*mbxy + dir*8 + edge];
+    if (bsw == 0u) return; // M32(bS)
+    int tc0 = int(int(tables[176 + ia*4 + int(bsw & 255u)])) + bChroma;
+    int tc1 = int(int(tables[176 + ia*4 + int((bsw>>8) & 255u)])) + bChroma;
+    int tc2 = int(int(tables[176 + ia*4 + int((bsw>>16) & 255u)])) + bChroma;
+    int tc3 = int(int(tables[176 + ia*4 + int((bsw>>24) & 255u)])) + bChroma;
+    if (mode == 0) {
+        if (dir == 0) lumaC(plane, pix, 1, stride, alpha, beta, tc0, tc1, tc2, tc3);
+        else lumaC(plane, pix, stride, 1, alpha, beta, tc0, tc1, tc2, tc3);
+    } else if (mode == 2) {
+        if (dir == 0) chromaC(plane, pix, 2, 2, stride, alpha, beta, tc0, tc1, tc2, tc3);
+        else chromaC(plane, pix, 2, stride, 2, alpha, beta, tc0, tc1, tc2, tc3);
+    } else if (mode == 4) {
+        lumaMbaffC(plane, pix, stride, alpha, beta, tc0, tc1, tc2, tc3, false);
+    } else { // 6
+        chromaC(plane, pix, 1, 2, stride, alpha, beta, tc0, tc1, tc2, tc3);
+    }
+}
+
+// per-MB meta accessors
+int mbQp(int xy) { return int(meta[2*xy] & 255u); }
+int mbQpc(int xy) { return int((meta[2*xy]>>8) & 255u); }
+int mbSlice(int xy) { return int((meta[2*xy]>>16) & 255u); }
+int mbField(int xy) { return int((meta[2*xy]>>24) & 1u); }
+bool mbIntra(int xy) { return (meta[2*xy+1] & 1u) != 0u; }
+bool mbTrans8(int xy) { return (meta[2*xy+1] & 2u) != 0u; }
+bool mbD16(int xy) { return (meta[2*xy+1] & 4u) != 0u; }
+bool mbCbp(int xy) { return (meta[2*xy+1] & 8u) != 0u; }
+
+// scheduling state (single invocation)
+int gNeighbour, gMbXy, gMbInterlaced, gTopXy, gLeft0, gLeft1;
+const int MB_LEFT_B = 1, MB_TOP_B = 2;
+
+void cacheLoad(int mbX, int mbY) {
+    int onSliceEdges = disableIdc != 2 ? 1 : 0;
+    int mbStride = int(mbW);
+    gNeighbour = 0;
+    gMbXy = mbY * mbStride + mbX;
+    gMbInterlaced = paramInterlaced != 0u && mbField(gMbXy) != 0 ? 1 : 0;
+    int topY = mbY - (1 << gMbInterlaced);
+    gTopXy = mbX + mbStride * topY;
+    gLeft1 = gLeft0 = gMbXy - 1;
+    if (bMbaff != 0u) {
+        if ((mbY & 1) != 0) {
+            if (mbX != 0 && mbField(gMbXy - 1) != gMbInterlaced) gLeft0 -= mbStride;
+        } else {
+            if (gTopXy >= 0 && gMbInterlaced != 0 && mbField(gTopXy) == 0) { gTopXy += mbStride; topY++; }
+            if (mbX != 0 && mbField(gMbXy - 1) != gMbInterlaced) gLeft1 += mbStride;
+        }
+    }
+    if (mbX > 0 && (onSliceEdges != 0 || mbSlice(gLeft0) == mbSlice(gMbXy))) gNeighbour |= MB_LEFT_B;
+    if (mbY > gMbInterlaced && (onSliceEdges != 0 || mbSlice(gTopXy) == mbSlice(gMbXy))) gNeighbour |= MB_TOP_B;
+}
+
+void filterEdge(int pixY, int pixUV, int dir, int edge, int qp, int qpc, bool intra, bool trans8,
+                int mbxy, int stride2y, int stride2uv) {
+    if (((edge & 1) == 0) || !trans8) {
+        deblockEdge(0, pixY + 4*edge*(dir != 0 ? stride2y : 1), stride2y, mbxy, dir, edge, qp, 0, intra ? 1 : 0);
+        if ((edge & 1) == 0) { // CHROMA_420
+            int coff = edge * (dir != 0 ? 2*stride2uv : 4);
+            deblockEdge(1, pixUV + coff, stride2uv, mbxy, dir, edge, qpc, 1, intra ? 3 : 2);
+        }
+    }
+}
+
+void frameDeblockRow(int mbYStart) {
+    int bInterlaced = int(bMbaff);
+    int a = aOff, b = bOff;
+    int qpThresh = 15 - min(a, b) - max(0, chromaQpOff);
+    int stridey = int(strideY), strideuv = int(strideUV);
+    int mbY = mbYStart;
+    for (int mbX = 0; mbX < int(mbW); ) {
+        cacheLoad(mbX, mbY);
+        int mbXy = gMbXy;
+        bool trans8 = mbTrans8(mbXy);
+        bool intraCur = mbIntra(mbXy);
+        int pixy = int(offY) + 16*mbY*stridey + 16*mbX;
+        int pixuv = int(offUV) + 8*mbY*strideuv + 16*mbX;
+        if ((mbY & gMbInterlaced) != 0) {
+            pixy -= 15*stridey;
+            pixuv -= 7*strideuv;
+        }
+        int stride2y = stridey << gMbInterlaced;
+        int stride2uv = strideuv << gMbInterlaced;
+        int qp = mbQp(mbXy);
+        int qpc = mbQpc(mbXy);
+        bool firstOnly = (mbD16(mbXy) && !mbCbp(mbXy) && !intraCur) || qp <= qpThresh;
+
+        if ((gNeighbour & MB_LEFT_B) != 0) {
+            if (bInterlaced != 0 && mbField(gLeft0) != gMbInterlaced) {
+                int c = 1; // not chroma444
+                int lq0 = mbQp(gLeft0);
+                int lqp0 = (qp + lq0 + 1) >> 1;
+                int cqp0 = (qpc + mbQpc(gLeft0) + 1) >> 1;
+                bool intraD = intraCur || mbIntra(gLeft0);
+                deblockEdge(0, pixy, 2*stridey, mbXy, 0, 0, lqp0, 0, intraD ? 5 : 4);
+                deblockEdge(1, pixuv, 2*strideuv, mbXy, 0, 0, cqp0, c, intraD ? 7 : 6);
+                int offy = gMbInterlaced != 0 ? 4 : 0;
+                int offuv = gMbInterlaced != 0 ? 3 : 0; // 4 - CHROMA_V_SHIFT(1)
+                int lq1 = mbQp(gLeft1);
+                int lqp1 = (qp + lq1 + 1) >> 1;
+                int cqp1 = (qpc + mbQpc(gLeft1) + 1) >> 1;
+                bool intraD1 = intraCur || mbIntra(gLeft1);
+                deblockEdge(0, pixy + (stridey << offy), 2*stridey, mbXy, 0, 4, lqp1, 0, intraD1 ? 5 : 4);
+                deblockEdge(1, pixuv + (strideuv << offuv), 2*strideuv, mbXy, 0, 4, cqp1, c, intraD1 ? 7 : 6);
+            } else {
+                int qpl = mbQp(mbXy - 1);
+                int qpLeft = (qp + qpl + 1) >> 1;
+                int qpcLeft = (qpc + mbQpc(mbXy - 1) + 1) >> 1;
+                bool intraD = intraCur || mbIntra(mbXy - 1);
+                filterEdge(pixy, pixuv, 0, 0, qpLeft, qpcLeft, intraD, trans8, mbXy, stride2y, stride2uv);
+            }
+        }
+        if (!firstOnly) {
+            filterEdge(pixy, pixuv, 0, 1, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+            filterEdge(pixy, pixuv, 0, 2, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+            filterEdge(pixy, pixuv, 0, 3, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+        }
+        if ((gNeighbour & MB_TOP_B) != 0) {
+            if (bInterlaced != 0 && (mbY & 1) == 0 && gMbInterlaced == 0 && mbField(gTopXy) != 0) {
+                int mbnXy = mbXy - 2*int(mbW);
+                for (int j = 0; j < 2; j++, mbnXy += int(mbW)) {
+                    int qpt = mbQp(mbnXy);
+                    int qpTop = (qp + qpt + 1) >> 1;
+                    int qpcTop = (qpc + mbQpc(mbnXy) + 1) >> 1;
+                    if (intraCur || mbIntra(mbnXy)) bsBuf[16*mbXy + 1*8 + 4*j] = 0x03030303u;
+                    deblockEdge(0, pixy + j*stridey, 2*stridey, mbXy, 1, 4*j, qpTop, 0, 0);
+                    deblockEdge(1, pixuv + j*strideuv, 2*strideuv, mbXy, 1, 4*j, qpcTop, 1, 2);
+                }
+            } else {
+                int qpt = mbQp(gTopXy);
+                int qpTop = (qp + qpt + 1) >> 1;
+                int qpcTop = (qpc + mbQpc(gTopXy) + 1) >> 1;
+                bool intraTop = mbIntra(gTopXy);
+                bool intraD = intraCur || intraTop;
+                if (((bInterlaced == 0) || (gMbInterlaced == 0 && mbField(gTopXy) == 0)) && intraD) {
+                    filterEdge(pixy, pixuv, 1, 0, qpTop, qpcTop, true, trans8, mbXy, stride2y, stride2uv);
+                } else {
+                    if (intraD) bsBuf[16*mbXy + 1*8 + 0] = 0x03030303u;
+                    filterEdge(pixy, pixuv, 1, 0, qpTop, qpcTop, false, trans8, mbXy, stride2y, stride2uv);
+                }
+            }
+        }
+        if (!firstOnly) {
+            filterEdge(pixy, pixuv, 1, 1, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+            filterEdge(pixy, pixuv, 1, 2, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+            filterEdge(pixy, pixuv, 1, 3, qp, qpc, false, trans8, mbXy, stride2y, stride2uv);
+        }
+        // for-loop tail of x264_frame_deblock_row
+        mbX += ((~bInterlaced | mbY) & 1);
+        mbY ^= bInterlaced;
+    }
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    for (int y = 0; y < int(mbH); y += (bMbaff != 0u ? 2 : 1)) frameDeblockRow(y);
+}
