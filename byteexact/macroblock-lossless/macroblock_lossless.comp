@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lossless branches of encoder/macroblock.c (+ lossless helpers in
+// encoder/macroblock.h), translated from the C reference. One invocation
+// executes one macroblock operation sequentially, preserving C order.
+#version 450
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Push {
+    uint op, mode, chroma422, field, idx, aux, aux2, b_trellis;
+} push;
+layout(std430, binding = 0) buffer Src { uint src[]; };
+layout(std430, binding = 1) buffer Fdec { uint fdec[]; };
+layout(std430, binding = 2) buffer Coeff { uint coeff[]; };
+layout(std430, binding = 3) buffer Out { uint outp[]; };
+
+const int STRIDE = 32, ORIGIN = 40, FPLANE = 544;
+// scan8 from common/base.h (blocks 0..47, then LUMA_DC=48, CHROMA_DC=49,50)
+const int scan4f[16] = int[16](0,4,1,2,5,8,12,9,6,3,7,10,13,14,11,15);
+const int scan4fld[16] = int[16](0,1,4,2,3,5,6,7,8,9,10,11,12,13,14,15);
+const int scan8f[64] = int[64](
+    0,8,1,2,9,16,24,17, 10,3,4,11,18,25,32,40,
+    33,26,19,12,5,6,13,20, 27,34,41,48,56,49,42,35,
+    28,21,14,7,15,22,29,36, 43,50,57,58,51,44,37,30,
+    23,31,38,45,52,59,60,53, 46,39,47,54,61,62,55,63);
+const int scan8fld_[64] = int[64](
+    0,1,2,8,9,3,4,10, 16,11,5,6,7,12,17,24,
+    18,13,14,15,19,25,32,26, 20,21,22,23,27,33,40,34,
+    28,29,30,31,35,41,48,42, 36,37,38,39,43,49,50,44,
+    45,46,47,51,56,57,52,53, 54,55,58,59,60,61,62,63);
+const int yx1d[16] = int[16](0,4,1,5,8,12,9,13,2,6,3,7,10,14,11,15);
+const int lossDc422[8] = int[8](0,2,1,5,3,6,4,7);
+
+int scan8i(int i) {
+    // x264_scan8 verbatim values
+    const int s[51] = int[51](
+        12,13,20,21,14,15,22,23,28,29,36,37,30,31,38,39,
+        52,53,60,61,54,55,62,63,68,69,76,77,70,71,78,79,
+        92,93,100,101,94,95,102,103,108,109,116,117,110,111,118,119,
+        0,40,80);
+    return s[i];
+}
+int scan4(int i, bool fld) { return fld ? scan4fld[i] : scan4f[i]; }
+int scan8_(int i, bool fld) { return fld ? scan8fld_[i] : scan8f[i]; }
+
+// src kinds: 0=luma16 compact, 1=chroma420/422 compact (plane=ch), 2=444 plane p compact16
+int srcPix(int kind, int plane, int x, int y) {
+    if (kind == 1) return int(src[256 + plane*128 + y*8 + x]);
+    if (kind == 2) return int(src[plane*256 + y*16 + x]);
+    return int(src[y*16 + x]);
+}
+// source coordinate in the luma MB with margins (-1 -> extra top/left arrays, kind0)
+int srcCoord(int x, int y) {
+    if (y < 0) return int(src[512 + x]);
+    if (x < 0) return int(src[528 + y]);
+    return int(src[y*16 + x]);
+}
+int fdecPix(int plane, int x, int y) { return int(fdec[plane*FPLANE + ORIGIN + y*STRIDE + x]); }
+void setFdec(int plane, int x, int y, int v) { fdec[plane*FPLANE + ORIGIN + y*STRIDE + x] = uint(v); }
+
+// zigzag_sub_4x4 / sub_4x4ac (common/dct.c): residual in scan order, then COPY src->dst.
+// acOnly (sub_4x4ac): level[0]=0, dc=residual(0,0), nz excludes DC.
+void sub4(int kind, int plane, int bx, int by, int coeffIdx, bool acOnly, bool fld,
+          out int dcOut, out int nzOut) {
+    int res[16];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+        res[y*4+x] = srcPix(kind, plane, bx+x, by+y) - fdecPix(plane, bx+x, by+y);
+    dcOut = res[0];
+    int nz = 0;
+    for (int i = 0; i < 16; i++) {
+        int idx = scan4(i, fld);           // dct index x*4+y stored at level[i]
+        int x = idx / 4, y = idx % 4;
+        int v = res[y*4+x];
+        if (i == 0 && acOnly) v = 0;
+        else nz |= v;
+        coeff[coeffIdx*16 + i] = uint(v);
+    }
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+        setFdec(plane, bx+x, by+y, srcPix(kind, plane, bx+x, by+y));
+    nzOut = nz != 0 ? 1 : 0;
+}
+void sub8(int kind, int plane, int bx, int by, int coeffIdx, bool fld, out int nzOut) {
+    int res[64];
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+        res[y*8+x] = srcPix(kind, plane, bx+x, by+y) - fdecPix(plane, bx+x, by+y);
+    int nz = 0;
+    for (int i = 0; i < 64; i++) {
+        int idx = scan8_(i, fld);
+        int x = idx / 8, y = idx % 8;
+        int v = res[y*8+x];
+        nz |= v;
+        coeff[coeffIdx*64 + i] = uint(v);
+    }
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+        setFdec(plane, bx+x, by+y, srcPix(kind, plane, bx+x, by+y));
+    nzOut = nz != 0 ? 1 : 0;
+}
+void store8nnz(int p, int idx8, int nz) {
+    int s = scan8i(p*16 + idx8*4);
+    outp[s] = uint(nz); outp[s+1] = uint(nz); outp[s+8] = uint(nz); outp[s+9] = uint(nz);
+}
+// block (scan-order) index -> (bx,by) in 4x4 units, from block_idx_xy_fenc
+void blkXY(int i, out int bx, out int by) {
+    bx = (i&1) | (((i>>2)&1)<<1);
+    by = ((i>>1)&1) | (((i>>3)&1)<<1);
+}
+int clip255(int v) { return clamp(v, 0, 255); }
+
+// ---- predictors (common/predict.c scalar formulas) ----
+void pred16(int plane, int mode) { // modes: 0V 1H 2DC 3P 4DCL 5DCT 6DC128
+    if (mode == 2 || mode == 4 || mode == 5 || mode == 6) {
+        int dc = 128;
+        if (mode == 2) { dc = 0; for (int i = 0; i < 16; i++) dc += fdecPix(plane,-1,i) + fdecPix(plane,i,-1); dc = (dc+16)>>5; }
+        if (mode == 4) { dc = 0; for (int i = 0; i < 16; i++) dc += fdecPix(plane,-1,i); dc = (dc+8)>>4; }
+        if (mode == 5) { dc = 0; for (int i = 0; i < 16; i++) dc += fdecPix(plane,i,-1); dc = (dc+8)>>4; }
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) setFdec(plane,x,y,dc);
+    } else if (mode == 3) {
+        int H = 0, V = 0;
+        for (int i = 0; i <= 7; i++) {
+            H += (i+1) * (fdecPix(plane, 8+i, -1) - fdecPix(plane, 6-i, -1));
+            V += (i+1) * (fdecPix(plane, -1, 8+i) - fdecPix(plane, -1, 6-i));
+        }
+        int b = (5*H+32)>>6, c = (5*V+32)>>6;
+        int i00 = 16*(fdecPix(plane,-1,15)+fdecPix(plane,15,-1)) - b*7 - c*7 + 16;
+        for (int y = 0; y < 16; y++) { int pix = i00; for (int x = 0; x < 16; x++) { setFdec(plane,x,y,clip255(pix>>5)); pix += b; } i00 += c; }
+    } else if (mode == 0) {
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) setFdec(plane,x,y,fdecPix(plane,x,-1));
+    } else {
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) setFdec(plane,x,y,fdecPix(plane,-1,y));
+    }
+}
+void predChroma(int ch, int mode, int height) { // 0DC 1H 2V 3P 4DCL 5DCT 6DC128; plane=1+ch
+    int plane = 1 + ch;
+    if (mode == 6) { for (int y=0;y<height;y++) for(int x=0;x<8;x++) setFdec(plane,x,y,128); return; }
+    if (mode == 4) {
+        for (int y = 0; y < height; y++) {
+            int band = y/4, dc = 0;
+            for (int i = 0; i < 4; i++) dc += fdecPix(plane,-1,band*4+i);
+            int v = (dc+2)>>2;
+            for (int x = 0; x < 8; x++) setFdec(plane,x,y,v);
+        }
+        return;
+    }
+    if (mode == 5) {
+        for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++) {
+            int band = x/4, dc = 0;
+            for (int i = 0; i < 4; i++) dc += fdecPix(plane,band*4+i,-1);
+            setFdec(plane,x,y,(dc+2)>>2);
+        }
+        return;
+    }
+    if (mode == 0) {
+        int s[6]; for (int i=0;i<6;i++) s[i]=0;
+        for (int i = 0; i < 4; i++) {
+            s[0] += fdecPix(plane,i,-1); s[1] += fdecPix(plane,i+4,-1);
+            s[2] += fdecPix(plane,-1,i); s[3] += fdecPix(plane,-1,i+4);
+            if (height == 16) { s[4] += fdecPix(plane,-1,i+8); s[5] += fdecPix(plane,-1,i+12); }
+        }
+        int dc[8];
+        dc[0]=(s[0]+s[2]+4)>>3; dc[1]=(s[1]+2)>>2; dc[2]=(s[3]+2)>>2; dc[3]=(s[1]+s[3]+4)>>3;
+        if (height == 16) { dc[4]=(s[4]+2)>>2; dc[5]=(s[1]+s[4]+4)>>3; dc[6]=(s[5]+2)>>2; dc[7]=(s[1]+s[5]+4)>>3; }
+        for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++) setFdec(plane,x,y,dc[(y/4)*2 + x/4]);
+        return;
+    }
+    if (mode == 3) {
+        int H = 0, V = 0;
+        for (int i = 0; i < 4; i++) H += (i+1)*(fdecPix(plane,4+i,-1)-fdecPix(plane,2-i,-1));
+        if (height == 8) { for (int i=0;i<4;i++) V += (i+1)*(fdecPix(plane,-1,i+4)-fdecPix(plane,-1,2-i)); }
+        else { for (int i=0;i<8;i++) V += (i+1)*(fdecPix(plane,-1,i+8)-fdecPix(plane,-1,6-i)); }
+        int b = (17*H+16)>>5;
+        int c = height == 16 ? (5*V+32)>>6 : (17*V+16)>>5;
+        int i00 = 16*(fdecPix(plane,-1,height-1)+fdecPix(plane,7,-1)) - 3*b - (height/2-1)*c + 16;
+        for (int y = 0; y < height; y++) { int pix=i00; for(int x=0;x<8;x++){ setFdec(plane,x,y,clip255(pix>>5)); pix+=b; } i00+=c; }
+        return;
+    }
+    if (mode == 2) { for(int y=0;y<height;y++) for(int x=0;x<8;x++) setFdec(plane,x,y,fdecPix(plane,x,-1)); return; }
+    for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++) setFdec(plane,x,y,fdecPix(plane,-1,y));
+}
+// x264_predict_lossless_16x16 special V/H (copy from fenc, first row/col from fdec)
+void predLossless16(int plane, int mode) {
+    if (mode == 0) { // V
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++)
+            setFdec(plane,x,y, y==0 ? fdecPix(plane,x,-1) : srcCoord(x,y-1));
+    } else if (mode == 1) { // H
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++)
+            setFdec(plane,x,y, x==0 ? fdecPix(plane,-1,y) : srcCoord(x-1,y));
+    } else pred16(plane, mode);
+}
+void predLosslessChroma(int ch, int mode, int height) {
+    int plane = 1 + ch;
+    if (mode == 2) { // V
+        for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++)
+            setFdec(plane,x,y, y==0 ? fdecPix(plane,x,-1) : srcPix(1,ch,x,y-1));
+    } else if (mode == 1) { // H
+        for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++)
+            setFdec(plane,x,y, x==0 ? fdecPix(plane,-1,y) : srcPix(1,ch,x-1,y));
+    } else predChroma(ch, mode, height);
+}
+
+void main() {
+    bool fld = push.field != 0;
+    int op = int(push.op);
+    // trellis branch selection: lossless overrides trellis/decimate (pure selection logic)
+    outp[131] = 0u; // (b_trellis && !b_lossless)
+    outp[132] = 0u; // decimate effective in lossless paths
+    if (op == 0) { // mb_encode_i16x16 lossless (plane 0)
+        predLossless16(0, int(push.mode));
+        int dcblk[16]; int blockCbp = 0;
+        for (int i = 0; i < 16; i++) {
+            int bx, by; blkXY(i, bx, by);
+            int dc, nz;
+            sub4(0, 0, bx*4, by*4, i, true, fld, dc, nz);
+            dcblk[yx1d[i]] = dc;
+            outp[scan8i(i)] = uint(nz);
+            blockCbp |= nz;
+        }
+        outp[128] = uint(blockCbp * 0xf);
+        int any = 0; for (int i = 0; i < 16; i++) any |= dcblk[i];
+        outp[scan8i(48)] = uint(any != 0 ? 1 : 0);
+        for (int i = 0; i < 16; i++) coeff[512 + i] = uint(dcblk[scan4(i, fld)]);
+    } else if (op == 1) { // mb_encode_chroma_internal lossless (aux=1 intra predict)
+        int c422 = int(push.chroma422);
+        int count = c422 != 0 ? 8 : 4;
+        int height = c422 != 0 ? 16 : 8;
+        // zero nnz ranges (M16 writes at scan8[16],18,32,34 [+24,26,40,42])
+        int zidx[8] = int[8](16,18,32,34,24,26,40,42);
+        for (int k = 0; k < 4 + c422*4; k++) { int s = scan8i(zidx[k]); outp[s]=0u; outp[s+1]=0u; }
+        outp[129] = 0u;
+        int base = 0; int dcAny = 0;
+        for (int ch = 0; ch < 2; ch++) {
+            if (push.aux != 0) predLosslessChroma(ch, int(push.mode), height);
+            int dcarr[8];
+            for (int i = 0; i < count; i++) {
+                int bx = 4*(i&1), by = 4*(i>>1);
+                int slot = i + (c422 != 0 ? (i&4) : 0);
+                int dc, nz;
+                sub4(1, 1+ch, bx, by, 34 + slot + ch*16, true, fld, dc, nz);
+                dcarr[c422 != 0 ? lossDc422[i] : i] = dc;
+                outp[scan8i(16+slot+ch*16)] = uint(nz);
+                base |= nz;
+            }
+            int any = 0;
+            for (int i = 0; i < count; i++) { any |= dcarr[i]; coeff[528 + ch*8 + i] = uint(dcarr[i]); }
+            int nzdc = any != 0 ? 1 : 0;
+            outp[scan8i(49+ch)] = uint(nzdc);
+            dcAny |= nzdc;
+        }
+        outp[129] = uint(base + (dcAny | base));
+    } else if (op == 2) { // inter lossless 4x4, supplied prediction already in fdec
+        outp[scan8i(48)] = 0u; outp[128] = 0u;
+        int cbp = 0;
+        for (int i = 0; i < 16; i++) {
+            int bx, by; blkXY(i, bx, by);
+            int dc, nz;
+            sub4(0, 0, bx*4, by*4, i, false, fld, dc, nz);
+            outp[scan8i(i)] = uint(nz);
+            cbp |= nz << (i>>2);
+        }
+        outp[128] = uint(cbp);
+    } else if (op == 3) { // inter lossless 8x8, supplied prediction
+        outp[scan8i(48)] = 0u; outp[128] = 0u;
+        int cbp = 0;
+        for (int i8 = 0; i8 < 4; i8++) {
+            int nz;
+            sub8(0, 0, 8*(i8&1), 8*(i8>>1), 4 + i8, fld, nz);
+            store8nnz(0, i8, nz);
+            cbp |= nz << i8;
+        }
+        outp[128] = uint(cbp);
+    } else if (op == 4) { // x264_mb_encode_i4x4 lossless, single block (idx)
+        int idx = int(push.idx);
+        int bx, by; blkXY(idx, bx, by);
+        bx *= 4; by *= 4;
+        if (push.mode == 0) { // predict_lossless_4x4 V
+            for (int y=0;y<4;y++) for(int x=0;x<4;x++)
+                setFdec(0,bx+x,by+y, y==0 ? fdecPix(0,bx+x,by-1) : srcCoord(bx+x,by+y-1));
+        } else if (push.mode == 1) { // H
+            for (int y=0;y<4;y++) for(int x=0;x<4;x++)
+                setFdec(0,bx+x,by+y, x==0 ? fdecPix(0,bx-1,by+y) : srcCoord(bx+x-1,by+y));
+        } // else: predict_4x4 already applied by caller (supplied in fdec)
+        int dc, nz;
+        sub4(0, 0, bx, by, idx, false, fld, dc, nz);
+        outp[scan8i(idx)] = uint(nz);
+        outp[128] = uint(nz << (idx>>2));
+    } else if (op == 5) { // x264_mb_encode_i8x8 lossless, supplied prediction (idx)
+        int idx = int(push.idx);
+        int nz;
+        sub8(0, 0, 8*(idx&1), 8*(idx>>1), 4+idx, fld, nz);
+        store8nnz(0, idx, nz);
+        outp[128] = uint(nz << idx);
+    } else if (op == 6) { // macroblock_encode_p8x8_internal lossless (aux=transform8, aux2=plane_count-1? use aux2 bit0 =444)
+        int i8 = int(push.idx);
+        int x = i8&1, y = i8>>1;
+        int planes = int(push.aux2) + 1;
+        bool is444 = push.chroma422 == 2u;
+        int c422 = push.chroma422 == 1u ? 1 : 0;
+        outp[128] = uint(int(outp[128]) & ~(1<<i8));
+        for (int p = 0; p < planes; p++) {
+            int kind = is444 ? 2 : 0;
+            if (is444) kind = 2;
+            int nnz8 = 0;
+            if (push.aux != 0) {
+                sub8(kind, p, 8*x, 8*y, 4+i8 + (is444 ? p*4 : 0), fld, nnz8);
+                store8nnz(p, i8, nnz8);
+            } else {
+                for (int i4 = i8*4; i4 < i8*4+4; i4++) {
+                    int bx, by; blkXY(i4, bx, by);
+                    int dc, nz;
+                    sub4(kind, p, bx*4, by*4, p*16+i4, false, fld, dc, nz);
+                    outp[scan8i(p*16+i4)] = uint(nz);
+                    nnz8 |= nz;
+                }
+            }
+            outp[128] = uint(int(outp[128]) | (nnz8<<i8));
+        }
+        if (!is444 && planes == 1) {
+            for (int ch = 0; ch < 2; ch++) {
+                int rows = c422 != 0 ? 8 : 4;
+                for (int i4x4 = 0; i4x4 <= c422; i4x4++) {
+                    int offset = c422 != 0 ? 8*y + 2*i4x4 + x : i8;
+                    int dc, nz;
+                    sub4(1, 1+ch, 4*x, rows*y + 4*i4x4, 34 + offset + ch*16, true, fld, dc, nz);
+                    outp[scan8i(16+offset+ch*16)] = uint(nz);
+                }
+            }
+            outp[129] = 2u; // 0x02 constant
+        }
+    } else if (op == 7) { // macroblock_encode_p4x4_internal lossless (aux2=planes-1)
+        int idx = int(push.idx);
+        int bx, by; blkXY(idx, bx, by);
+        int planes = int(push.aux2) + 1;
+        bool is444 = push.chroma422 == 2u;
+        for (int p = 0; p < planes; p++) {
+            int kind = is444 ? 2 : 0;
+            int dc, nz;
+            sub4(kind, p, bx*4, by*4, p*16+idx, false, fld, dc, nz);
+            outp[scan8i(p*16+idx)] = uint(nz);
+        }
+    } else if (op == 8) { // I_PCM branch of macroblock_encode_internal
+        int planes = int(push.aux) + 1; // aux+1 = plane_count
+        outp[128] = 0u;
+        for (int p = 0; p < planes; p++) outp[scan8i(48+p)] = 0u;
+        bool is444 = push.chroma422 == 2u;
+        for (int p = 0; p < planes; p++) {
+            int kind = is444 ? 2 : 0;
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++)
+                setFdec(p, x, y, srcPix(kind, p, x, y));
+        }
+        if (push.aux2 != 0 && !is444) {
+            int height = push.chroma422 != 0 ? 16 : 8;
+            for (int ch = 0; ch < 2; ch++)
+                for (int y = 0; y < height; y++) for (int x = 0; x < 8; x++)
+                    setFdec(1+ch, x, y, srcPix(1, ch, x, y));
+        }
+    }
+}

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Ported from x264-vulkan/encoder/cabac.c (inter/B CABAC syntax) +
+// x264-vulkan/common/cabac.c (arithmetic). Sequential, one invocation per
+// case (a slice), mirroring encoder.c slice loop: terminal before every
+// MB after the first, mb_skip bin, then macroblock_write_cabac_internal
+// inter branches. See README.md for layout.
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Tab { int tab[]; };
+layout(set = 0, binding = 1) readonly buffer In { int inp[]; };
+layout(set = 0, binding = 2) readonly buffer Coef { int coef[]; };
+layout(set = 0, binding = 3) buffer Out { uint outp[]; };
+layout(push_constant) uniform Push { uint caseCount; } push;
+
+const int TAB_RANGE = 0;        // 64x4
+const int TAB_TRANS = 256;      // 128x2
+const int TAB_RENORM = 512;     // 64
+const int TAB_SIG8 = 576;       // 64 (frame)
+const int TAB_LAST8 = 640;      // 64 (63 used)
+const int TAB_CTXINIT = 704;    // 3 x 460 x 2 (PB models 0..2)
+
+const int CASE_IN_STRIDE = 64 + 8*512;
+const int MB_STRIDE = 512;
+const int COEF_STRIDE = 640;
+const int OUT_STRIDE = 2560;
+const int OUT_CTX = 2048;
+const int MAXBYTES = 2048;
+const int NCTX = 460;
+
+const int SLICE_P = 1, SLICE_B = 2;
+const int P_L0 = 4, P_8x8 = 5, P_SKIP = 6;
+const int B_DIRECT = 7, B_L0_L0 = 8, B_BI_BI = 16, B_8x8 = 17, B_SKIP = 18;
+const int D_16x8 = 14, D_8x16 = 15, D_16x16 = 16;
+
+// x264_significant_coeff_flag_offset[MB_INTERLACED=0], last, level (common/tables.c)
+const int SIG_OFF[16] = int[16](105,120,134,149,152,402,484,499,513,660,528,543,557,718,0,0);
+const int LAST_OFF[16] = int[16](166,181,195,210,213,417,572,587,601,690,616,631,645,748,0,0);
+const int LEVEL_OFF[16] = int[16](227,237,247,257,266,426,952,962,972,708,982,992,1002,766,0,0);
+const int COUNT_M1[14] = int[14](15,14,15,3,14,63,15,14,15,63,15,14,15,63);
+const int CBF_BASE[14] = int[14](85,89,93,97,101,1012,460,464,468,1016,472,476,480,1020);
+const int L1_CTX[8] = int[8](1,2,3,4,0,0,0,0);
+const int GT1_CTX[8] = int[8](5,5,5,5,6,7,8,9);
+const int L1_TR[8] = int[8](1,2,3,3,4,5,6,7);
+const int GT1_TR[8] = int[8](4,4,4,4,5,6,7,7);
+// x264_mb_type_list_table (common/macroblock.h), flat [type][list][part2]
+const int TYPE_LIST[19*4] = int[19*4](
+  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+  1,1,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0,
+  1,1,0,0, 1,0,0,1, 1,1,0,1, 0,1,1,0,
+  0,0,1,1, 0,1,1,1, 1,1,1,0, 1,0,1,1,
+  1,1,1,1, 0,0,0,0, 0,0,0,0);
+// x264_mb_partition_listX_table flat [list][parttype 0..16]
+const int PART_LISTX[2*17] = int[2*17](
+  1,1,1,1, 0,0,0,0, 1,1,1,1, 0, 0,0,0,0,
+  0,0,0,0, 1,1,1,1, 1,1,1,1, 0, 0,0,0,0);
+const int CTXES_MVD[8] = int[8](3,4,5,6,6,6,6,6);
+
+struct Coder { int low, range, queue, outstanding, position; };
+int g_case; // out base
+int g_mbBase; // inp offset of current MB record
+int g_coefBase; // coef offset of current MB
+int g_frame;
+
+int mbIndex() { return (g_mbBase - 64) / MB_STRIDE; }
+int mb(int off) { return inp[g_case*CASE_IN_STRIDE + 64 + mbIndex()*MB_STRIDE + off]; }
+
+void writeByte(int position, uint value) {
+    if (position < MAXBYTES) outp[g_case*OUT_STRIDE+position] = value;
+}
+void putByte(inout Coder c) {
+    if (c.queue < 0) return;
+    int outputByte = c.low >> (c.queue + 10);
+    c.low &= (0x400 << c.queue) - 1;
+    c.queue -= 8;
+    if ((outputByte & 255) == 255) { ++c.outstanding; return; }
+    int carry = outputByte >> 8;
+    if (carry != 0 && c.position <= MAXBYTES && c.position >= 1)
+        outp[g_case*OUT_STRIDE+c.position-1] = (outp[g_case*OUT_STRIDE+c.position-1] + uint(carry)) & 255u;
+    while (c.outstanding > 0) { writeByte(c.position++, uint(carry-1)&255u); --c.outstanding; }
+    writeByte(c.position++, uint(outputByte)&255u);
+}
+void renorm(inout Coder c) {
+    int shift = tab[TAB_RENORM + (c.range >> 3)];
+    c.range <<= shift; c.low <<= shift; c.queue += shift; putByte(c);
+}
+void dec(inout Coder c, int index, int bit) {
+    int state = int(outp[g_case*OUT_STRIDE+OUT_CTX+index]);
+    int lps = tab[TAB_RANGE + (state>>1)*4 + ((c.range>>6)-4)];
+    c.range -= lps;
+    if (bit != (state & 1)) { c.low += c.range; c.range = lps; }
+    outp[g_case*OUT_STRIDE+OUT_CTX+index] = uint(tab[TAB_TRANS + state*2 + bit]);
+    renorm(c);
+}
+void bypass(inout Coder c, int b) { // b negated in x264 API
+    c.low <<= 1; c.low += b & c.range; ++c.queue; putByte(c);
+}
+const int BYPASS_LUT[16] = int[16](-1,0x2,0x14,0x68,0x1d0,0x7a0,0x1f40,0x7e80,0x1fd00,0x7fa00,0x1ff400,0x7fe800,0x1ffd000,0x7ffa000,0x1fff4000,0x7ffe8000);
+void ueBypass(inout Coder c, int expBits, int value) {
+    uint v = uint(value + (1 << expBits));
+    int k = findMSB(v);
+    uint x = (uint(BYPASS_LUT[k-expBits]) << expBits) + v;
+    k = 2*k + 1 - expBits;
+    int chunk = ((k-1)&7)+1;
+    do { k -= chunk; c.low <<= chunk; c.low += int((x>>uint(k))&255u)*c.range; c.queue += chunk; putByte(c); chunk = 8; } while (k > 0);
+}
+void terminal(inout Coder c) { c.range -= 2; renorm(c); }
+void flush(inout Coder c) {
+    c.low += c.range - 2; c.low |= 1; c.low <<= 9; c.queue += 9;
+    putByte(c); putByte(c);
+    c.low <<= -c.queue;
+    c.low |= ((0x35a4e4f5 >> (g_frame & 31)) & 1) << 10;
+    c.queue = 0; putByte(c);
+    while (c.outstanding > 0) { writeByte(c.position++, 255u); --c.outstanding; }
+}
+
+// ---- cabac_ref_internal (list, idx, bframe) ----
+void refInternal(inout Coder c, int list, int idx, int bframe) {
+    int i8 = idx;
+    int refA = mb(64 + list*16 + i8);
+    int refB = mb(96 + list*16 + i8);
+    int ctx = 0;
+    if (refA > 0 && (bframe == 0 || mb(128+i8) == 0)) ctx++;
+    if (refB > 0 && (bframe == 0 || mb(144+i8) == 0)) ctx += 2;
+    for (int r = mb(32 + list*16 + i8); r > 0; --r) { dec(c, 54+ctx, 1); ctx = (ctx>>2)+4; }
+    dec(c, 54+ctx, 0);
+}
+// ---- cabac_mvd_cpn ----
+int mvdCpn(inout Coder c, int l, int mvd, int ctx) {
+    int ctxbase = l != 0 ? 47 : 40;
+    if (mvd == 0) { dec(c, ctxbase+ctx, 0); return 0; }
+    int iAbs = abs(mvd);
+    dec(c, ctxbase+ctx, 1);
+    if (iAbs < 9) {
+        for (int i = 1; i < iAbs; ++i) dec(c, ctxbase+CTXES_MVD[i-1], 1);
+        dec(c, ctxbase+CTXES_MVD[iAbs-1], 0);
+    } else {
+        for (int i = 1; i < 9; ++i) dec(c, ctxbase+CTXES_MVD[i-1], 1);
+        ueBypass(c, 3, iAbs-9);
+    }
+    bypass(c, mvd >> 31);
+    return min(iAbs, 66);
+}
+// cabac_mvd: ctx from x264_cabac_mvd_sum(left,top) over packed neighbour magnitudes
+void cabacMvd(inout Coder c, int list, int idx) {
+    int packedL = mb(224 + list*16 + idx);
+    int packedT = mb(256 + list*16 + idx);
+    int a0 = (packedL & 255) + (packedT & 255);
+    int a1 = ((packedL >> 8) & 255) + ((packedT >> 8) & 255);
+    int amvd0 = int(a0 > 2) + int(a0 > 32);
+    int amvd1 = int(a1 > 2) + int(a1 > 32);
+    int amvd = amvd0 + (amvd1 << 8);
+    mvdCpn(c, 0, mb(160 + list*16 + idx), amvd & 255);
+    mvdCpn(c, 1, mb(192 + list*16 + idx), (amvd >> 8) & 255);
+}
+void subPartP(inout Coder c, int iSub) {
+    if (iSub == 3) { dec(c, 21, 1); return; }
+    dec(c, 21, 0);
+    if (iSub == 1) dec(c, 22, 0);
+    else { dec(c, 22, 1); dec(c, 23, iSub == 2 ? 1 : 0); }
+}
+void subPartB(inout Coder c, int iSub) {
+    if (iSub == 12) { dec(c, 36, 0); return; }
+    dec(c, 36, 1);
+    if (iSub == 11) { dec(c, 37, 1); dec(c, 38, 0); dec(c, 39, 0); dec(c, 39, 0); return; }
+    dec(c, 37, 0); dec(c, 39, iSub == 7 ? 1 : 0);
+}
+void mvd8x8(inout Coder c, int i) {
+    int sub = mb(2+i);
+    if (sub == 3) cabacMvd(c, 0, 4*i);
+    else if (sub == 1) { cabacMvd(c, 0, 4*i+0); cabacMvd(c, 0, 4*i+2); }
+    else if (sub == 2) { cabacMvd(c, 0, 4*i+0); cabacMvd(c, 0, 4*i+1); }
+    else if (sub == 0) { cabacMvd(c, 0, 4*i+0); cabacMvd(c, 0, 4*i+1); cabacMvd(c, 0, 4*i+2); cabacMvd(c, 0, 4*i+3); }
+}
+int typeList(int type, int list, int j) { return TYPE_LIST[type*4 + list*2 + j]; }
+
+void headerP(inout Coder c) {
+    int type = mb(0);
+    if (type == P_L0) {
+        dec(c, 14, 0);
+        int part = mb(1);
+        if (part == D_16x16) {
+            dec(c, 15, 0); dec(c, 16, 0);
+            if (mb(480) > 1) refInternal(c, 0, 0, 0);
+            cabacMvd(c, 0, 0);
+        } else if (part == D_16x8) {
+            dec(c, 15, 1); dec(c, 17, 1);
+            if (mb(480) > 1) { refInternal(c, 0, 0, 0); refInternal(c, 0, 8, 0); }
+            cabacMvd(c, 0, 0); cabacMvd(c, 0, 8);
+        } else {
+            dec(c, 15, 1); dec(c, 17, 0);
+            if (mb(480) > 1) { refInternal(c, 0, 0, 0); refInternal(c, 0, 4, 0); }
+            cabacMvd(c, 0, 0); cabacMvd(c, 0, 4);
+        }
+    } else if (type == P_8x8) {
+        dec(c, 14, 0); dec(c, 15, 0); dec(c, 16, 1);
+        for (int i = 0; i < 4; ++i) subPartP(c, mb(2+i));
+        if (mb(480) > 1) { refInternal(c,0,0,0); refInternal(c,0,4,0); refInternal(c,0,8,0); refInternal(c,0,12,0); }
+        for (int i = 0; i < 4; ++i) mvd8x8(c, i);
+    }
+}
+void headerB(inout Coder c) {
+    int type = mb(0);
+    int ctx = 0;
+    if (mb(12) != 0 && mb(14) != B_SKIP && mb(14) != B_DIRECT) ctx++;
+    if (mb(13) != 0 && mb(15) != B_SKIP && mb(15) != B_DIRECT) ctx += 2;
+    if (type == B_DIRECT) { dec(c, 27+ctx, 0); return; }
+    dec(c, 27+ctx, 1);
+    if (type == B_8x8) {
+        dec(c, 30, 1); dec(c, 31, 1); dec(c, 32, 1); dec(c, 32, 1); dec(c, 32, 1);
+        for (int i = 0; i < 4; ++i) subPartB(c, mb(2+i));
+        if (mb(480) > 1) for (int i = 0; i < 4; ++i) if (PART_LISTX[mb(2+i)] != 0) refInternal(c, 0, 4*i, 1);
+        if (mb(481) > 1) for (int i = 0; i < 4; ++i) if (PART_LISTX[17+mb(2+i)] != 0) refInternal(c, 1, 4*i, 1);
+        for (int i = 0; i < 4; ++i) if (PART_LISTX[mb(2+i)] != 0) cabacMvd(c, 0, 4*i);
+        for (int i = 0; i < 4; ++i) if (PART_LISTX[17+mb(2+i)] != 0) cabacMvd(c, 1, 4*i);
+    } else if (type >= B_L0_L0 && type <= B_BI_BI) {
+        const int MB_BITS[27] = int[27](0x31,0x29,0x4, 0x35,0x2d,0, 0x43,0x63,0, 0x3d,0x2f,0, 0x39,0x25,0x6, 0x53,0x73,0, 0x4b,0x6b,0, 0x5b,0x7b,0, 0x47,0x67,0x21);
+        int idx = (type - B_L0_L0)*3 + (mb(1) - D_16x8);
+        int bits = MB_BITS[idx];
+        dec(c, 30, bits & 1);
+        dec(c, 32-(bits&1), (bits>>1)&1); bits >>= 2;
+        if (bits != 1) {
+            dec(c, 32, bits&1); bits >>= 1;
+            dec(c, 32, bits&1); bits >>= 1;
+            dec(c, 32, bits&1); bits >>= 1;
+            if (bits != 1) dec(c, 32, bits&1);
+        }
+        int part = mb(1);
+        if (mb(480) > 1) {
+            if (typeList(type,0,0) != 0) refInternal(c, 0, 0, 1);
+            if (typeList(type,0,1) != 0 && part != D_16x16) refInternal(c, 0, 8 >> (part == D_8x16 ? 1 : 0), 1);
+        }
+        if (mb(481) > 1) {
+            if (typeList(type,1,0) != 0) refInternal(c, 1, 0, 1);
+            if (typeList(type,1,1) != 0 && part != D_16x16) refInternal(c, 1, 8 >> (part == D_8x16 ? 1 : 0), 1);
+        }
+        for (int list = 0; list < 2; ++list) {
+            if (part == D_16x16) { if (typeList(type,list,0) != 0) cabacMvd(c, list, 0); }
+            else if (part == D_16x8) {
+                if (typeList(type,list,0) != 0) cabacMvd(c, list, 0);
+                if (typeList(type,list,1) != 0) cabacMvd(c, list, 8);
+            } else {
+                if (typeList(type,list,0) != 0) cabacMvd(c, list, 0);
+                if (typeList(type,list,1) != 0) cabacMvd(c, list, 4);
+            }
+        }
+    }
+}
+void cbpLuma(inout Coder c) {
+    int cbp = mb(6), l = mb(16), t = mb(17);
+    dec(c, 76-((l>>1)&1)-((t>>1)&2), cbp&1);
+    dec(c, 76-(cbp&1)-((t>>2)&2), (cbp>>1)&1);
+    dec(c, 76-((l>>3)&1)-((cbp<<1)&2), (cbp>>2)&1);
+    dec(c, 76-((cbp>>2)&1)-(cbp&2), (cbp>>3)&1);
+}
+void cbpChroma(inout Coder c) {
+    int a = mb(16) & 48, b = mb(17) & 48, ctx = 0;
+    if (a != 0 && mb(16) != -1) ctx++;
+    if (b != 0 && mb(17) != -1) ctx += 2;
+    if (mb(7) == 0) dec(c, 77+ctx, 0);
+    else {
+        dec(c, 77+ctx, 1);
+        ctx = 4; if (a == 32) ctx++; if (b == 32) ctx += 2;
+        dec(c, 77+ctx, mb(7)>>1);
+    }
+}
+int qpDeltaOut;
+void qpDelta(inout Coder c) {
+    int dqp = mb(8) - mb(9);
+    int ctx = mb(10);
+    int qp = mb(8);
+    if (dqp != 0) {
+        dqp *= 2; int val = 1 - dqp; if (val < 0) val = dqp; val--;
+        if (val >= 51 && val != 52) val = 2*51+1 - val;
+        do { dec(c, 60+ctx, 1); ctx = 2+(ctx>>1); } while (--val != 0);
+    }
+    dec(c, 60+ctx, 0);
+    qpDeltaOut = qp;
+}
+int coeffAt(int base, int i) { return coef[g_coefBase + base + i]; }
+int coeffLast(int base, int countM1) {
+    int last = countM1;
+    while (last >= 0 && coeffAt(base, last) == 0) --last;
+    return last;
+}
+void blockResidual(inout Coder c, int cat, int base) {
+    int countM1 = COUNT_M1[cat];
+    int ctxSig = SIG_OFF[cat], ctxLast = LAST_OFF[cat], ctxLevel = LEVEL_OFF[cat];
+    int last = coeffLast(base, countM1);
+    int coeffs[64]; int coeffIdx = -1;
+    int i = 0;
+    while (true) {
+        int sigOff = countM1 == 63 ? tab[TAB_SIG8+i] : i;
+        int lastOff = countM1 == 63 ? tab[TAB_LAST8+i] : i;
+        int v = coeffAt(base, i);
+        if (v != 0) {
+            coeffs[++coeffIdx] = v;
+            dec(c, ctxSig+sigOff, 1);
+            if (i == last) { dec(c, ctxLast+lastOff, 1); break; }
+            dec(c, ctxLast+lastOff, 0);
+        } else dec(c, ctxSig+sigOff, 0);
+        if (++i == countM1) { coeffs[++coeffIdx] = coeffAt(base, i); break; }
+    }
+    int node = 0;
+    do {
+        int coeff = coeffs[coeffIdx];
+        int mag = abs(coeff);
+        int ctx = ctxLevel + L1_CTX[node];
+        if (mag > 1) {
+            dec(c, ctx, 1);
+            ctx = ctxLevel + GT1_CTX[node];
+            for (int r = min(mag,15)-2; r > 0; --r) dec(c, ctx, 1);
+            if (mag < 15) dec(c, ctx, 0); else ueBypass(c, 0, mag-15);
+            node = GT1_TR[node];
+        } else { dec(c, ctx, 0); node = L1_TR[node]; }
+        bypass(c, coeff >> 31);
+    } while (--coeffIdx >= 0);
+}
+int cbfCtx(int cat, int idx, int bDc) {
+    int base = CBF_BASE[cat];
+    if (bDc != 0) {
+        int j = idx - 48;
+        int nza, nzb;
+        if (cat == 3) {
+            nza = mb(16) != -1 ? ((mb(16) >> (8+j)) & 1) : 0;
+            nzb = mb(17) != -1 ? ((mb(17) >> (8+j)) & 1) : 0;
+        } else {
+            nza = (mb(16) >> (8+j)) & 1; nzb = (mb(17) >> (8+j)) & 1;
+        }
+        return base + 2*nzb + nza;
+    } else {
+        int nza = mb(352+idx), nzb = mb(416+idx);
+        // b_intra == 0 for inter (x264_constant_p branch)
+        return base + ((2*nzb + nza) & 0x7f);
+    }
+}
+void blockResidualCbf(inout Coder c, int cat, int idx, int base, int bDc) {
+    int ctx = cbfCtx(cat, idx, bDc);
+    if (mb(288+idx) != 0) { dec(c, ctx, 1); blockResidual(c, cat, base); }
+    else dec(c, ctx, 0);
+}
+void residualPart(inout Coder c) {
+    if (mb(19) != 0) {
+        for (int i = 0; i < 4; ++i) if ((mb(6) & (1<<i)) != 0) blockResidual(c, 5, 256+i*64);
+    } else {
+        for (int i8 = 0; i8 < 4; ++i8) if ((mb(6) & (1<<i8)) != 0)
+            for (int i = 0; i < 4; ++i) {
+                int idx = i + i8*4;
+                blockResidualCbf(c, 2, idx, idx*16, 0);
+            }
+    }
+    if (mb(7) != 0) {
+        blockResidualCbf(c, 3, 49, 512, 1);
+        blockResidualCbf(c, 3, 50, 516, 1);
+        if (mb(7) == 2) {
+            int order = 0;
+            for (int i = 16; i < 48; i += 16)
+                for (int j = i; j < i+4; ++j, ++order)
+                    blockResidualCbf(c, 4, j, 520+order*15, 0);
+        }
+    }
+}
+void writeMb(inout Coder c, int sliceType) {
+    int type = mb(0);
+    if (sliceType == SLICE_P) headerP(c); else headerB(c);
+    cbpLuma(c); cbpChroma(c);
+    if (mb(20) != 0 && mb(6) != 0) dec(c, 399+mb(18), mb(19));
+    if (mb(6) != 0 || mb(7) != 0) { qpDelta(c); residualPart(c); }
+}
+void main() {
+    if (gl_LocalInvocationIndex != 0 || gl_GlobalInvocationID.x != 0) return;
+    for (uint cs = 0; cs < push.caseCount; ++cs) {
+        g_case = int(cs);
+        int inBase = g_case*CASE_IN_STRIDE;
+        int mbCount = inp[inBase+0];
+        int sliceType = inp[inBase+1];
+        int qp = inp[inBase+2];
+        int model = inp[inBase+3];
+        g_frame = inp[inBase+4];
+        int finish = inp[inBase+5];
+        for (int i = 0; i < NCTX; ++i) {
+            int m = tab[TAB_CTXINIT + (model*460+i)*2];
+            int n = tab[TAB_CTXINIT + (model*460+i)*2 + 1];
+            int state = clamp(((m*qp)>>4)+n, 1, 126);
+            outp[g_case*OUT_STRIDE+OUT_CTX+i] = uint((min(state,127-state)<<1) | (state>>6));
+        }
+        for (int i = 0; i < MAXBYTES; ++i) outp[g_case*OUT_STRIDE+i] = 0;
+        Coder c = Coder(0, 0x1fe, -9, 0, 1);
+        for (int k = 0; k < mbCount; ++k) {
+            g_mbBase = 64 + k*MB_STRIDE;
+            g_coefBase = ((g_case*8) + k) * COEF_STRIDE; // host packs coeff bank by global MB slot (case*8+k is wrong if mbCount<8 next case: host uses same formula)
+            int type = mb(0);
+            if (k > 0) terminal(c);
+            if (type == P_SKIP || type == B_SKIP) {
+                int ctx = mb(11) + 11 + (sliceType != SLICE_P ? 13 : 0);
+                dec(c, ctx, 1);
+            } else {
+                if (sliceType != 0) {
+                    int ctx = mb(11) + 11 + (sliceType != SLICE_P ? 13 : 0);
+                    dec(c, ctx, 0);
+                }
+                writeMb(c, sliceType);
+            }
+            qpDeltaOut = mb(8);
+        }
+        if (finish != 0) flush(c);
+        int mo = g_case*OUT_STRIDE + 2508;
+        outp[mo+0] = uint(c.low); outp[mo+1] = uint(c.range); outp[mo+2] = uint(c.queue);
+        outp[mo+3] = uint(c.outstanding); outp[mo+4] = uint(c.position); outp[mo+5] = uint(qpDeltaOut);
+    }
+}

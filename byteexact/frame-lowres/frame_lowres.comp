@@ -1,0 +1,246 @@
+// frame_lowres.comp -- U11 (frame-lowres) byte-exact port.
+//
+// Scope (see README.md for the full audit): the lowres COST evaluation
+// half of slicetype_mb_cost (encoder/slicetype.c) with motion search
+// replaced by caller-supplied per-MB displacements, plus the
+// accumulation half of slicetype_frame_cost. The cost metric is
+// pixf.mbcmp[PIXEL_8x8] (SATD or SAD, selected exactly as
+// mbcmp_init() in encoder/encoder.c selects it).
+//
+// Bindings (uint32 words; one pixel / sample per word):
+//   0 fenc lowres plane0        4 lowres_costs[] out (per MB)
+//   1 fref0 lowres plane0       5 i_intra_cost[] out (per MB, uint16 value)
+//   2 fref1 lowres plane0       6 accumulators (zero-initialised by host)
+//   3 per-MB inputs, 6 ints/MB: 7 unused (dummy)
+//     [mv0x_pel, mv0y_pel, mv1x_pel, mv1y_pel, inv_qscale, cached_intra]
+//
+// Push constants (uint32 words):
+//   0 mode (0=per-MB, 1=finalise score)
+//   1 mb_count_x   2 mb_count_y   3 stride (pixels)   4 lines (pixels)
+//   5 width (pixels) 6 height (pixels)
+//   7 lambda       8 use_satd     9 bd_shift (BIT_DEPTH-8)
+//  10 bidir        11 weighted_bipred  12 dist_scale_factor
+//  13 aq_mode      14 intra_calculated 15 intra_frame (p0==p1)
+//  16 is_p1 (b==p1) 17 bframe_bias
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Fenc { uint fenc[]; };
+layout(std430, binding = 1) readonly buffer Ref0 { uint ref0[]; };
+layout(std430, binding = 2) readonly buffer Ref1 { uint ref1[]; };
+layout(std430, binding = 3) readonly buffer MbIn { int mbin[]; };
+layout(std430, binding = 4) writeonly buffer LowresCosts { uint lowres_costs[]; };
+layout(std430, binding = 5) writeonly buffer IntraCosts { uint intra_costs[]; };
+layout(std430, binding = 6) buffer Accum { uint accum[]; };
+
+layout(push_constant) uniform Push {
+    uint mode, mb_w, mb_h, stride, lines, width, height;
+    uint lambda, use_satd, bd_shift;
+    uint bidir, weighted_bipred, dist_scale;
+    uint aq_mode, intra_calculated, intra_frame;
+    uint is_p1, bframe_bias;
+} p;
+
+int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// Replicated-border sample: equivalent to reading the PADH/PADV border
+// produced by plane_expand_border / x264_frame_expand_border_lowres
+// (common/frame.c lines 535-631) for displacements inside the pad band.
+uint sample_px(int which, int x, int y) {
+    x = clampi(x, 0, int(p.width) - 1);
+    y = clampi(y, 0, int(p.height) - 1);
+    int idx = y * int(p.stride) + x;
+    if (which == 0) return fenc[idx];
+    if (which == 1) return ref0[idx];
+    return ref1[idx];
+}
+
+// Unpacked equivalent of x264_pixel_satd_8x4 + PIXEL_SATD_C(8,8)
+// (common/pixel.c lines 290-330): two 8x4 halves, each the sum of the
+// absolute 4x4 Hadamard coefficients of both 4-column sub-blocks,
+// shifted right by 1 once per h2.
+int satd_from_diff(int d[64]) {
+    int total = 0;
+    for (int h2 = 0; h2 < 2; h2++) {
+        int half_sum = 0;
+        for (int bx = 0; bx < 2; bx++) {
+            int t[4][4];
+            for (int y = 0; y < 4; y++) {
+                int d0 = d[(h2*4+y)*8 + bx*4 + 0];
+                int d1 = d[(h2*4+y)*8 + bx*4 + 1];
+                int d2 = d[(h2*4+y)*8 + bx*4 + 2];
+                int d3 = d[(h2*4+y)*8 + bx*4 + 3];
+                int t0 = d0 + d1, t1 = d0 - d1, t2 = d2 + d3, t3 = d2 - d3;
+                t[y][0] = t0 + t2; t[y][1] = t1 + t3;
+                t[y][2] = t0 - t2; t[y][3] = t1 - t3;
+            }
+            for (int x = 0; x < 4; x++) {
+                int s0 = t[0][x], s1 = t[1][x], s2 = t[2][x], s3 = t[3][x];
+                int u0 = s0 + s1, u1 = s0 - s1, u2 = s2 + s3, u3 = s2 - s3;
+                half_sum += abs(u0 + u2) + abs(u1 + u3) + abs(u0 - u2) + abs(u1 - u3);
+            }
+        }
+        total += half_sum >> 1;
+    }
+    return total;
+}
+
+int mbcmp_block(int f[64], int r[64]) {
+    if (int(p.use_satd) != 0) {
+        int d[64];
+        for (int i = 0; i < 64; i++) d[i] = f[i] - r[i];
+        return satd_from_diff(d);
+    }
+    int s = 0;
+    for (int i = 0; i < 64; i++) s += abs(f[i] - r[i]);
+    return s;
+}
+
+void main() {
+    if (p.mode == 1) {
+        // slicetype_frame_cost tail (encoder/slicetype.c:983-987):
+        //   if( b != p1 ) i_score = (uint64_t)i_score*100/(120+bias);
+        if (gl_GlobalInvocationID.x == 0) {
+            uint score = accum[0];
+            if (p.is_p1 == 0) {
+                // (uint64_t)score * 100 / denom without relying on
+                // 64-bit constructors: split score into 16-bit limbs.
+                uint lo16 = score & 0xFFFFu;
+                uint hi16 = score >> 16;
+                uint prod_lo = lo16 * 100u;              // < 2^23
+                uint prod_hi = hi16 * 100u + (prod_lo >> 16);
+                uint q_hi = prod_hi / (120u + p.bframe_bias);
+                uint rem = prod_hi % (120u + p.bframe_bias);
+                uint mid = (rem << 16) | (prod_lo & 0xFFFFu);
+                score = (q_hi << 16) + mid / (120u + p.bframe_bias);
+            }
+            accum[5] = score;
+        }
+        return;
+    }
+
+    uint mb_idx = gl_GlobalInvocationID.x;
+    uint mb_count = p.mb_w * p.mb_h;
+    if (mb_idx >= mb_count) return;
+    int mb_x = int(mb_idx % p.mb_w);
+    int mb_y = int(mb_idx / p.mb_w);
+    int base_x = mb_x * 8, base_y = mb_y * 8;
+
+    int mv0x = mbin[mb_idx * 6 + 0], mv0y = mbin[mb_idx * 6 + 1];
+    int mv1x = mbin[mb_idx * 6 + 2], mv1y = mbin[mb_idx * 6 + 3];
+    int inv_qscale = mbin[mb_idx * 6 + 4];
+    int cached_intra = mbin[mb_idx * 6 + 5];
+
+    int f[64], r0[64], r1[64];
+    int top[8], left[8];
+    for (int y = 0; y < 8; y++) {
+        left[y] = int(sample_px(0, base_x - 1, base_y + y));
+        for (int x = 0; x < 8; x++) {
+            f[y*8+x]      = int(sample_px(0, base_x + x, base_y + y));
+            r0[y*8+x]     = int(sample_px(1, base_x + x + mv0x, base_y + y + mv0y));
+            r1[y*8+x]     = int(sample_px(2, base_x + x + mv1x, base_y + y + mv1y));
+        }
+    }
+    for (int x = 0; x < 8; x++) top[x] = int(sample_px(0, base_x + x, base_y - 1));
+
+    const int COST_MAX = 1 << 28;
+    const int lowres_penalty = 4;
+
+    // ---- intra cost: lowres_intra_mb block (slicetype.c:714-757), x3 part
+    int i_icost;
+    if (p.intra_calculated != 0) {
+        i_icost = cached_intra;
+    } else {
+        // intra_mbcmp_x3_8x8c (pixel.c:518-556) over predict_8x8c_{dc,h,v}_c
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int i = 0; i < 4; i++) {
+            s0 += top[i]; s1 += top[i+4];
+            s2 += left[i]; s3 += left[i+4];
+        }
+        int dc0 = (s0 + s2 + 4) >> 3, dc1 = (s1 + 2) >> 2;
+        int dc2 = (s3 + 2) >> 2,     dc3 = (s1 + s3 + 4) >> 3;
+        int best = COST_MAX;
+        for (int mode = 0; mode < 3; mode++) {
+            int pred[64];
+            for (int y = 0; y < 8; y++)
+                for (int x = 0; x < 8; x++) {
+                    int v;
+                    if (mode == 0)      v = (y < 4) ? (x < 4 ? dc0 : dc1) : (x < 4 ? dc2 : dc3);
+                    else if (mode == 1) v = left[y];
+                    else                v = top[x];
+                    pred[y*8+x] = v;
+                }
+            int c = mbcmp_block(f, pred);
+            if (c < best) best = c;
+        }
+        int intra_penalty = 5 * int(p.lambda);
+        i_icost = ((best + intra_penalty) >> int(p.bd_shift)) + lowres_penalty;
+    }
+    intra_costs[mb_idx] = uint(i_icost) & 0xFFFFu; // uint16_t fenc->i_intra_cost
+
+    // ---- inter costs
+    int i_bcost = COST_MAX;
+    int list_used = 0;
+    if (p.intra_frame == 0) {
+        int c0 = mbcmp_block(f, r0);
+        if (mv0x != 0 || mv0y != 0) c0 += 5 * int(p.lambda); // slicetype.c:696-697
+        if (c0 < i_bcost) { i_bcost = c0; list_used = 1; }    // COPY2_IF_LT
+        if (p.bidir != 0) {
+            int c1 = mbcmp_block(f, r1);
+            if (mv1x != 0 || mv1y != 0) c1 += 5 * int(p.lambda);
+            if (c1 < i_bcost) { i_bcost = c1; list_used = 2; }
+
+            // TRY_BIDIR(m0.mv, m1.mv, 5): slicetype.c:600-602, 711-712
+            int bipred_weight = p.weighted_bipred != 0
+                ? 64 - (int(p.dist_scale) >> 2) : 32; // slicetype.c:529
+            int avg[64];
+            int maxval = (1 << (8 + int(p.bd_shift))) - 1;
+            for (int i = 0; i < 64; i++) {
+                int v;
+                if (bipred_weight == 32)
+                    v = (r0[i] + r1[i] + 1) >> 1; // pixel_avg_wxh, mc.c
+                else
+                    v = clampi((r0[i]*bipred_weight + r1[i]*(64-bipred_weight) + 32) >> 6,
+                               0, maxval); // pixel_avg_weight_wxh, mc.c:79-87
+                avg[i] = v;
+            }
+            int cb = 5 * int(p.lambda) + mbcmp_block(f, avg);
+            if (cb < i_bcost) { i_bcost = cb; list_used = 3; }
+        }
+    }
+    i_bcost = (i_bcost >> int(p.bd_shift)) + lowres_penalty; // slicetype.c:758
+
+    int b_intra = 0;
+    if (p.bidir == 0) {
+        if (i_icost < i_bcost) { i_bcost = i_icost; list_used = 0; b_intra = 1; }
+    }
+
+    int packed = min(i_bcost, (1 << 14) - 1) + (list_used << 14); // slicetype.c:790
+    lowres_costs[mb_idx] = uint(packed);
+
+    // ---- accumulators (slicetype_mb_cost output_* + frame_cost sums)
+    bool score_mb = (mb_x > 0 && mb_x < int(p.mb_w) - 1 &&
+                     mb_y > 0 && mb_y < int(p.mb_h) - 1) ||
+                    p.mb_w <= 2 || p.mb_h <= 2;
+    int icost_aq = i_icost;
+    if (p.aq_mode != 0) icost_aq = (icost_aq * inv_qscale + 128) >> 8;
+    int bcost_aq = i_bcost;
+    if (p.aq_mode != 0) bcost_aq = (bcost_aq * inv_qscale + 128) >> 8;
+
+    if (p.intra_calculated == 0) {
+        atomicAdd(accum[6 + int(p.mb_h) + mb_y], uint(icost_aq)); // ROW_SATD intra
+        if (score_mb) {
+            atomicAdd(accum[2], uint(i_icost));
+            atomicAdd(accum[3], uint(icost_aq));
+        }
+    }
+    if (p.intra_frame == 0) {
+        atomicAdd(accum[6 + mb_y], uint(bcost_aq)); // ROW_SATD inter
+        if (score_mb) {
+            atomicAdd(accum[0], uint(i_bcost));
+            atomicAdd(accum[1], uint(bcost_aq));
+        }
+        if (p.is_p1 != 0 && p.bidir == 0 && b_intra != 0)
+            atomicAdd(accum[4], 1u); // INTRA_MBS, counted when b==p1
+    }
+}
