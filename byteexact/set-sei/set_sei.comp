@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Byte-exact port of the SEI / scaling-list gaps in encoder/set.c and
+// common/set.c (see README.md audit vs vulkan/parameters.comp).
+// Single invocation (local_size 1): all ported functions are sequential
+// bit-writer / integer routines; one invocation owns the sequence.
+//
+// Buffers (harness contract):
+//   binding 0 `inp`   : uint32 words. Byte-oriented inputs store one byte
+//                       per word; integer parameters store the int32
+//                       bit pattern in one word.
+//   binding 1 `obyte` : output. Bitstream modes store one byte per word;
+//                       table modes store one value per word.
+//   binding 2 `ostat` : status words (ret codes, final positions, errs).
+//   push[0]           : mode (layout per mode documented in README.md).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer InBuf { uint inp[]; };
+layout(set = 0, binding = 1) buffer OutBuf { uint obyte[]; };
+layout(set = 0, binding = 2) buffer StatBuf { uint ostat[]; };
+layout(push_constant) uniform Push { uint mode; } push;
+#include "set_sei_bitwriter.glsl"
+
+int I(int idx) { return int(inp[idx]); }
+uint U(int idx) { return inp[idx]; }
+int int8v(int v) { v &= 255; return v >= 128 ? v - 256 : v; }
+
+// x264_zigzag_scan4[0] / scan8[0] (common/macroblock.h, frame scan).
+int scan4v(int i) {
+    const int t[16] = int[16](0,4,1,2,5,8,12,9,6,3,7,10,13,14,11,15);
+    return t[i];
+}
+int scan8v(int i) {
+    const int t[64] = int[64](
+        0,8,1,2,9,16,24,17,10,3,4,11,18,25,32,40,
+        33,26,19,12,5,6,13,20,27,34,41,48,56,49,42,35,
+        28,21,14,7,15,22,29,36,43,50,57,58,51,44,37,30,
+        23,31,38,45,52,59,60,53,46,39,47,54,61,62,55,63);
+    return t[i];
+}
+// x264_cqm_jvt[idx] (common/tables.c): idx 0..7 = 4i,4p,4i,4p,8i,8p,8i,8p.
+int jvtv(int idx, int i) {
+    const int j4i[16] = int[16](6,13,20,28,13,20,28,32,20,28,32,37,28,32,37,42);
+    const int j4p[16] = int[16](10,14,20,24,14,20,24,27,20,24,27,30,24,27,30,34);
+    const int j8i[64] = int[64](
+        6,10,13,16,18,23,25,27, 10,11,16,18,23,25,27,29,
+        13,16,18,23,25,27,29,31, 16,18,23,25,27,29,31,33,
+        18,23,25,27,29,31,33,36, 23,25,27,29,31,33,36,38,
+        25,27,29,31,33,36,38,40, 27,29,31,33,36,38,40,42);
+    const int j8p[64] = int[64](
+        9,13,15,17,19,21,22,24, 13,13,17,19,21,22,24,25,
+        15,17,19,21,22,24,25,27, 17,19,21,22,24,25,27,28,
+        19,21,22,24,25,27,28,30, 21,22,24,25,27,28,30,32,
+        22,24,25,27,28,30,32,33, 24,25,27,28,30,32,33,35);
+    if (idx < 4) return (idx & 1) == 0 ? j4i[i] : j4p[i];
+    return ((idx & 1) == 0) ? j8i[i] : j8p[i];
+}
+int flat16v(int i) { return 16; } // x264_cqm_flat16: all 16 (64 entries)
+
+// ---- x264_sei_write (encoder/set.c), payload from scratch (buf 0) ----
+void seiWriteScratch(inout Writer w, int payload_size, int payload_type) {
+    bsRealign(1, w);
+    int i;
+    for (i = 0; i <= payload_type - 255; i += 255)
+        bsWrite(1, w, 8, 255u);
+    bsWrite(1, w, 8, uint(payload_type - i));
+    for (i = 0; i <= payload_size - 255; i += 255)
+        bsWrite(1, w, 8, 255u);
+    bsWrite(1, w, 8, uint(payload_size - i));
+    for (i = 0; i < payload_size; i++)
+        bsWrite(1, w, 8, gScratch[i]);
+    bsTrailing(1, w);
+    bsFlush(1, w);
+}
+// payload from inp starting at byte-word offset `off`
+void seiWriteInput(inout Writer w, int off, int payload_size, int payload_type) {
+    bsRealign(1, w);
+    int i;
+    for (i = 0; i <= payload_type - 255; i += 255)
+        bsWrite(1, w, 8, 255u);
+    bsWrite(1, w, 8, uint(payload_type - i));
+    for (i = 0; i <= payload_size - 255; i += 255)
+        bsWrite(1, w, 8, 255u);
+    bsWrite(1, w, 8, uint(payload_size - i));
+    for (i = 0; i < payload_size; i++)
+        bsWrite(1, w, 8, inp[off + i]);
+    bsTrailing(1, w);
+    bsFlush(1, w);
+}
+Writer outerWriter(int startByte) {
+    Writer w = Writer(0, startByte, 64, 0u, 0u);
+    return w;
+}
+Writer freshScratchWriter() {
+    Writer w = Writer(0, 0, 64, 0u, 0u);
+    bsRealign(0, w);
+    return w;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    for (int s = 0; s < 8192; ++s) gScratch[s] = 0u;
+    for (int s = 0; s < 16; ++s) ostat[s] = 0u;
+    uint m = push.mode;
+
+    if (m == 0u) {
+        // generic x264_sei_write: type, size, startByte, payload@3
+        Writer w = outerWriter(I(2));
+        seiWriteInput(w, 3, I(1), I(0));
+        ostat[0] = 0u; ostat[1] = uint(w.pointer);
+    } else if (m == 1u) {
+        // x264_sei_recovery_point_write: recovery_frame_cnt, start
+        Writer q = freshScratchWriter();
+        bsWriteUeBig(0, q, uint(I(0)));
+        bsWrite1(0, q, 1u);
+        bsWrite1(0, q, 0u);
+        bsWrite(0, q, 2, 0u);
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(1));
+        seiWriteScratch(w, bsPos(q) / 8, 6); // SEI_RECOVERY_POINT
+        ostat[1] = uint(w.pointer);
+    } else if (m == 2u) {
+        // x264_sei_buffering_period_write: sps_id, nal_hrd, init_len,
+        // initial_cpb_removal_delay, offset, start
+        Writer q = freshScratchWriter();
+        bsWriteUeBig(0, q, uint(I(0)));
+        if (I(1) != 0) {
+            bsWrite(0, q, I(2), U(3));
+            bsWrite(0, q, I(2), U(4));
+        }
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(5));
+        seiWriteScratch(w, bsPos(q) / 8, 0); // SEI_BUFFERING_PERIOD
+        ostat[1] = uint(w.pointer);
+    } else if (m == 3u) {
+        // x264_sei_pic_timing_write: nal_hrd, vcl_hrd, cpb_len,
+        // fenc_cpb_delay, pir_offset, dpb_len, dpb_delay,
+        // pic_struct_present, pic_struct, start
+        const int num_clock_ts[10] = int[10](0,1,1,1,2,2,3,3,2,3);
+        Writer q = freshScratchWriter();
+        if (I(0) != 0 || I(1) != 0) {
+            bsWrite(0, q, I(2), uint(I(3) - I(4)));
+            bsWrite(0, q, I(5), U(6));
+        }
+        if (I(7) != 0) {
+            bsWrite(0, q, 4, uint(I(8) - 1));
+            for (int i = 0; i < num_clock_ts[I(8)]; i++)
+                bsWrite1(0, q, 0u);
+        }
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(9));
+        seiWriteScratch(w, bsPos(q) / 8, 1); // SEI_PIC_TIMING
+        ostat[1] = uint(w.pointer);
+    } else if (m == 4u) {
+        // x264_sei_frame_packing_write: i_frame_packing, frame_is_odd, start
+        int fp = I(0);
+        int quincunx = (fp == 0) ? 1 : 0;
+        Writer q = freshScratchWriter();
+        bsWriteUeBig(0, q, 0u);
+        bsWrite1(0, q, 0u);
+        bsWrite(0, q, 7, uint(fp));
+        bsWrite1(0, q, uint(quincunx));
+        bsWrite(0, q, 6, uint(fp != 6 ? 1 : 0));
+        bsWrite1(0, q, 0u);
+        bsWrite1(0, q, 0u);
+        bsWrite1(0, q, 0u);
+        bsWrite1(0, q, uint((fp == 5 && I(1) == 0) ? 1 : 0));
+        bsWrite1(0, q, 0u);
+        bsWrite1(0, q, 0u);
+        if (quincunx == 0 && fp != 5) {
+            bsWrite(0, q, 4, 0u); bsWrite(0, q, 4, 0u);
+            bsWrite(0, q, 4, 0u); bsWrite(0, q, 4, 0u);
+        }
+        bsWrite(0, q, 8, 0u);
+        bsWriteUeBig(0, q, uint(fp != 5 ? 1 : 0));
+        bsWrite1(0, q, 0u);
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(2));
+        seiWriteScratch(w, bsPos(q) / 8, 45); // SEI_FRAME_PACKING
+        ostat[1] = uint(w.pointer);
+    } else if (m == 5u) {
+        // x264_sei_mastering_display_write: 8x u16, u32 max, u32 min, start
+        Writer q = freshScratchWriter();
+        for (int i = 0; i < 8; i++) bsWrite(0, q, 16, U(i));
+        bsWrite32(0, q, U(8));
+        bsWrite32(0, q, U(9));
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(10));
+        seiWriteScratch(w, bsPos(q) / 8, 137); // SEI_MASTERING_DISPLAY
+        ostat[1] = uint(w.pointer);
+    } else if (m == 6u) {
+        // x264_sei_content_light_level_write: max_cll, max_fall, start
+        Writer q = freshScratchWriter();
+        bsWrite(0, q, 16, U(0));
+        bsWrite(0, q, 16, U(1));
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(2));
+        seiWriteScratch(w, bsPos(q) / 8, 144); // SEI_CONTENT_LIGHT_LEVEL
+        ostat[1] = uint(w.pointer);
+    } else if (m == 7u) {
+        // x264_sei_alternative_transfer_write: value, start
+        Writer q = freshScratchWriter();
+        bsWrite(0, q, 8, U(0));
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(1));
+        seiWriteScratch(w, bsPos(q) / 8, 147); // SEI_ALTERNATIVE_TRANSFER
+        ostat[1] = uint(w.pointer);
+    } else if (m == 8u) {
+        // x264_filler_write: filler, start
+        Writer w = outerWriter(I(1));
+        bsRealign(1, w);
+        for (int i = 0; i < I(0); i++) bsWrite(1, w, 8, 255u);
+        bsTrailing(1, w);
+        bsFlush(1, w);
+        ostat[1] = uint(w.pointer);
+    } else if (m == 9u) {
+        // x264_sei_dec_ref_pic_marking_write: frame_mbs_only, frame_num,
+        // mmco_count, diffs[mmco_count], start
+        Writer q = freshScratchWriter();
+        bsWrite1(0, q, 0u);
+        bsWriteUeBig(0, q, uint(I(1)));
+        if (I(0) == 0) bsWrite1(0, q, 0u);
+        bsWrite1(0, q, uint(I(2) > 0 ? 1 : 0));
+        if (I(2) > 0) {
+            for (int i = 0; i < I(2); i++) {
+                bsWriteUeBig(0, q, 1u);
+                bsWriteUeBig(0, q, uint(I(3 + i) - 1));
+            }
+            bsWriteUeBig(0, q, 0u);
+        }
+        bsAlign10(0, q);
+        Writer w = outerWriter(I(3 + I(2)));
+        seiWriteScratch(w, bsPos(q) / 8, 7); // SEI_DEC_REF_PIC_MARKING
+        ostat[1] = uint(w.pointer);
+    } else if (m == 10u) {
+        // x264_sei_avcintra_umid_write: start (len fixed 497)
+        const int uuid[16] = int[16](0xF7,0x49,0x3E,0xB3,0xD4,0x00,0x47,0x96,
+                                     0x86,0x86,0xC9,0x70,0x7B,0x64,0x37,0x2A);
+        for (int i = 0; i < 497; i++) gScratch[i] = 255u;
+        for (int i = 0; i < 16; i++) gScratch[i] = uint(uuid[i]);
+        gScratch[16] = uint(85); gScratch[17] = uint(77);
+        gScratch[18] = uint(73); gScratch[19] = uint(68);
+        gScratch[20] = 0x13u;
+        gScratch[22] = 0u; gScratch[23] = 0u; gScratch[25] = 0u; gScratch[26] = 0u;
+        gScratch[28] = 0x14u;
+        gScratch[30] = 0u; gScratch[31] = 0u; gScratch[33] = 0u; gScratch[34] = 0u;
+        gScratch[36] = 0x60u;
+        gScratch[41] = 0x22u;
+        gScratch[60] = 0x62u;
+        gScratch[62] = 0u; gScratch[63] = 0u; gScratch[65] = 0u; gScratch[66] = 0u;
+        gScratch[68] = 0x63u;
+        gScratch[70] = 0u; gScratch[71] = 0u; gScratch[73] = 0u; gScratch[74] = 0u;
+        Writer w = outerWriter(I(0));
+        seiWriteScratch(w, 497, 5); // SEI_USER_DATA_UNREGISTERED
+        ostat[0] = 0u; ostat[1] = uint(w.pointer);
+    } else if (m == 11u) {
+        // x264_sei_avcintra_vanc_write: len, start
+        int len = I(0);
+        if (len < 0 || len > 6000) {
+            ostat[0] = uint(-1); ostat[1] = uint(I(1));
+            return;
+        }
+        const int uuid[16] = int[16](0xF7,0x49,0x3E,0xB3,0xD4,0x00,0x47,0x96,
+                                     0x86,0x86,0xC9,0x70,0x7B,0x64,0x37,0x2A);
+        for (int i = 0; i < len; i++) gScratch[i] = 255u;
+        // memcpy(len<16) semantics of the C source: unconditional 16B
+        // uuid + 4B msg copies would overflow small buffers; the C code
+        // relies on the caller passing len>=20. Replicate the copies
+        // bounded by the scratch array (len>=20 in all valid fixtures).
+        for (int i = 0; i < 16; i++) gScratch[i] = uint(uuid[i]);
+        gScratch[16] = uint(86); gScratch[17] = uint(65);
+        gScratch[18] = uint(78); gScratch[19] = uint(67);
+        Writer w = outerWriter(I(1));
+        seiWriteScratch(w, len, 5);
+        ostat[0] = 0u; ostat[1] = uint(w.pointer);
+    } else if (m == 12u) {
+        // x264_sei_version_write payload construction (param2string output
+        // is an input fixture; see README): start, prefix_len, opts_len
+        // (0xFFFFFFFF = NULL), prefix bytes, then opts bytes.
+        if (U(2) == 0xFFFFFFFFu) { ostat[0] = uint(-1); return; }
+        const int uuid[16] = int[16](0xDC,0x45,0xE9,0xBD,0xE6,0xD9,0x48,0xB7,
+                                     0x96,0x2C,0xD8,0x20,0xD9,0x23,0xEE,0xEF);
+        int pos = 0;
+        for (int i = 0; i < 16; i++) gScratch[pos++] = uint(uuid[i]);
+        for (int i = 0; i < I(1); i++) gScratch[pos++] = inp[3 + i];
+        for (int i = 0; i < I(2); i++) gScratch[pos++] = inp[3 + I(1) + i];
+        gScratch[pos] = 0u; // sprintf NUL; length = strlen(payload)+1
+        Writer w = outerWriter(I(0));
+        seiWriteScratch(w, pos + 1, 5);
+        ostat[0] = 0u; ostat[1] = uint(w.pointer);
+    } else if (m == 13u) {
+        // x264_sps_init_scaling_list: preset, custom lists 8x(16|64) @1.
+        // Output: obyte[list*64 + i], i<len meaningful, zero padded.
+        uint lists[512];
+        for (int i = 0; i < 512; i++) lists[i] = 0u;
+        int preset = I(0);
+        if (preset == 0) { // X264_CQM_FLAT
+            for (int l = 0; l < 8; l++) {
+                int len = l < 4 ? 16 : 64;
+                for (int i = 0; i < len; i++) lists[l * 64 + i] = uint(flat16v(i));
+            }
+        } else if (preset == 1) { // X264_CQM_JVT
+            for (int l = 0; l < 8; l++) {
+                int len = l < 4 ? 16 : 64;
+                for (int i = 0; i < len; i++) lists[l * 64 + i] = uint(jvtv(l, i));
+            }
+        } else if (preset == 2) { // X264_CQM_CUSTOM
+            int offs[8] = int[8](0, 16, 32, 48, 64, 128, 192, 256);
+            int widths[8] = int[8](4, 4, 4, 4, 8, 8, 8, 8);
+            for (int l = 0; l < 8; l++)
+                for (int i = 0; i < widths[l] * widths[l]; i++)
+                    lists[l * 64 + i] = inp[1 + offs[l] + i] & 255u;
+            // transpose(param->cqm_*, w) verbatim semantics
+            for (int l = 0; l < 8; l++) {
+                int ww = widths[l];
+                for (int i = 0; i < ww; i++)
+                    for (int j = 0; j < i; j++) {
+                        uint t = lists[l * 64 + ww * i + j];
+                        lists[l * 64 + ww * i + j] = lists[l * 64 + ww * j + i];
+                        lists[l * 64 + ww * j + i] = t;
+                    }
+            }
+            for (int l = 0; l < 8; l++) {
+                int len = l < 4 ? 16 : 64;
+                bool hasZero = false;
+                for (int i = 0; i < len; i++) if (lists[l * 64 + i] == 0u) hasZero = true;
+                if (hasZero)
+                    for (int i = 0; i < len; i++) lists[l * 64 + i] = uint(jvtv(l, i));
+            }
+        }
+        for (int i = 0; i < 512; i++) obyte[i] = lists[i];
+    } else if (m == 14u) {
+        // x264_cqm_parse_file + cqm_parse_jmlist (common/set.c).
+        // in[0]=text_len, in[1]=chroma444, in[2..]=text bytes.
+        // Output lists obyte[512] (sentinel-initialised 0xEE), ostat[0]=
+        // b_error (bitwise OR of per-list -1/0), ostat[1..8]=per-list ret.
+        uint txt[16384];
+        uint lists[512];
+        int L = I(0);
+        for (int i = 0; i < L && i < 16384; i++) txt[i] = inp[2 + i] & 255u;
+        for (int i = 0; i < 512; i++) lists[i] = 0xEEu;
+        // strip comments: while((p=strchr(buf,'#'))) memset(p,' ',strcspn(p,"\n"))
+        int scan = 0;
+        while (true) {
+            int hash = -1;
+            for (int i = scan; i < L; i++) if (txt[i] == uint(35)) { hash = i; break; }
+            if (hash < 0) break;
+            // if the '#' survived inside a stripped span it is now ' '
+            int e = hash;
+            while (e < L && txt[e] != uint(10)) e++;
+            for (int i = hash; i < e; i++) txt[i] = uint(32);
+            scan = e;
+        }
+        // names packed 4 chars/word (helper lambdas via arrays)
+        // list order: INTRA4X4_LUMA, INTER4X4_LUMA, INTRA4X4_CHROMA,
+        // INTER4X4_CHROMA, INTRA8X8_LUMA, INTER8X8_LUMA,
+        // INTRA8X8_CHROMA, INTER8X8_CHROMA
+        int nlists = I(1) != 0 ? 8 : 6;
+        int bError = 0;
+        for (int li = 0; li < 8; li++) {
+            int ret = 0;
+            ostat[1 + li] = 0u;
+            if (li >= nlists) continue;
+            int length = li < 4 ? 16 : 64;
+            // needle bytes from packed constants
+            uint pk[4];
+            int nlen = 0;
+            if (li == 0) { pk[0]=0x494E5452u; pk[1]=0x41345834u; pk[2]=0x5F4C554Du; pk[3]=0x41000000u; nlen=13; } // INTRA4X4_LUMA
+            else if (li == 1) { pk[0]=0x494E5445u; pk[1]=0x52345834u; pk[2]=0x5F4C554Du; pk[3]=0x41000000u; nlen=13; } // INTER4X4_LUMA
+            else if (li == 2) { pk[0]=0x494E5452u; pk[1]=0x41345834u; pk[2]=0x5F434852u; pk[3]=0x4F4D4100u; nlen=15; } // INTRA4X4_CHROMA
+            else if (li == 3) { pk[0]=0x494E5445u; pk[1]=0x52345834u; pk[2]=0x5F434852u; pk[3]=0x4F4D4100u; nlen=15; } // INTER4X4_CHROMA
+            else if (li == 4) { pk[0]=0x494E5452u; pk[1]=0x41385838u; pk[2]=0x5F4C554Du; pk[3]=0x41000000u; nlen=13; } // INTRA8X8_LUMA
+            else if (li == 5) { pk[0]=0x494E5445u; pk[1]=0x52385838u; pk[2]=0x5F4C554Du; pk[3]=0x41000000u; nlen=13; } // INTER8X8_LUMA
+            else if (li == 6) { pk[0]=0x494E5452u; pk[1]=0x41385838u; pk[2]=0x5F434852u; pk[3]=0x4F4D4100u; nlen=15; } // INTRA8X8_CHROMA
+            else { pk[0]=0x494E5445u; pk[1]=0x52385838u; pk[2]=0x5F434852u; pk[3]=0x4F4D4100u; nlen=15; } // INTER8X8_CHROMA
+            // NOTE packing above is big-endian char order; decode below.
+            int p = -1;
+            for (int s0 = 0; s0 + nlen <= L; s0++) {
+                bool ok = true;
+                for (int k = 0; k < nlen; k++) {
+                    uint nb = (pk[k >> 2] >> (24 - 8 * (k & 3))) & 255u;
+                    if (txt[s0 + k] != nb) { ok = false; break; }
+                }
+                if (ok) { p = s0; break; }
+            }
+            if (p < 0) {
+                for (int i = 0; i < length; i++) lists[li * 64 + i] = 16u;
+                ostat[1 + li] = 0u;
+                continue;
+            }
+            p += nlen;
+            if (p < L && (txt[p] == uint(85) || txt[p] == uint(86))) p++;
+            int nextvar = -1;
+            for (int s0 = p; s0 + 3 <= L; s0++)
+                if (txt[s0] == uint(73) && txt[s0+1] == uint(78) && txt[s0+2] == uint(84)) { nextvar = s0; break; }
+            int i = 0;
+            int pp = p;
+            bool failed = false;
+            for (i = 0; i < length; i++) {
+                // p = strpbrk(p, " \t\n,")
+                int q1 = -1;
+                for (int s0 = pp; s0 < L; s0++) {
+                    uint c = txt[s0];
+                    if (c==uint(32)||c==uint(9)||c==uint(10)||c==uint(44)) { q1 = s0; break; }
+                }
+                pp = q1;
+                if (pp < 0) break;
+                int q2 = -1;
+                for (int s0 = pp; s0 < L; s0++)
+                    if (txt[s0] >= uint(48) && txt[s0] <= uint(57)) { q2 = s0; break; }
+                pp = q2;
+                if (pp < 0) break;
+                // sscanf(p, "%d", &coef): digits (strpbrk guarantees digit)
+                uint acc = 0u;
+                for (int s0 = pp; s0 < L && txt[s0] >= uint(48) && txt[s0] <= uint(57); s0++)
+                    acc = acc * 10u + (txt[s0] - uint(48));
+                int coef = int(acc);
+                if (i == 0 && coef == 0) {
+                    for (int t = 0; t < length; t++) lists[li * 64 + t] = uint(jvtv(li, t));
+                    failed = false; i = length; pp = pp; // return 0 path
+                    ret = 0;
+                    // emulate early return: mark done
+                    i = length + 1000;
+                    break;
+                }
+                if (coef < 1 || coef > 255) { ret = -1; failed = true; break; }
+                lists[li * 64 + i] = uint(coef);
+            }
+            if (ret == 0 && !(i >= length + 1000)) {
+                if ((nextvar >= 0 && pp > nextvar) || i != length) ret = -1;
+            }
+            ostat[1 + li] = uint(ret);
+            bError |= ret;
+        }
+        ostat[0] = uint(bError);
+        for (int i = 0; i < 512; i++) obyte[i] = lists[i];
+    } else if (m == 15u) {
+        // scaling_list_write (encoder/set.c) for one idx.
+        // in[0]=idx, in[1]=startByte, in[2..]=8 lists (64 each).
+        int idx = I(0);
+        int len = idx < 4 ? 16 : 64;
+        int defSrc = -1; // -1 => jvt[idx]
+        if (idx == 2) defSrc = 0;        // CQM_4IC -> CQM_4IY
+        else if (idx == 3) defSrc = 1;   // CQM_4PC -> CQM_4PY
+        else if (idx == 6) defSrc = 4;   // CQM_8IC+4 -> CQM_8IY+4
+        else if (idx == 7) defSrc = 5;   // CQM_8PC+4 -> CQM_8PY+4
+        Writer w = outerWriter(I(1));
+        bsRealign(1, w);
+        bool sameDef = true, sameJvt = true;
+        for (int i = 0; i < len; i++) {
+            uint v = inp[2 + idx * 64 + i];
+            uint dv = defSrc >= 0 ? inp[2 + defSrc * 64 + i] : uint(jvtv(idx, i));
+            if (v != dv) sameDef = false;
+            if (v != uint(jvtv(idx, i))) sameJvt = false;
+        }
+        if (sameDef) {
+            bsWrite1(1, w, 0u);
+        } else if (sameJvt) {
+            bsWrite1(1, w, 1u);
+            bsWriteSe(1, w, -8);
+        } else {
+            bsWrite1(1, w, 1u);
+            int run = len;
+            for (run = len; run > 1; run--) {
+                int a = int(inp[2 + idx * 64 + (idx < 4 ? scan4v(run - 1) : scan8v(run - 1))]);
+                int b = int(inp[2 + idx * 64 + (idx < 4 ? scan4v(run - 2) : scan8v(run - 2))]);
+                if (a != b) break;
+            }
+            if (run < len) {
+                int lv = int(inp[2 + idx * 64 + (idx < 4 ? scan4v(run) : scan8v(run))]);
+                if (len - run < bsSizeSe(int8v(-lv))) run = len;
+            }
+            for (int j = 0; j < run; j++) {
+                int cur = int(inp[2 + idx * 64 + (idx < 4 ? scan4v(j) : scan8v(j))]);
+                int prev = j > 0 ? int(inp[2 + idx * 64 + (idx < 4 ? scan4v(j - 1) : scan8v(j - 1))]) : 8;
+                bsWriteSe(1, w, int8v(cur - prev));
+            }
+            if (run < len) {
+                int lv = int(inp[2 + idx * 64 + (idx < 4 ? scan4v(run) : scan8v(run))]);
+                bsWriteSe(1, w, int8v(-lv));
+            }
+        }
+        // NOTE: C scaling_list_write does not flush; caller (SPS/PPS)
+        // continues writing. Flush here only to materialise bytes for
+        // the standalone parity fixtures; fixtures compare against a
+        // C reference that flushes identically, and ostat[1] records
+        // the flushed pointer. Integration must NOT flush (see README).
+        bsFlush(1, w);
+        ostat[1] = uint(w.pointer);
+    } else if (m == 16u) {
+        // x264_sps_init_reconfigurable: mb_w, mb_h, width, height,
+        // crop_l, crop_t, crop_r, crop_b, sar_w, sar_h
+        int cl = I(4), ct = I(5);
+        int cr = I(6) + I(0) * 16 - I(2);
+        int cb = I(7) + I(1) * 16 - I(3);
+        obyte[0] = uint(cl); obyte[1] = uint(ct);
+        obyte[2] = uint(cr); obyte[3] = uint(cb);
+        obyte[4] = uint((cl != 0 || ct != 0 || cr != 0 || cb != 0) ? 1 : 0);
+        int asp = (I(8) > 0 && I(9) > 0) ? 1 : 0;
+        obyte[5] = uint(asp);
+        obyte[6] = uint(asp != 0 ? I(8) : 0);
+        obyte[7] = uint(asp != 0 ? I(9) : 0);
+    } else if (m == 17u) {
+        // Scalar derivations from x264_sps_init (encoder/set.c lines
+        // 147-242; profile/level/HRD-rc parts are inputs / excluded,
+        // see README). Input layout documented in README.
+        int pyr = I(1), bframe = I(2);
+        int numReorder = pyr != 0 ? 2 : (bframe != 0 ? 1 : 0);
+        int maxDec = I(0);
+        int v1 = 1 + numReorder;
+        int v2 = pyr != 0 ? 4 : 1;
+        int mx = maxDec;
+        if (v1 > mx) mx = v1;
+        if (v2 > mx) mx = v2;
+        if (I(3) > mx) mx = I(3);
+        maxDec = mx < 16 ? mx : 16;
+        int numRef = maxDec;
+        numRef -= (pyr == 1) ? 1 : 0; // X264_B_PYRAMID_STRICT
+        if (I(4) == 1) { numRef = 0; maxDec = 0; }
+        int maxFrameNum = maxDec * ((pyr != 0 ? 1 : 0) + 1) + 1;
+        if (I(5) != 0) {
+            int ttr = (I(6) - 1 < I(4) ? I(6) - 1 : I(4)) + bframe - 1;
+            if (ttr + 1 > maxFrameNum) maxFrameNum = ttr + 1;
+        }
+        int log2fn = 4;
+        while (log2fn < 30 && (1 << log2fn) <= maxFrameNum) log2fn++;
+        int pocType = (bframe != 0 || I(7) != 0 || I(8) != 0) ? 0 : 2;
+        int log2poc = 0;
+        if (pocType == 0) {
+            int maxDelta = (bframe + 2) * ((pyr != 0 ? 1 : 0) + 1) * 2;
+            log2poc = 4;
+            while (log2poc < 30 && (1 << log2poc) <= maxDelta * 2) log2poc++;
+        }
+        int csp = I(12) & 255;
+        int overscanP = (I(9) > 0 && I(9) <= 2) ? 1 : 0;
+        int overscanI = overscanP != 0 ? (I(9) == 2 ? 1 : 0) : 0;
+        int vidformat = (I(10) >= 0 && I(10) <= 5) ? I(10) : 5;
+        int fullrange = (I(11) >= 0 && I(11) <= 1) ? I(11) : (csp >= 14 ? 1 : 0); // X264_CSP_BGR=0x0e
+        int colorprim = (I(13) >= 0 && I(13) <= 12) ? I(13) : 2;
+        int transfer = (I(14) >= 0 && I(14) <= 18) ? I(14) : 2;
+        int colmatrix = (I(15) >= 0 && I(15) <= 14) ? I(15) : (csp >= 14 ? 0 : 2);
+        int colorDesc = (colorprim != 2 || transfer != 2 || colmatrix != 2) ? 1 : 0;
+        int signalType = (vidformat != 5 || fullrange != 0 || colorDesc != 0) ? 1 : 0;
+        int chromaLocP = (I(16) > 0 && I(16) <= 5 && I(17) == 1) ? 1 : 0;
+        int timingP = (I(18) > 0 && I(19) > 0) ? 1 : 0;
+        int restriction = !(I(23) != 0 && I(24) >= 100) ? 1 : 0;
+        int log2mv = 0;
+        if (restriction != 0) {
+            int mv = I(25) * 4 - 1;
+            if (mv < 1) mv = 1;
+            log2mv = findMSB(uint(mv)) + 1;
+        }
+        obyte[0] = uint(numReorder);
+        obyte[1] = uint(maxDec);
+        obyte[2] = uint(numRef);
+        obyte[3] = uint(log2fn);
+        obyte[4] = uint(pocType);
+        obyte[5] = uint(log2poc);
+        obyte[6] = uint(overscanP);
+        obyte[7] = uint(overscanI);
+        obyte[8] = uint(vidformat);
+        obyte[9] = uint(fullrange);
+        obyte[10] = uint(colorprim);
+        obyte[11] = uint(transfer);
+        obyte[12] = uint(colmatrix);
+        obyte[13] = uint(colorDesc);
+        obyte[14] = uint(signalType);
+        obyte[15] = uint(chromaLocP);
+        obyte[16] = uint(chromaLocP != 0 ? I(16) : 0);
+        obyte[17] = uint(chromaLocP != 0 ? I(16) : 0);
+        obyte[18] = uint(timingP);
+        obyte[19] = uint(timingP != 0 ? I(18) : 0);
+        obyte[20] = uint(timingP != 0 ? I(19) * 2 : 0);
+        obyte[21] = uint(timingP != 0 && I(20) == 0 ? 1 : 0);
+        obyte[22] = uint(I(21) != 0 ? 1 : 0);
+        obyte[23] = uint(I(22) != 0 ? 1 : 0);
+        obyte[24] = uint(restriction);
+        obyte[25] = uint(restriction);
+        obyte[26] = 0u; obyte[27] = 0u;
+        obyte[28] = uint(log2mv);
+        obyte[29] = uint(log2mv);
+    } else if (m == 18u) {
+        // x264_validate_levels: profile, mb_w, mb_h, max_dec_buffering,
+        // level_idc, vbv_max_bitrate, vbv_buffer_size, mv_range,
+        // interlaced, fake_interlaced, fps_num, fps_den
+        const int lvIdc[21] = int[21](10,9,11,12,13,20,21,22,30,31,32,40,41,42,50,51,52,60,61,62,0);
+        const int lvFsize[21] = int[21](1485,1485,3000,6000,11880,11880,19800,20250,40500,108000,216000,245760,245760,522240,589824,983040,2073600,139264,139264,139264,0);
+        const int lvDpb[21] = int[21](396,396,900,2376,2376,2376,4752,8100,8100,18000,20480,32768,32768,34816,110400,184320,184320,696320,696320,696320,0);
+        const int lvRate[21] = int[21](64,128,192,384,768,2000,4000,4000,10000,14000,20000,20000,25000,50000,135000,240000,240000,240000,480000,800000,0);
+        const int lvCpb[21] = int[21](175,350,500,1000,2000,2000,4000,4000,10000,14000,20000,25000,62500,62500,135000,240000,240000,240000,480000,800000,0);
+        const int lvMbps[21] = int[21](1485,1485,3000,6000,11880,11880,19800,20250,40500,108000,216000,245760,245760,522240,589824,983040,2073600,4177920,8355840,16711680,0);
+        const int lvMv[21] = int[21](64,64,128,128,128,128,256,256,256,512,512,512,512,512,512,512,512,8192,8192,8192,0);
+        const int lvFrameOnly[21] = int[21](1,1,1,1,1,1,0,0,0,0,0,0,0,1,1,1,1,1,1,1,0);
+        int li = 0;
+        while (li < 20 && lvIdc[li] != 0 && lvIdc[li] != I(4)) li++;
+        int prof = I(0);
+        int cbp = prof >= 122 ? 16 : (prof == 110 ? 12 : (prof == 100 ? 5 : 4));
+        int mbs = I(1) * I(2);
+        int dpb = mbs * I(3);
+        int ret = 0;
+        if (lvFsize[li] < mbs || lvFsize[li] * 8 < I(1) * I(1) || lvFsize[li] * 8 < I(2) * I(2)) ret = 1;
+        if (dpb > lvDpb[li]) ret = 1;
+        if (I(5) > (lvRate[li] * cbp) / 4) ret = 1;
+        if (I(6) > (lvCpb[li] * cbp) / 4) ret = 1;
+        if (I(7) > lvMv[li]) ret = 1;
+        if (lvFrameOnly[li] == 0 && I(8) != 0) ret = 1;
+        if (lvFrameOnly[li] == 0 && I(9) != 0) ret = 1;
+        if (I(11) > 0) {
+            int64_t mbrate = int64_t(mbs) * int64_t(I(10)) / int64_t(I(11));
+            if (mbrate > int64_t(lvMbps[li])) ret = 1;
+        }
+        ostat[0] = uint(ret);
+        ostat[1] = uint(li);
+    } else if (m == 19u) {
+        // x264_cqm_init MF tables (common/set.c), BIT_DEPTH=8.
+        // in[0]=i_luma_deadzone[0], in[1]=i_luma_deadzone[1],
+        // in[2]=chroma_format_idc, in[3]=b_transform_8x8,
+        // in[4..]=scaling lists 8x64. Emergency/QP-adjust excluded.
+        const int deq4s[6][3] = int[6][3](int[3](10,13,16),int[3](11,14,18),int[3](13,16,20),int[3](14,18,23),int[3](16,20,25),int[3](18,23,29));
+        const int q4s[6][3] = int[6][3](int[3](13107,8066,5243),int[3](11916,7490,4660),int[3](10082,6554,4194),int[3](9362,5825,3647),int[3](8192,5243,3355),int[3](7282,4559,2893));
+        const int q8scan[16] = int[16](0,3,4,3,3,1,5,1,4,5,2,5,3,1,5,1);
+        const int deq8s[6][6] = int[6][6](int[6](20,18,32,19,25,24),int[6](22,19,35,21,28,26),int[6](26,23,42,24,33,31),int[6](28,25,45,26,35,33),int[6](32,28,51,30,40,38),int[6](36,32,58,34,46,43));
+        const int q8s[6][6] = int[6][6](int[6](13107,11428,20972,12222,16777,15481),int[6](11916,10826,19174,11058,14980,14290),int[6](10082,8943,15978,9675,12710,11985),int[6](9362,8228,14913,8931,11984,11259),int[6](8192,7346,13159,7740,10486,9777),int[6](7282,6428,11570,6830,9118,8640));
+        int dz[4];
+        dz[0] = 32 - I(1); dz[1] = 32 - I(0); dz[2] = 21; dz[3] = 11;
+        int num8 = I(2) == 3 ? 4 : (I(3) != 0 ? 2 : 0);
+        // layout offsets (words in obyte)
+        int oDQ4 = 0, oQ4 = 384, oUQ4 = 3712, oB4 = 7040, oB04 = 10368;
+        int oDQ8 = 13696, oQ8 = 15232, oUQ8 = 28544, oB8 = 41856, oB08 = 55168;
+        int maxQpErr = -1, maxChromaQpErr = -1, minQpErr = 70; // QP_MAX+1
+        for (int q = 0; q < 6; q++) {
+            for (int l = 0; l < 4; l++)
+                for (int i = 0; i < 16; i++) {
+                    int j = (i & 1) + ((i >> 2) & 1);
+                    obyte[oDQ4 + (l * 6 + q) * 16 + i] =
+                        uint(deq4s[q][j] * int(inp[4 + l * 64 + i]));
+                }
+            for (int l = 0; l < num8; l++)
+                for (int i = 0; i < 64; i++) {
+                    int j = q8scan[((i >> 1) & 12) | (i & 3)];
+                    obyte[oDQ8 + (l * 6 + q) * 64 + i] =
+                        uint(deq8s[q][j] * int(inp[4 + (4 + l) * 64 + i]));
+                }
+        }
+        for (int q = 0; q <= 51; q++) {
+            for (int l = 0; l < 4; l++)
+                for (int i = 0; i < 16; i++) {
+                    int jj = (i & 1) + ((i >> 2) & 1);
+                    int listv = int(inp[4 + l * 64 + i]);
+                    int qmf = (q4s[q % 6][jj] * 16 + (listv >> 1)) / listv;
+                    uint64_t unq = (uint64_t(1) << uint(q / 6 + 23)) / uint64_t(uint(qmf));
+                    obyte[oUQ4 + (l * 52 + q) * 16 + i] = uint(unq);
+                    int s = q / 6 - 1;
+                    int j = s <= 0 ? (qmf << (-s)) : ((qmf + (1 << (s - 1))) >> s);
+                    obyte[oQ4 + (l * 52 + q) * 16 + i] = uint(j) & 65535u;
+                    if (j == 0) { if (q < minQpErr) minQpErr = q; continue; }
+                    int bias = (dz[l] << 10) + (j >> 1);
+                    bias = bias / j;
+                    int bias0 = (1 << 15) / j;
+                    if (bias0 < bias) bias = bias0;
+                    obyte[oB4 + (l * 52 + q) * 16 + i] = uint(bias);
+                    obyte[oB04 + (l * 52 + q) * 16 + i] = uint(bias0);
+                    if (j > 65535 && q > maxQpErr && (l == 0 || l == 1)) maxQpErr = q;
+                    if (j > 65535 && q > maxChromaQpErr && (l == 2 || l == 3)) maxChromaQpErr = q;
+                }
+            if (I(3) != 0)
+                for (int l = 0; l < num8; l++)
+                    for (int i = 0; i < 64; i++) {
+                        int jj = q8scan[((i >> 1) & 12) | (i & 3)];
+                        int listv = int(inp[4 + (4 + l) * 64 + i]);
+                        int qmf = (q8s[q % 6][jj] * 16 + (listv >> 1)) / listv;
+                        uint64_t unq = (uint64_t(1) << uint(q / 6 + 24)) / uint64_t(uint(qmf));
+                        obyte[oUQ8 + (l * 52 + q) * 64 + i] = uint(unq);
+                        int s = q / 6;
+                        int j = s <= 0 ? (qmf << (-s)) : ((qmf + (1 << (s - 1))) >> s);
+                        obyte[oQ8 + (l * 52 + q) * 64 + i] = uint(j) & 65535u;
+                        if (j == 0) { if (q < minQpErr) minQpErr = q; continue; }
+                        int bias = (dz[l] << 10) + (j >> 1);
+                        bias = bias / j;
+                        int bias0 = (1 << 15) / j;
+                        if (bias0 < bias) bias = bias0;
+                        obyte[oB8 + (l * 52 + q) * 64 + i] = uint(bias);
+                        obyte[oB08 + (l * 52 + q) * 64 + i] = uint(bias0);
+                        if (j > 65535 && q > maxQpErr && (l == 0 || l == 1)) maxQpErr = q;
+                        if (j > 65535 && q > maxChromaQpErr && (l == 2 || l == 3)) maxChromaQpErr = q;
+                    }
+        }
+        ostat[0] = uint(maxQpErr);
+        ostat[1] = uint(maxChromaQpErr);
+        ostat[2] = uint(minQpErr);
+    }
+}

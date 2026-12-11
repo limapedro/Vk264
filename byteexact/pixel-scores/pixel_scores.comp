@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Byte-exact port of x264 common/pixel.c scalar (_c, 8-bit) pixel scores.
+// Translated from x264-vulkan/common/pixel.c (upstream c24e06c2).
+//
+// One dispatch computes ONE fixture (single invocation does the work).
+// Buffers (harness: bindings 0..7 are uint32 storage buffers):
+//   binding 0: pix1 / fenc plane (one uint32 per pixel, stride = pc.s1)
+//   binding 1: pix2 / fdec plane (for x3/x4, candidates back-to-back,
+//              each pc.planeSize words) / ads sums / ssim pix2
+//   binding 2: output words (scores / packed uint64 lo,hi / var2 / ssim)
+//   binding 3: unused (scratch)
+//   binding 4: ads mvs+count output (ADS ops only; binding 2 = cost_mvx there)
+// Push constants (uint32 words):
+//   [0] op  [1] width  [2] height  [3] stride1  [4] stride2
+//   [5] count (x3=3, x4=4, else 1)  [6] a0  [7] a1  [8] planeSize
+// ADS ops: binding0 = enc_dc[4] (int32 bits), binding1 = sums,
+//          binding2 = cost_mvx, binding4[0] = count, binding4[1..] = mvs.
+//          a0 = delta, a1 = thresh, width = candidate count.
+// VAR2 ops: a1 = shift (7 for 8x16, 6 for 8x8); strides are FENC/FDEC.
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    uint op, width, height, stride1, stride2, count, a0, a1, planeSize;
+} pc;
+
+layout(std430, binding = 0) buffer Buf0 { uint buf0[]; };
+layout(std430, binding = 1) buffer Buf1 { uint buf1[]; };
+layout(std430, binding = 2) buffer Buf2 { uint buf2[]; };
+layout(std430, binding = 3) buffer Buf3 { uint buf3[]; };
+layout(std430, binding = 4) buffer Buf4 { uint buf4[]; };
+layout(std430, binding = 5) buffer Buf5 { uint buf5[]; };
+layout(std430, binding = 6) buffer Buf6 { uint buf6[]; };
+layout(std430, binding = 7) buffer Buf7 { uint buf7[]; };
+
+int pix1At(int x, int y) { return int(buf0[y * int(pc.stride1) + x] & 255u); }
+int pix2At(int x, int y, int cand) {
+    return int(buf1[cand * int(pc.planeSize) + y * int(pc.stride2) + x] & 255u);
+}
+int diffAt(int x, int y, int cand) { return pix1At(x, y) - pix2At(x, y, cand); }
+
+// ---- unpacked 4x4 / 8x8 Hadamard magnitudes (== x264 packed form) ----
+int hadMag4(int ox, int oy, int cand) {
+    int b[16];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) b[r * 4 + c] = diffAt(ox + c, oy + r, cand);
+    for (int r = 0; r < 4; ++r) {
+        int a0 = b[r*4+0], a1 = b[r*4+1], a2 = b[r*4+2], a3 = b[r*4+3];
+        b[r*4+0] = a0 + a1 + a2 + a3; b[r*4+1] = a0 - a1 + a2 - a3;
+        b[r*4+2] = a0 + a1 - a2 - a3; b[r*4+3] = a0 - a1 - a2 + a3;
+    }
+    int mag = 0;
+    for (int c = 0; c < 4; ++c) {
+        int a0 = b[c], a1 = b[4+c], a2 = b[8+c], a3 = b[12+c];
+        mag += abs(a0 + a1 + a2 + a3) + abs(a0 - a1 + a2 - a3)
+             + abs(a0 + a1 - a2 - a3) + abs(a0 - a1 - a2 + a3);
+    }
+    return mag;
+}
+int hadMag8(int ox, int oy, int cand) {
+    int b[64];
+    for (int r = 0; r < 8; ++r)
+        for (int c = 0; c < 8; ++c) b[r * 8 + c] = diffAt(ox + c, oy + r, cand);
+    for (int gap = 1; gap < 8; gap *= 2)
+        for (int i = 0; i < 64; ++i)
+            if ((i & gap) == 0) { int a = b[i], d = b[i+gap]; b[i] = a + d; b[i+gap] = a - d; }
+    for (int gap = 8; gap < 64; gap *= 2)
+        for (int i = 0; i < 64; ++i)
+            if ((i & gap) == 0) { int a = b[i], d = b[i+gap]; b[i] = a + d; b[i+gap] = a - d; }
+    int mag = 0;
+    for (int i = 0; i < 64; ++i) mag += abs(b[i]);
+    return mag;
+}
+
+int sadOf(int cand) {
+    int s = 0;
+    for (int y = 0; y < int(pc.height); ++y)
+        for (int x = 0; x < int(pc.width); ++x) s += abs(diffAt(x, y, cand));
+    return s;
+}
+int ssdOf(int cand) {
+    int s = 0;
+    for (int y = 0; y < int(pc.height); ++y)
+        for (int x = 0; x < int(pc.width); ++x) { int d = diffAt(x, y, cand); s += d * d; }
+    return s;
+}
+int satdOf(int cand) {
+    int s = 0;
+    for (int y = 0; y < int(pc.height); y += 4)
+        for (int x = 0; x < int(pc.width); x += 4) s += hadMag4(x, y, cand) >> 1;
+    return s;
+}
+int sa8dOf(int cand) {
+    int s = 0;
+    for (int y = 0; y < int(pc.height); y += 8)
+        for (int x = 0; x < int(pc.width); x += 8) s += hadMag8(x, y, cand);
+    return (s + 2) >> 2;
+}
+
+// ---- literal packed translation of pixel_hadamard_ac (8-bit) ----
+uint abs2p(uint a) {
+    uint s = ((a >> 15u) & 0x10001u) * 0xFFFFu;
+    return (a + s) ^ s;
+}
+void had4p(out uint d0, out uint d1, out uint d2, out uint d3,
+           uint s0, uint s1, uint s2, uint s3) {
+    uint t0 = s0 + s1, t1 = s0 - s1, t2 = s2 + s3, t3 = s2 - s3;
+    d0 = t0 + t2; d2 = t0 - t2; d1 = t1 + t3; d3 = t1 - t3;
+}
+// one 8x8 tile at (ox,oy) of buf0 -> (lo=sum4, hi=sum8) after dc removal
+void hadAcTile(int ox, int oy, out uint lo, out uint hi) {
+    uint tmp[32];
+    uint sum4 = 0u, sum8 = 0u;
+    for (int i = 0; i < 8; ++i) {
+        int t = (i & 3) + (i & 4) * 4;
+        uint p0 = uint(pix1At(ox+0, oy+i)), p1 = uint(pix1At(ox+1, oy+i));
+        uint p2 = uint(pix1At(ox+2, oy+i)), p3 = uint(pix1At(ox+3, oy+i));
+        uint p4 = uint(pix1At(ox+4, oy+i)), p5 = uint(pix1At(ox+5, oy+i));
+        uint p6 = uint(pix1At(ox+6, oy+i)), p7 = uint(pix1At(ox+7, oy+i));
+        uint a0 = (p0 + p1) + ((p0 - p1) << 16);
+        uint a1 = (p2 + p3) + ((p2 - p3) << 16);
+        tmp[t+0] = a0 + a1; tmp[t+4] = a0 - a1;
+        uint a2 = (p4 + p5) + ((p4 - p5) << 16);
+        uint a3 = (p6 + p7) + ((p6 - p7) << 16);
+        tmp[t+8] = a2 + a3; tmp[t+12] = a2 - a3;
+    }
+    for (int i = 0; i < 8; ++i) {
+        uint a0, a1, a2, a3;
+        had4p(a0, a1, a2, a3, tmp[i*4+0], tmp[i*4+1], tmp[i*4+2], tmp[i*4+3]);
+        tmp[i*4+0] = a0; tmp[i*4+1] = a1; tmp[i*4+2] = a2; tmp[i*4+3] = a3;
+        sum4 += abs2p(a0) + abs2p(a1) + abs2p(a2) + abs2p(a3);
+    }
+    for (int i = 0; i < 8; ++i) {
+        uint a0, a1, a2, a3;
+        had4p(a0, a1, a2, a3, tmp[i], tmp[8+i], tmp[16+i], tmp[24+i]);
+        sum8 += abs2p(a0) + abs2p(a1) + abs2p(a2) + abs2p(a3);
+    }
+    uint dc = (tmp[0] + tmp[8] + tmp[16] + tmp[24]) & 0xFFFFu;
+    lo = (sum4 & 0xFFFFu) + (sum4 >> 16) - dc;
+    hi = (sum8 & 0xFFFFu) + (sum8 >> 16) - dc;
+}
+
+// ---- SSIM (8-bit: type=int in ssim_end1) ----
+const int ssim_c1 = 416;    // (int)(.01*.01*255*255*64 + .5)
+const int ssim_c2 = 235963; // (int)(.03*.03*255*255*64*63 + .5)
+// Correctly-rounded IEEE-754 single division via bit-serial integer
+// long division (GPU OpFDiv is only accurate to ~1-2 ulp on some vendors;
+// x264's C reference uses hardware divss). Handles normal operands plus
+// zero numerator / zero denominator; subnormal operands do not occur in
+// SSIM products (factors are integers with |value| >= 1 or 0 handled).
+float divF(float a, float b) {
+    uint ab = floatBitsToUint(a), bb = floatBitsToUint(b);
+    uint sign = (ab ^ bb) & 0x80000000u;
+    int ea = int((ab >> 23) & 0xFFu), eb = int((bb >> 23) & 0xFFu);
+    uint ma = (ab & 0x7FFFFFu) | 0x800000u;
+    uint mb = (bb & 0x7FFFFFu) | 0x800000u;
+    if (ea == 0 && (ab & 0x7FFFFFu) == 0u) return uintBitsToFloat(sign); // a==0 -> +-0
+    if (eb == 0 && (bb & 0x7FFFFFu) == 0u) return uintBitsToFloat(sign | 0x7F800000u); // inf
+    int e = ea - eb;
+    if (ma < mb) { ma <<= 1; e -= 1; }
+    // Q = floor(ma * 2^24 / mb), remainder for sticky; bit-serial division
+    uint r = 0u, Q = 0u;
+    for (int i = 48; i >= 0; --i) {
+        uint bit = i >= 24 ? ((ma >> (i - 24)) & 1u) : 0u;
+        r = (r << 1) | bit;
+        uint qb = 0u;
+        if (r >= mb) { r -= mb; qb = 1u; }
+        Q = (Q << 1) | qb;
+    }
+    uint mant = Q >> 1;
+    bool roundUp = ((Q & 1u) != 0u) && (r != 0u || (mant & 1u) != 0u);
+    if (roundUp) mant += 1u;
+    if (mant == 0x1000000u) { mant >>= 1; e += 1; }
+    return uintBitsToFloat(sign | (uint(e + 127) << 23) | (mant & 0x7FFFFFu));
+}
+float ssimEnd1(int s1, int s2, int ss, int s12) {
+    int vars = ss * 64 - s1 * s1 - s2 * s2;
+    int covar = s12 * 64 - s1 * s2;
+    return divF(float(2 * s1 * s2 + ssim_c1) * float(2 * covar + ssim_c2),
+                float(s1 * s1 + s2 * s2 + ssim_c1) * float(vars + ssim_c2));
+}
+void ssimCore(int ox, int oy, inout int dst[8]) {
+    // ssim_4x4x2_core at (ox,oy): two adjacent 4x4 blocks side by side
+    for (int z = 0; z < 2; ++z) {
+        uint s1 = 0u, s2 = 0u, ss = 0u, s12 = 0u;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                int a = pix1At(ox + z * 4 + x, oy + y);
+                int b = int(buf1[(oy + y) * int(pc.stride2) + ox + z * 4 + x] & 255u);
+                s1 += uint(a); s2 += uint(b);
+                ss += uint(a * a); ss += uint(b * b); s12 += uint(a * b);
+            }
+        dst[z*4+0] = int(s1); dst[z*4+1] = int(s2);
+        dst[z*4+2] = int(ss); dst[z*4+3] = int(s12);
+    }
+}
+
+void main() {
+    if (gl_LocalInvocationID.x != 0u || gl_WorkGroupID.x != 0u ||
+        gl_WorkGroupID.y != 0u || gl_WorkGroupID.z != 0u) return;
+    int W = int(pc.width), H = int(pc.height);
+    uint op = pc.op;
+    if (op == 0u) { buf2[0] = uint(sadOf(0)); return; }              // SAD
+    if (op == 1u) { buf2[0] = uint(ssdOf(0)); return; }              // SSD
+    if (op == 2u) { buf2[0] = uint(satdOf(0)); return; }             // SATD
+    if (op == 3u) { buf2[0] = uint(sa8dOf(0)); return; }             // SA8D
+    if (op == 4u) { for (int c = 0; c < int(pc.count); ++c) buf2[c] = uint(sadOf(c)); return; }   // SAD_X3/X4
+    if (op == 5u) { for (int c = 0; c < int(pc.count); ++c) buf2[c] = uint(satdOf(c)); return; }  // SATD_X3/X4
+    if (op == 6u) { // HADAMARD_AC: uint64 = sum over 8x8 quadrants, then ((sum>>34)<<32)+((uint32)sum>>1)
+        uint lo = 0u, hi = 0u;
+        for (int y = 0; y < H; y += 8)
+            for (int x = 0; x < W; x += 8) {
+                uint l, h; hadAcTile(x, y, l, h); lo += l; hi += h;
+            }
+        buf2[0] = lo >> 1; buf2[1] = hi >> 2; return;
+    }
+    if (op == 7u) { // VAR: uint64 = sum + (sqr<<32); uint32 wraparound sums
+        uint sum = 0u, sqr = 0u;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) { uint p = uint(pix1At(x, y)); sum += p; sqr += p * p; }
+        buf2[0] = sum; buf2[1] = sqr; return;
+    }
+    if (op == 8u) { // VAR2: buf0=fenc (stride1=16), buf1=fdec (stride2=32), a1=shift
+        int s1 = int(pc.stride1), s2 = int(pc.stride2);
+        int sumu = 0, sumv = 0; uint sqru = 0u, sqrv = 0u;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < 8; ++x) {
+                int du = int(buf0[y*s1+x] & 255u) - int(buf1[y*s2+x] & 255u);
+                int dv = int(buf0[y*s1+x+s1/2] & 255u) - int(buf1[y*s2+x+s2/2] & 255u);
+                sumu += du; sumv += dv;
+                sqru += uint(du * du); sqrv += uint(dv * dv);
+            }
+        // sumu/sumv fit int for 8-bit blocks (|sum|<=32640), product fits int32
+        int r = int(sqru) - ((sumu * sumu) >> int(pc.a1))
+              + int(sqrv) - ((sumv * sumv) >> int(pc.a1));
+        buf2[0] = uint(r); buf2[1] = sqru; buf2[2] = sqrv; return;
+    }
+    if (op == 9u) { // SSD_WXH: full-frame SSD as uint64 (tiling-independent sum)
+        uint lo = 0u, hi = 0u;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                int d = diffAt(x, y, 0); uint v = uint(d * d);
+                uint nlo = lo + v; if (nlo < lo) hi++; lo = nlo;
+            }
+        buf2[0] = lo; buf2[1] = hi; return;
+    }
+    if (op == 10u) { // SSD_NV12_CORE
+        uint lou = 0u, hiu = 0u, lov = 0u, hiv = 0u;
+        int s1 = int(pc.stride1), s2 = int(pc.stride2);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                int du = int(buf0[y*s1+2*x] & 255u) - int(buf1[y*s2+2*x] & 255u);
+                int dv = int(buf0[y*s1+2*x+1] & 255u) - int(buf1[y*s2+2*x+1] & 255u);
+                uint vu = uint(du * du), vv = uint(dv * dv);
+                uint t = lou + vu; if (t < lou) hiu++; lou = t;
+                t = lov + vv; if (t < lov) hiv++; lov = t;
+            }
+        buf2[0] = lou; buf2[1] = hiu;
+        buf2[2] = lov; buf2[3] = hiv; return;
+    }
+    if (op == 11u) { // SSD_NV12 wrapper: replicate C exactly, incl. its
+                     // remainder offset pix+(width&~7) ELEMENTS (not 2x).
+        uint lou = 0u, hiu = 0u, lov = 0u, hiv = 0u;
+        int s1 = int(pc.stride1), s2 = int(pc.stride2);
+        int wmain = W & ~7, wrem = W & 7;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < wmain; ++x) {
+                int du = int(buf0[y*s1+2*x] & 255u) - int(buf1[y*s2+2*x] & 255u);
+                int dv = int(buf0[y*s1+2*x+1] & 255u) - int(buf1[y*s2+2*x+1] & 255u);
+                uint vu = uint(du * du), vv = uint(dv * dv);
+                uint t = lou + vu; if (t < lou) hiu++; lou = t;
+                t = lov + vv; if (t < lov) hiv++; lov = t;
+            }
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < wrem; ++x) {
+                int du = int(buf0[y*s1+wmain+2*x] & 255u) - int(buf1[y*s2+wmain+2*x] & 255u);
+                int dv = int(buf0[y*s1+wmain+2*x+1] & 255u) - int(buf1[y*s2+wmain+2*x+1] & 255u);
+                uint vu = uint(du * du), vv = uint(dv * dv);
+                uint t = lou + vu; if (t < lou) hiu++; lou = t;
+                t = lov + vv; if (t < lov) hiv++; lov = t;
+            }
+        buf2[0] = lou; buf2[1] = hiu;
+        buf2[2] = lov; buf2[3] = hiv; return;
+    }
+    if (op == 12u) { // VSAD: vertical SAD, 16 wide
+        int s1 = int(pc.stride1), score = 0;
+        for (int i = 1; i < H; ++i)
+            for (int j = 0; j < 16; ++j)
+                score += abs(pix1At(j, i) - pix1At(j, i - 1));
+        // (C walks src[j]-src[j+stride] with src advancing one row: same pairs)
+        buf2[0] = uint(score); return;
+    }
+    if (op == 13u) { // ASD8
+        int sum = 0;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < 8; ++x) sum += pix1At(x, y) - pix2At(x, y, 0);
+        buf2[0] = uint(abs(sum)); return;
+    }
+    if (op >= 14u && op <= 16u) { // ADS1/2/4: blocks = 1,2,4
+        int blocks = op == 14u ? 1 : (op == 15u ? 2 : 4);
+        int delta = int(pc.a0), thresh = int(pc.a1);
+        int nmv = 0;
+        for (int i = 0; i < W; ++i) {
+            int ads = abs(int(buf0[0]) - int(buf1[i])) + int(buf2[i]);
+            if (blocks >= 2) {
+                int b1 = blocks == 4 ? int(buf0[1]) - int(buf1[i+8])
+                                     : int(buf0[1]) - int(buf1[i+delta]);
+                ads += abs(b1);
+            }
+            if (blocks == 4) {
+                ads += abs(int(buf0[2]) - int(buf1[i+delta]))
+                     + abs(int(buf0[3]) - int(buf1[i+delta+8]));
+            }
+            if (ads < thresh) buf4[1 + nmv++] = uint(i);
+        }
+        buf4[0] = uint(nmv); return;
+    }
+    if (op == 17u) { // SSIM_4X4X2_CORE -> sums[2][4] in buf2[0..7]
+        int dst[8]; ssimCore(0, 0, dst);
+        for (int i = 0; i < 8; ++i) buf2[i] = uint(dst[i]);
+        return;
+    }
+    if (op == 18u) { // SSIM_END4: buf0=sum0[5][4], buf1=sum1[5][4], width=end width
+        float ssim = 0.0f;
+        for (int i = 0; i < W; ++i) {
+            int s1 = int(buf0[i*4+0]) + int(buf0[(i+1)*4+0]) + int(buf1[i*4+0]) + int(buf1[(i+1)*4+0]);
+            int s2 = int(buf0[i*4+1]) + int(buf0[(i+1)*4+1]) + int(buf1[i*4+1]) + int(buf1[(i+1)*4+1]);
+            int ss = int(buf0[i*4+2]) + int(buf0[(i+1)*4+2]) + int(buf1[i*4+2]) + int(buf1[(i+1)*4+2]);
+            int s12 = int(buf0[i*4+3]) + int(buf0[(i+1)*4+3]) + int(buf1[i*4+3]) + int(buf1[(i+1)*4+3]);
+            ssim += ssimEnd1(s1, s2, ss, s12);
+        }
+        buf2[0] = uint(floatBitsToUint(ssim)); return;
+    }
+    if (op == 19u) { // SSIM_WXH (mirror of x264_pixel_ssim_wxh control flow)
+        int widthB = W >> 2, heightB = H >> 2;
+        int sums[2][40][4];
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 40; ++b) for (int c = 0; c < 4; ++c) sums[a][b][c] = 0;
+        int sel0 = 0, sel1 = 1, z = 0;
+        float ssim = 0.0f;
+        int dst[8];
+        for (int y = 1; y < heightB; ++y) {
+            for (; z <= y; ++z) {
+                int t = sel0; sel0 = sel1; sel1 = t; // XCHG(sum0,sum1)
+                for (int x = 0; x < widthB; x += 2) {
+                    ssimCore(4 * x, 4 * z, dst);
+                    // &sum0[x] gets z=0 block, &sum0[x+1] gets z=1 block
+                    sums[sel0][x+0][0] = dst[0]; sums[sel0][x+0][1] = dst[1];
+                    sums[sel0][x+0][2] = dst[2]; sums[sel0][x+0][3] = dst[3];
+                    sums[sel0][x+1][0] = dst[4]; sums[sel0][x+1][1] = dst[5];
+                    sums[sel0][x+1][2] = dst[6]; sums[sel0][x+1][3] = dst[7];
+                }
+            }
+            for (int x = 0; x < widthB - 1; x += 4) {
+                int ew = widthB - x - 1 < 4 ? widthB - x - 1 : 4;
+                float block = 0.0f; // ssim_end4 accumulates locally, wxh adds block total (float assoc!)
+                for (int i = 0; i < ew; ++i) {
+                    int xi = x + i;
+                    int s1 = sums[sel0][xi][0] + sums[sel0][xi+1][0] + sums[sel1][xi][0] + sums[sel1][xi+1][0];
+                    int s2 = sums[sel0][xi][1] + sums[sel0][xi+1][1] + sums[sel1][xi][1] + sums[sel1][xi+1][1];
+                    int ss = sums[sel0][xi][2] + sums[sel0][xi+1][2] + sums[sel1][xi][2] + sums[sel1][xi+1][2];
+                    int s12 = sums[sel0][xi][3] + sums[sel0][xi+1][3] + sums[sel1][xi][3] + sums[sel1][xi+1][3];
+                    block += ssimEnd1(s1, s2, ss, s12);
+                }
+                ssim += block;
+            }
+        }
+        buf2[0] = uint(floatBitsToUint(ssim));
+        buf2[1] = uint((heightB - 1) * (widthB - 1));
+        return;
+    }
+}
