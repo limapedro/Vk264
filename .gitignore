@@ -16,3 +16,4 @@ out/
 /clips/
 /handoff/*.zip
 *.probe*.h264
+slices_dump.bin
