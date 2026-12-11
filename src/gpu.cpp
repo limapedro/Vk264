@@ -386,7 +386,14 @@ struct EncoderGpu::Impl {
         referenceSlots = c.references + 1;          // anchor ring only
         std::uint32_t setTotal = slotCount;
 #ifdef WX_RING
-        if (ringActive) setTotal *= ringSlots;
+        // Descriptor sets are indexed ringIndex * referenceSlots + slot in
+        // encode() and decomposed the same way in updateDescriptors(), so
+        // the ring stride must be referenceSlots. Using slotCount here
+        // allocated 3 extra sets whose decomposition reads ringSources /
+        // ringOutputs out of bounds (ri == ringSlots) and feeds heap
+        // garbage to vkUpdateDescriptorSets -- intermittent driver AV.
+        // (B scratch sets are only used with the ring off.)
+        if (ringActive) setTotal = referenceSlots * ringSlots;
 #endif
         VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setTotal * bindings};
         auto poolInfo = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
