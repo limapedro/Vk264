@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Weighted motion-compensation paths translated line-for-line from
+// x264-vulkan/common/mc.c (scalar C): mc_weight (+ mc_weight_wtab widths
+// 2/4/8/12/16/20), mc_luma, get_ref, pixel_avg / pixel_avg_wxh /
+// pixel_avg_weight_wxh (the PIXEL_AVG_C pixel_avg_* wrappers, incl. the
+// implicit-bipred weight==32 special case), and mc_chroma followed by the
+// per-plane mc_weight application done by common/macroblock.c callers.
+// 8-bit build (BIT_DEPTH=8): PIXEL_MAX=255, and the i_offset scale factor
+// (1 << (BIT_DEPTH-8)) is 1. x264_hpel_ref0/1 copied from common/tables.c.
+//
+// Layout contract (see README.md):
+//   pixels are stored one per uint32 word (value 0..255) in every buffer.
+//   binding 0: dst            binding 1: src (see modes)
+//   binding 2: src2 (mode 3) / dstV (mode 4)
+//   binding 3: get_ref result info (mode 2 only): [refPlane, refOffset, refStride]
+// Modes (push.mode):
+//   0 mc_weight(dst,src,weight,w,h)            (direct; also wtab widths)
+//   1 mc_luma(dst,src[4],mv,w,h,weight)
+//   2 get_ref(dst,src[4],mv,w,h,weight)        (dst untouched on copy path)
+//   3 pixel_avg_*/pixel_avg_weight_wxh         (weight==32 -> plain avg)
+//   4 mc_chroma(dstU,dstV,srcUV,mv,w,h) + optional per-plane mc_weight
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Dst { uint dst[]; };
+layout(std430, binding = 1) buffer Src { uint src[]; };
+layout(std430, binding = 2) buffer Aux { uint aux[]; };
+layout(std430, binding = 3) buffer RefInfo { int refInfo[]; };
+
+layout(push_constant) uniform Push {
+    int mode;        // 0 word 0
+    int width;       // 1
+    int height;      // 2
+    int dstStride;   // 3 (pixels)
+    int srcStride;   // 4 (pixels) src / src1 stride
+    int src2Stride;  // 5 src2 stride (mode 3)
+    int mvx;         // 6
+    int mvy;         // 7
+    int weighted;    // 8 weightfn != NULL (mode 4: plane U)
+    int scale;       // 9  i_scale        (mode 3: implicit bipred weight)
+    int denom;       // 10 i_denom        (mode 4: plane U)
+    int offset;      // 11 i_offset (raw; x264 scales by 1<<(BIT_DEPTH-8)=1)
+    int scaleV;      // 12 (mode 4: plane V)
+    int denomV;      // 13
+    int offsetV;     // 14
+    int weightedV;   // 15 (mode 4: plane V)
+} push;
+
+// x264_hpel_ref0/1, common/tables.c lines 183-184.
+const int reference0[16] = int[16](0,1,1,1,0,1,1,1,2,3,3,3,0,1,1,1);
+const int reference1[16] = int[16](0,0,1,0,2,2,3,2,2,2,3,2,2,2,3,2);
+
+// Luma source planes are concatenated in binding 1 with this fixed stride;
+// the driver passes (mv>>2)*stride+(mv>>2) relative to this padded origin.
+const int lumaSrcStride = 64;
+const int lumaPlaneWords = 64 * 64;
+const int lumaPad = 16 * lumaSrcStride + 16;
+// Chroma source: interleaved UV, fixed stride, padded origin.
+const int chromaSrcStride = 64;
+const int chromaPad = 16 * chromaSrcStride + 16;
+
+int clipPixel(int x) { return clamp(x, 0, 255); }
+
+// mc_weight / opscale / opscale_noden (mc.c lines 117-137), BIT_DEPTH=8.
+int weightedPixel(int pixel, int scale, int denom, int rawOffset) {
+    int offset = rawOffset * (1 << (8 - 8)); // 1 << (BIT_DEPTH-8)
+    if (denom >= 1)
+        return clipPixel(((pixel * scale + (1 << (denom - 1))) >> denom) + offset);
+    return clipPixel(pixel * scale + offset);
+}
+
+// pixel_avg_wxh (mc.c lines 63-75) inner loop, weight==32 branch.
+int avgPixel(int a, int b) { return (a + b + 1) >> 1; }
+
+// pixel_avg_weight_wxh (mc.c lines 79-87): implicit bipred, denom 5.
+int avgWeightPixel(int a, int b, int weight1) {
+    int weight2 = 64 - weight1;
+    return clipPixel((a * weight1 + b * weight2 + (1 << 5)) >> 6);
+}
+
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    int w = push.width, h = push.height;
+    if (idx >= w * h) return;
+    int x = idx % w, y = idx / w;
+
+    if (push.mode == 0) {
+        // mc_weight: dst[y*dstStride+x] from src[y*srcStride+x].
+        int s = int(src[y * push.srcStride + x]);
+        dst[y * push.dstStride + x] =
+            uint(weightedPixel(s, push.scale, push.denom, push.offset));
+    } else if (push.mode == 1 || push.mode == 2) {
+        // mc_luma / get_ref (mc.c lines 198-249).
+        int qpel = ((push.mvy & 3) << 2) + (push.mvx & 3);
+        int base = lumaPad + (push.mvy >> 2) * lumaSrcStride + (push.mvx >> 2);
+        int off1 = base + ((push.mvy & 3) == 3 ? lumaSrcStride : 0);
+        int p1 = reference0[qpel] * lumaPlaneWords + off1;
+        bool interpolate = (qpel & 5) != 0;
+        bool weighted = push.weighted != 0;
+        if (push.mode == 2 && idx == 0) {
+            // get_ref return value encoded: plane -1 means "back in dst".
+            refInfo[0] = (interpolate || weighted) ? -1 : reference0[qpel];
+            refInfo[1] = (interpolate || weighted) ? 0 : off1;
+            refInfo[2] = (interpolate || weighted) ? push.dstStride : lumaSrcStride;
+        }
+        if (!interpolate && !weighted) {
+            // mc_copy path (mc_luma) / zero-copy return (get_ref): dst
+            // is written by copy for mc_luma, not written at all by get_ref.
+            if (push.mode == 1)
+                dst[y * push.dstStride + x] = src[p1 + x + y * lumaSrcStride];
+            return;
+        }
+        int value = int(src[p1 + x + y * lumaSrcStride]); // from src1
+        if (interpolate) {
+            int off2 = base + ((push.mvx & 3) == 3 ? 1 : 0);
+            int p2 = reference1[qpel] * lumaPlaneWords + off2;
+            int s2 = int(src[p2 + x + y * lumaSrcStride]);
+            value = avgPixel(value, s2); // pixel_avg
+        }
+        if (weighted)
+            value = weightedPixel(value, push.scale, push.denom, push.offset);
+        dst[y * push.dstStride + x] = uint(value);
+    } else if (push.mode == 3) {
+        // PIXEL_AVG_C wrappers: weight==32 -> pixel_avg_wxh, else weighted.
+        int a = int(src[y * push.srcStride + x]);
+        int b = int(aux[y * push.src2Stride + x]);
+        int value = (push.scale == 32) ? avgPixel(a, b)
+                                       : avgWeightPixel(a, b, push.scale);
+        dst[y * push.dstStride + x] = uint(value);
+    } else if (push.mode == 4) {
+        // mc_chroma (mc.c lines 252-283), then per-plane mc_weight.
+        int d8x = push.mvx & 7, d8y = push.mvy & 7;
+        int cA = (8 - d8x) * (8 - d8y), cB = d8x * (8 - d8y);
+        int cC = (8 - d8x) * d8y,        cD = d8x * d8y;
+        int row = chromaPad + (push.mvy >> 3) * chromaSrcStride
+                + (push.mvx >> 3) * 2 + y * chromaSrcStride + 2 * x;
+        int u0 = int(src[row]), u1 = int(src[row + 2]);
+        int u2 = int(src[row + chromaSrcStride]), u3 = int(src[row + chromaSrcStride + 2]);
+        int v0 = int(src[row + 1]), v1 = int(src[row + 3]);
+        int v2 = int(src[row + chromaSrcStride + 1]), v3 = int(src[row + chromaSrcStride + 3]);
+        int uu = (cA * u0 + cB * u1 + cC * u2 + cD * u3 + 32) >> 6;
+        int vv = (cA * v0 + cB * v1 + cC * v2 + cD * v3 + 32) >> 6;
+        if (push.weighted != 0)
+            uu = weightedPixel(uu, push.scale, push.denom, push.offset);
+        if (push.weightedV != 0)
+            vv = weightedPixel(vv, push.scaleV, push.denomV, push.offsetV);
+        dst[y * push.dstStride + x] = uint(uu);
+        aux[y * push.dstStride + x] = uint(vv);
+    }
+}
