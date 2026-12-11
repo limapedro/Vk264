@@ -2,5 +2,17 @@
 /results/
 /dist/
 __pycache__/
+*.pyc
 *.obj
-cabac_parity.exe
+*.exe
+*.pdb
+*.ilk
+.vs/
+out/
+# Local test/benchmark corpora and outputs (see README: clips/ is supplied locally)
+*.yuv
+*.h264
+*.mp4
+/clips/
+/handoff/*.zip
+*.probe*.h264

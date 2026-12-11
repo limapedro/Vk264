@@ -47,10 +47,26 @@ include(CTest)
 add_subdirectory(x264-vulkan/vulkan)
 target_link_libraries(wx264 PRIVATE x264_vulkan_backend)
 
+option(WX_REQUIRE_TESTS "Fail configuration when test prerequisites are missing instead of silently registering no reconstruction tests" OFF)
+
 if(BUILD_TESTING)
+    # CLI smoke tests need no GPU, Python, or FFmpeg: they guard argument
+    # handling and preset reporting on machines that cannot run the full
+    # reconstruction suite (e.g. headless CI). They exit before Vulkan init.
+    add_test(NAME cli_help COMMAND $<TARGET_FILE:wx264> --help)
+    add_test(NAME cli_list_presets COMMAND $<TARGET_FILE:wx264> --list-presets)
+
     find_package(Python3 COMPONENTS Interpreter)
     find_program(FFMPEG ffmpeg)
     find_program(FFPROBE ffprobe)
+    if(NOT Python3_FOUND OR NOT FFMPEG OR NOT FFPROBE)
+        # Previously this silently registered zero reconstruction tests, so
+        # `ctest` passed vacuously on any machine missing the tools.
+        if(WX_REQUIRE_TESTS)
+            message(FATAL_ERROR "BUILD_TESTING is on but Python/FFmpeg/FFprobe were not found; install them or set WX_REQUIRE_TESTS=OFF")
+        endif()
+        message(WARNING "Python3/FFmpeg/FFprobe not all found: reconstruction tests (shader_reconstruction, vulkan_encoder_reconstruction, vulkan_cavlc_reconstruction) will NOT be registered. Set WX_REQUIRE_TESTS=ON to make this fatal.")
+    endif()
     if(Python3_FOUND AND FFMPEG AND FFPROBE)
         add_test(NAME shader_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"

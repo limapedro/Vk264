@@ -1,5 +1,12 @@
 # Vk264 improvement roadmap
 
+> **2026-12-11 audit addendum:** `docs/REPO_AUDIT.md` supersedes this
+> file's header status ("HEAD `0451b2d` plus local uncommitted fixes" is
+> stale) and ranks the open blockers. This document remains the
+> experiment evidence trail; entries below describe the state at their
+> date, including B-frame work that is conformant but not yet
+> reconstruction-exact.
+
 ## Reference artifact — user-reported quality failure (2026-11-28)
 
 Source clip: `C:\Users\multi\Videos\2026-11-28 05-56-44.mp4`

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,20 @@ template<class T> T info(VkStructureType type) {
     T result{};
     result.sType = type;
     return result;
+}
+
+bool envFlag(const char* name) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t size = 0;
+    if (_dupenv_s(&value, &size, name) != 0 || !value) return false;
+    const bool set = value[0] != '\0';
+    std::free(value);
+    return set;
+#else
+    const char* value = std::getenv(name);
+    return value && value[0] != '\0';
+#endif
 }
 
 void check(VkResult result, const char* operation) {
@@ -126,6 +141,7 @@ struct EncoderGpu::Impl {
             if (sliceBodies) vkDestroyPipeline(device, sliceBodies, nullptr);
             for (auto pipeline : sliceEpb) if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
+            if (cabac) vkDestroyPipeline(device, cabac, nullptr);
             if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -393,7 +409,13 @@ struct EncoderGpu::Impl {
             pipelines[i] = makePipeline(shaderNames[i]);
         }
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
-        cabac = makePipeline("cabac"); // compiled but not dispatched yet
+        // CABAC pipeline is groundwork only: it is never dispatched until the
+        // NAL assembly path is converted (see docs/improvement_roadmap.md).
+        // Creating it unconditionally cost a shader load + pipeline compile
+        // on every EncoderGpu construction (three per two-pass run) and made
+        // encoder startup depend on a shader nothing uses. Opt in explicitly
+        // while the CABAC work is in flight.
+        if (envFlag("WX264_CABAC_PIPELINE")) cabac = makePipeline("cabac");
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");

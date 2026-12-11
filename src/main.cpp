@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +57,20 @@ double decimal(std::string_view s, double low, double high, const char* name) {
     return value;
 }
 
+bool envFlag(const char* name) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t size = 0;
+    if (_dupenv_s(&value, &size, name) != 0 || !value) return false;
+    const bool set = value[0] != '\0';
+    std::free(value);
+    return set;
+#else
+    const char* value = std::getenv(name);
+    return value && value[0] != '\0';
+#endif
+}
+
 bool samePath(const fs::path& a, const fs::path& b) {
     auto first = fs::weakly_canonical(a).native();
     auto second = fs::weakly_canonical(b).native();
@@ -71,16 +86,16 @@ void usage() {
     std::cerr << "Usage: wx264 input.yuv output.h264 width height frames fps [--preset fast|medium|slow|veryslow]\n"
               << "             [--qp N] [--bitrate KBPS] [--satd-candidates N] [--ref N]\n"
               << "             [--gop N] [--search N] [--subpel 0|1] [--partitions 0|1] [--deblock 0|1|2]\n"
- << "             [--smooth-abr 0|1] (opt-in smoothed rate controller)\n"
- << "             [--twopass 1] (opt-in offline two-pass ABR; requires --bitrate)\n"
- << "             [--twopass-alpha X (0.3-1.0, default 1.0; lower varies QP but overshoots rate)]\n"
-  << "             [--twopass-slope X] [--twopass-smooth N] [--twopass-idr-boost X] [--twopass-dither 0|1]\n"
+              << "             [--smooth-abr 0|1] (opt-in smoothed rate controller)\n"
+              << "             [--twopass 1] (opt-in offline two-pass ABR; requires --bitrate)\n"
+              << "             [--twopass-alpha X (0.3-1.0, default 1.0; lower varies QP but overshoots rate)]\n"
+              << "             [--twopass-slope X] [--twopass-smooth N] [--twopass-idr-boost X] [--twopass-dither 0|1]\n"
               << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--bframes 0|1] [--recon padded.yuv]\n"
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
-               << "       wx264 --list-presets\n";
+              << "       wx264 --list-presets\n";
 }
 }
 
@@ -88,13 +103,17 @@ int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") { usage(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--list-presets") { listPresets(); return 0; }
     bool useTimestamps = false;
-    {
-        int out = 7;
-        for (int i = 7; i < argc; ++i)
-            if (std::string_view(argv[i]) == "--timestamps") useTimestamps = true;
-            else argv[out++] = argv[i];
-        argc = out;
+    // Filter --timestamps into a private argv copy instead of rewriting the
+    // caller's argv in place (which corrupts it for any embedding caller and
+    // silently drops the flag's slot). Pointers stay valid: they reference
+    // the original argument strings.
+    std::vector<char*> filteredArgv{argv[0]};
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--timestamps") useTimestamps = true;
+        else filteredArgv.push_back(argv[i]);
     }
+    argv = filteredArgv.data();
+    argc = static_cast<int>(filteredArgv.size());
     if (argc < 7 || (argc - 7) % 2 != 0) { usage(); return 1; }
 
     Preset preset = defaultPreset;
@@ -660,7 +679,10 @@ int main(int argc, char** argv) try {
         info.b = pic.b; info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
         info.list0Slot = pic.l0; info.list1Slot = pic.l1; info.colSlot = pic.col;
         auto frame = gpu.encode(frameConfig, info);
-        if (pic.b) std::cerr << "BFRAME display=" << config.frameIndex << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
+        // Per-frame diagnostics must stay opt-in: harness/check.py treats any
+        // stderr output as failure, and at 60 fps this was pure log spam.
+        if (pic.b && envFlag("WX264_DEBUG"))
+            std::cerr << "BFRAME display=" << config.frameIndex << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         WX_PROF_START(h264Write);
         if (frame.bytes && !output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write H.264 frame");
@@ -677,8 +699,8 @@ int main(int argc, char** argv) try {
         account(frame);
         frameMs.push_back(seconds(start) * 1000);
     }
-    if (bFrames) for (const auto& bytes : reconByDisplay)
-        if (!bytes.empty() && !recon.write(bytes.data(), bytes.size()))
+    if (bFrames) for (const auto& displayRecon : reconByDisplay)
+        if (!displayRecon.empty() && !recon.write(displayRecon.data(), displayRecon.size()))
             throw std::runtime_error("Could not write reconstruction frame");
 #ifdef WX_RING
     for (const auto& frame : gpu.drainAll(frameCount)) {

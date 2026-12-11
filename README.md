@@ -4,6 +4,10 @@ Wx264 is an experimental H.264/AVC encoder implemented in Vulkan compute shaders
 
 The encoder accepts planar 8-bit YUV420 and emits an Annex B elementary stream. The shader path handles reference filtering, motion estimation, prediction, mode selection, transform, quantization, reconstruction, CAVLC, parameter sets, slice headers, emulation prevention, rate feedback and bitstream assembly. The C++ runner handles Vulkan resources, scheduling, transfers and file I/O. It uses a compute queue and requires no Vulkan Video extensions or fixed-function encoder.
 
+## Project status
+
+This branch (`feat/bframes-lookahead`) carries experimental B-frame and native-CABAC work on top of the shipping CAVLC encoder; the default paths remain the tested CAVLC I/P encoder. See [docs/REPO_AUDIT.md](docs/REPO_AUDIT.md) for a full audit (strengths, ranked flaws, and what is fixed vs. open), [docs/improvement_roadmap.md](docs/improvement_roadmap.md) for the measured experiment history, and [CONTRIBUTING.md](CONTRIBUTING.md) for build/test gates. Note there is no root license yet — the tree vendors GPL-2.0 x264 code under `x264-vulkan/`, so see the audit before distributing binaries.
+
 ## Build and run
 
 The Windows OBS plugin uses the standalone CAVLC backend and its presets. See the [OBS plugin build and installation instructions](obs/README.md).

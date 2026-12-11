@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-smoke:
+    # The encoder is Windows-first (MSVC, OBS plugin); the CLI also builds
+    # anywhere CMake + the Vulkan SDK are present.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate or install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $glslc = Get-Command glslc -ErrorAction SilentlyContinue
+          if (-not $glslc -and $env:VULKAN_SDK -and (Test-Path "$env:VULKAN_SDK\Bin\glslc.exe")) {
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+            $glslc = Get-Command glslc
+          }
+          if (-not $glslc) {
+            choco install vulkansdk -y --no-progress
+            $env:VULKAN_SDK = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+          }
+          glslc --version
+
+      - name: Python syntax check (harness + tools)
+        run: python -m py_compile harness/benchmark.py harness/check.py harness/matrix.py tools/*.py
+
+      - name: Configure and build (Release)
+        run: |
+          cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+      # --help / --list-presets exit before Vulkan initialisation, so these
+      # pass on GPU-less runners. They guard CLI parsing regressions.
+      - name: CLI smoke tests
+        run: ctest --test-dir build -C Release -R cli_ --output-on-failure
+
+      # Reconstruction tests need a real Vulkan compute device plus FFmpeg;
+      # hosted runners may only have a software ICD. Run them for signal,
+      # but do not block on runner hardware.
+      - name: GPU reconstruction tests (best effort on hosted runners)
+        continue-on-error: true
+        run: ctest --test-dir build -C Release -E cli_ --output-on-failure
