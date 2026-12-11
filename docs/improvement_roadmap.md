@@ -52,6 +52,20 @@ RD mode decisions with reconstruction for finalists. The x264-vulkan
 backend (`--backend vulkan`) is not a shortcut: its CAVLC path measured
 VMAF 88.2 and its CABAC path is nondeterministic/corrupt at 1080p.
 
+**CABAC integration status (2026-12-11, experimental `--cabac 1`):**
+wired into the native pipeline (PPS entropy flag, `cabac_init_idc`,
+per-slice sequential `cabac.comp` with neighbour-correct cbp/ref/mvd/
+cbf contexts, EPB meta contract). The arithmetic core is byte-identical
+to x264's C coder for identical bin sequences (verified against
+`tools/cabac_ref` patterns, incl. a `findMSB` vs `clz` bugfix in
+`cabacUeBypass`). Remaining known failure: FFmpeg rejects streams when
+an intra MB0 uses ue_bypass-range DC levels followed by chroma/second
+MBs — one context derivation in the MB0 DC/AC/chroma section still
+differs from FFmpeg's (all derivations re-checked against FFmpeg
+`h264_cabac.c`/`h264_mvpred.h` source; luma-only and chroma-only
+streams decode). Default CAVLC path is unaffected and remains the
+shipping path; `--cabac` is opt-in until this is resolved.
+
 ## Reference artifact — user-reported quality failure (2026-11-28)
 
 Source clip: `C:\Users\multi\Videos\2026-11-28 05-56-44.mp4`

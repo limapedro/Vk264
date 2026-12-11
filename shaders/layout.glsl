@@ -55,6 +55,8 @@ layout(std430, binding=13) buffer MacroblockBodies { uint mbBody[]; };
 layout(std430, binding=14) buffer BAux { uint bWords[]; };
 // bit 17 marks a B picture, bit 19 marks a stream that uses B pictures.
 bool bEnabled() { return (pc.aq & (1u << 19u)) != 0u; }
+// bit 20: native CABAC entropy (vs CAVLC). Set by the host CLI (--cabac 1).
+bool cabacMode() { return (pc.aq & (1u << 20u)) != 0u; }
 bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
 uint bList0() { return bWords[1]; }
 uint bList1() { return bWords[2]; }

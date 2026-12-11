@@ -84,6 +84,7 @@ void rawSliceHeader(uint first, bool intra, uint activeRefs) {
         if (activeRefs > 1u) rawUe(activeRefs - 1u);
         rawEmit(0u, 2);
     }
+    if (cabacMode() && !intra) rawUe(0u); // cabac_init_idc = 0, before slice_qp_delta
     rawSe(frameQp() - 26);
     rawUe(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
     if (pc.deblock != 0u) { rawSe(0); rawSe(0); }

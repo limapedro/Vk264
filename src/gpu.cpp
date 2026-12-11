@@ -358,11 +358,23 @@ struct EncoderGpu::Impl {
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
         createBuffer(Bodies, paired ? mbCount * macroblockSlotWords * 4 : 4, storage, deviceMemory);
-        // CABAC work areas: one 460-context state block and one 4 KB byte
-        // block per slice.  Groundwork only — dispatch stays gated off until
-        // the NAL assembly path is converted to CABAC.
+        // CABAC work areas: one 460-context state block per slice, and a
+        // byte block per slice sized to the largest slice this config can
+        // emit (whole-frame IDR slot or paired-slice slots, whichever is
+        // bigger). The shader strides by pc.slotWords*4 per slot.
         createBuffer(CabacStates, 4ull * 460u * (c.sliceCount + 1u), storage | transferDst, deviceMemory);
-        createBuffer(CabacBytes, 4ull * 4096u * (c.sliceCount + 1u), storage, deviceMemory);
+        {
+            VkDeviceSize cabacBytes = 4ull * 4096u * (c.sliceCount + 1u);
+            if ((c.aq & (1u << 20)) != 0u) {
+                const VkDeviceSize idrBytes = VkDeviceSize(idrSlotWords(c)) * 4u * 2u;
+                const std::uint32_t pairedSlices =
+                    (c.mbHeight + std::max(1u, c.sliceRows) - 1u) / std::max(1u, c.sliceRows);
+                const VkDeviceSize pairedBytes =
+                    VkDeviceSize(pairedSlotWords(c)) * 4u * (pairedSlices + 1u);
+                cabacBytes = std::max(idrBytes, pairedBytes);
+            }
+            createBuffer(CabacBytes, cabacBytes, storage, deviceMemory);
+        }
         if (readRecon) createBuffer(ReadRecon, frameBytes, transferDst, hostMemory);
         std::memset(buffers[Upload].mapped, 0, static_cast<std::size_t>(sourceSize));
         std::memset(buffers[Rate].mapped, 0, 9 * sizeof(std::int32_t));
@@ -416,13 +428,11 @@ struct EncoderGpu::Impl {
             pipelines[i] = makePipeline(shaderNames[i]);
         }
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
-        // CABAC pipeline is groundwork only: it is never dispatched until the
-        // NAL assembly path is converted (see docs/improvement_roadmap.md).
-        // Creating it unconditionally cost a shader load + pipeline compile
-        // on every EncoderGpu construction (three per two-pass run) and made
-        // encoder startup depend on a shader nothing uses. Opt in explicitly
-        // while the CABAC work is in flight.
-        if (envFlag("VK264_CABAC_PIPELINE")) cabac = makePipeline("cabac");
+        // CABAC slice-entropy pipeline: created only for CABAC-configured
+        // encoders (aq bit 20) or the VK264_CABAC_PIPELINE env override;
+        // creating it unconditionally cost a shader load + pipeline compile
+        // on every EncoderGpu construction (three per two-pass run).
+        if ((c.aq & (1u << 20)) != 0u || envFlag("VK264_CABAC_PIPELINE")) cabac = makePipeline("cabac");
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");
@@ -729,17 +739,23 @@ struct EncoderGpu::Impl {
         dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
         if (mbFlags) barrier(compute, write, compute, read | write);
         dispatchDeblock(c);
-        dispatch(MbEntropy, parallelSlices ? (mbCount + 31) / 32 : 0);
-        if (parallelSlices) barrier(compute, write, compute, read | write);
+        const bool cabacMode = (c.aq & (1u << 20)) != 0u;
+        dispatch(MbEntropy, (parallelSlices && !cabacMode) ? (mbCount + 31) / 32 : 0);
+        if (parallelSlices && !cabacMode) barrier(compute, write, compute, read | write);
         // All parallel sub-passes are timed as part of the Entropy stage.
         dispatch(Entropy, (c.sliceCount + 8) / 8, 1, false);
         barrier(compute, write, compute, read | write);
         if (parallelSlices) {
             std::uint32_t chunkGroups = (parallelSummaryWords(c.slotWords) + 63) / 64;
-            dispatchPipeline(sliceOffsets, c.sliceCount + 1);
-            barrier(compute, write, compute, read | write);
-            dispatchPipeline(sliceBodies, (mbCount + 63) / 64);
-            barrier(compute, write, compute, read | write);
+            if (cabacMode) {
+                dispatchPipeline(cabac, c.sliceCount + 1);
+                barrier(compute, write, compute, read | write);
+            } else {
+                dispatchPipeline(sliceOffsets, c.sliceCount + 1);
+                barrier(compute, write, compute, read | write);
+                dispatchPipeline(sliceBodies, (mbCount + 63) / 64);
+                barrier(compute, write, compute, read | write);
+            }
             dispatchPipeline(sliceEpb[0], chunkGroups, c.sliceCount + 1);
             barrier(compute, write, compute, read | write);
             dispatchPipeline(sliceEpb[1], 1, c.sliceCount + 1);

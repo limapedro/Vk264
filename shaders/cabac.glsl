@@ -112,7 +112,7 @@ const int cabacBypassLut[16] = int[16](
 
 void cabacUeBypass(int expBits, int value) {
     uint v = uint(value + (1 << expBits));
-    int k = 31 - int(findMSB(v));
+    int k = int(findMSB(v)); // GLSL findMSB returns the bit index; x264_clz counts leading zeros
     uint x = uint(cabacBypassLut[k - expBits] << expBits) + v;
     k = 2 * k + 1 - expBits;
     int i = ((k - 1) & 7) + 1;
@@ -169,67 +169,88 @@ void cabacResidualBlock(int cat, int base, int count) {
     }
 }
 
-// x264 encoder/cabac.c:118-148, with zero-valued neighbour contexts.
-void cabacCbpLuma(int cbp) {
-    cabacDecision(76 - ((cbp >> 0) & 1), (cbp >> 0) & 1);
-    cabacDecision(76 - ((cbp >> 0) & 1), (cbp >> 1) & 1);
-    cabacDecision(76 - ((cbp << 1) & 2), (cbp >> 2) & 1);
+// x264 encoder/cabac.c:118-148 cabac_cbp_luma/chroma with neighbour packed
+// CBP contexts (cbpL/cbpT are cache.i_cbp_left/top: bits0-3 luma, bits4-5
+// chroma, -1 when the neighbour is outside the slice).
+void cabacCbpLuma(int cbp, int cbpL, int cbpT) {
+    cabacDecision(76 - ((cbpL >> 1) & 1) - ((cbpT >> 1) & 2), (cbp >> 0) & 1);
+    cabacDecision(76 - ((cbp >> 0) & 1) - ((cbpT >> 2) & 2), (cbp >> 1) & 1);
+    cabacDecision(76 - ((cbpL >> 3) & 1) - ((cbp << 1) & 2), (cbp >> 2) & 1);
     cabacDecision(76 - ((cbp >> 2) & 1) - ((cbp >> 0) & 2), (cbp >> 3) & 1);
 }
 
-void cabacCbpChroma(int cbp) {
-    if (cbp == 0) cabacDecision(77, 0);
-    else {
-        cabacDecision(77, 1);
-        cabacDecision(81, cbp >> 1);
+void cabacCbpChroma(int cbp, int cbpL, int cbpT) {
+    int a = cbpL & 48, b = cbpT & 48, ctx = 0;
+    if (a != 0 && cbpL != -1) ctx++;
+    if (b != 0 && cbpT != -1) ctx += 2;
+    if (cbp == 0) {
+        cabacDecision(77 + ctx, 0);
+    } else {
+        cabacDecision(77 + ctx, 1);
+        ctx = 4;
+        if (a == 32) ctx++;
+        if (b == 32) ctx += 2;
+        cabacDecision(77 + ctx, cbp >> 1);
     }
 }
 
-// x264 encoder/cabac.c:35-69 and 381-391 for I16x16 in an I slice.
-void cabacMbHeaderI16(int ctx0, int predMode, int cbpLuma, int cbpChroma) {
-    cabacDecision(ctx0, 1);
+// x264 encoder/cabac.c:35-69 cabac_mb_type_intra for I_16x16. Contexts are
+// (3+ctx,6,7,8,9,10) in I slices and (17,18,19,19,20,20) in P slices; the
+// caller supplies them. predMode is the H.264 I16 pred mode (V=0,H=1,DC=2,
+// Plane=3; x264's fix table is the identity on these).
+void cabacMbTypeIntraI16(int c0, int c1, int c2, int c3, int c4, int c5,
+                         int predMode, int cbpLuma, int cbpChroma) {
+    cabacDecision(c0, 1);
     cabacTerminal();
-    cabacDecision(6, cbpLuma != 0 ? 1 : 0);
-    if (cbpChroma == 0) cabacDecision(7, 0);
-    else {
-        cabacDecision(7, 1);
-        cabacDecision(8, cbpChroma >> 1);
+    cabacDecision(c1, cbpLuma != 0 ? 1 : 0);
+    if (cbpChroma == 0) {
+        cabacDecision(c2, 0);
+    } else {
+        cabacDecision(c2, 1);
+        cabacDecision(c3, cbpChroma >> 1);
     }
-    cabacDecision(9, predMode >> 1);
-    cabacDecision(10, predMode & 1);
+    cabacDecision(c4, predMode >> 1);
+    cabacDecision(c5, predMode & 1);
+    // cabac_intra_chroma_pred_mode: our chroma prediction is always DC (0),
+    // and neighbours are always DC too, so ctx = 64 and the bin is 0.
+    cabacDecision(64, 0);
 }
 
-// P_L0_16x16 macroblock header (x264 encoder/cabac.c:435-447).
-// `ref` is ref_idx_l0, mvdX/mvdY are the motion-vector differences.
-void cabacMbHeaderP(int ref, int mvdX, int mvdY) {
-    cabacDecision(14, 0);
-    cabacDecision(15, 0);
-    cabacDecision(16, 0);
-    if (ref > 0) {
-        // cabac_ref_internal with no available neighbours: ctx starts at 0.
-        int refCtx = 0;
-        for (int i = 0; i < ref; ++i) {
-            cabacDecision(54 + refCtx, 1);
-            refCtx = (refCtx >> 2) + 4;
-        }
-        cabacDecision(54 + refCtx, 0);
+// cabac_ref_internal for list 0 (x264 encoder/cabac.c): neighbour refs are
+// -1 when unavailable or intra.
+void cabacRefP(int ref, int refL, int refT) {
+    int ctx = 0;
+    if (refL > 0) ctx++;
+    if (refT > 0) ctx += 2;
+    for (int r = ref; r > 0; --r) {
+        cabacDecision(54 + ctx, 1);
+        ctx = (ctx >> 2) + 4;
     }
-    // cabac_mvd with zero neighbouring MVD sums (ctx 0 for both components).
+    cabacDecision(54 + ctx, 0);
+}
+
+// cabac_mvd_cpn for one component (list 0 base 40 / component offset 7).
+void cabacMvdCpn(int comp, int mvd, int ctxCat) {
     const int ctxes[8] = int[8](3,4,5,6,6,6,6,6);
-    int mvds[2] = int[2](mvdX, mvdY);
-    for (int c = 0; c < 2; ++c) {
-        int absMvd = abs(mvds[c]);
-        if (absMvd == 0) { cabacDecision(40 + c * 7, 0); continue; }
-        cabacDecision(40 + c * 7, 1);
-        if (absMvd < 9) {
-            for (int i = 1; i < absMvd; ++i) cabacDecision(40 + c * 7 + ctxes[i - 1], 1);
-            cabacDecision(40 + c * 7 + ctxes[absMvd - 1], 0);
-        } else {
-            for (int i = 1; i < 9; ++i) cabacDecision(40 + c * 7 + ctxes[i - 1], 1);
-            cabacUeBypass(3, absMvd - 9);
-        }
-        cabacBypass(mvds[c] < 0 ? 1 : 0);
+    int base = 40 + comp * 7;
+    if (mvd == 0) { cabacDecision(base + ctxCat, 0); return; }
+    int absMvd = abs(mvd);
+    cabacDecision(base + ctxCat, 1);
+    if (absMvd < 9) {
+        for (int i = 1; i < absMvd; ++i) cabacDecision(base + ctxes[i - 1], 1);
+        cabacDecision(base + ctxes[absMvd - 1], 0);
+    } else {
+        for (int i = 1; i < 9; ++i) cabacDecision(base + ctxes[i - 1], 1);
+        cabacUeBypass(3, absMvd - 9);
     }
+    cabacBypass(mvd < 0 ? 1 : 0);
+}
+
+// cabac_mvd for P_L0_16x16: context categories from neighbour MVD magnitude
+// sums (x264_cabac_mvd_sum over left+top, per component: >2 and >32).
+void cabacMvdPair(int mvdX, int mvdY, int sumX, int sumY) {
+    cabacMvdCpn(0, mvdX, int(sumX > 2) + int(sumX > 32));
+    cabacMvdCpn(1, mvdY, int(sumY > 2) + int(sumY > 32));
 }
 
 void cabacFlush(int frameIndex) {

@@ -2,7 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 // CABAC entropy pass.  One invocation per slice; the slice is coded
 // sequentially, which is required by the arithmetic coder, and slices remain
-// independent so the workgroups still run in parallel.
+// independent so the workgroups still run in parallel.  Bin order and
+// context derivations mirror x264 encoder/cabac.c +
+// encoder/encoder.c's slice loop (terminal before every macroblock after
+// the first, mb_skip, header, cbp, qp_delta, residual).  v1 scope: I slices
+// and P slices with 16x16 / skip / intra16 macroblocks (partitions and
+// B slices are gated off by the host); no AQ (qp_delta always signals 0).
 #include "layout.glsl"
 #include "bitstream.glsl"
 #include "parallel_entropy.glsl"
@@ -15,82 +20,241 @@ int cabacCoeffAt(int address) { return coefficients[address]; }
 
 #include "cabac.glsl"
 
+bool dcBlockNz(uint base) {
+    for (int i = 0; i < 16; ++i)
+        if (coefficients[base + 384u + uint(i)] != 0) return true;
+    return false;
+}
+
+bool chromaDcNz(uint base, int j) {
+    for (int i = 0; i < 4; ++i)
+        if (coefficients[base + 400u + uint(4 * j + i)] != 0) return true;
+    return false;
+}
+
+// Packed neighbour CBP in x264 cache format: bits0-3 luma cbp, bits4-5
+// chroma cbp, bit8 luma-DC nnz flag, bits9/10 chroma-DC nnz flags.
+int packedNeighbourCbp(uint nmb) {
+    uint base = nmb * mbCoefficients;
+    int packed = int(patterns(base));
+    bool dc = isIntraMb(nmb) ? dcBlockNz(base) : nz(base, 0) != 0;
+    if (dc) packed |= 256;
+    if (chromaDcNz(base, 0)) packed |= 512;
+    if (chromaDcNz(base, 1)) packed |= 1024;
+    return packed;
+}
+
+// Neighbour-block nnz for CABAC cbf contexts. Unavailable-neighbour
+// sentinels follow the decoder cache fill (FFmpeg fill_decode_caches):
+// intra macroblocks see a nonzero sentinel (64), inter macroblocks see 0.
+int nnzLeftLuma(uint base, int block, bool hasLeft, int sentinel) {
+    if ((block & 3) > 0) return nz(base, block - 1);
+    if (hasLeft) return nz(base - mbCoefficients, block + 3);
+    return sentinel;
+}
+
+int nnzTopLuma(uint base, int block, bool hasTop, int sentinel) {
+    if (block >= 4) return nz(base, block - 4);
+    if (hasTop) return nz(base - pc.mbWidth * mbCoefficients, 12 + block);
+    return sentinel;
+}
+
+int nnzLeftChroma(uint base, int block, bool hasLeft, int sentinel) {
+    int idx = block - 16;
+    if ((idx & 1) > 0) return nz(base, block - 1);
+    if (hasLeft) return nz(base - mbCoefficients, 16 + (idx & 2) + 1);
+    return sentinel;
+}
+
+int nnzTopChroma(uint base, int block, bool hasTop, int sentinel) {
+    int idx = block - 16;
+    if (idx >= 2) return nz(base, block - 2);
+    if (hasTop) return nz(base - pc.mbWidth * mbCoefficients, 16 + (idx & 1) + 6);
+    return sentinel;
+}
+
+int neighbourRef(uint nmb, bool available) {
+    if (!available || isIntraMb(nmb)) return -1;
+    return int(referenceIndex(nmb));
+}
+
+void neighbourMvdMag(uint nmb, uint local, bool available, out int mx, out int my) {
+    mx = 0;
+    my = 0;
+    if (!available || isIntraMb(nmb)) return;
+    int ref = int(referenceIndex(nmb));
+    ivec2 pred = pairedPredictor(nmb, local, ref, false);
+    ivec2 d = abs(matches[5u * nmb].mv - pred);
+    mx = d.x;
+    my = d.y;
+}
+
+bool isSkipMb(uint nmb) { return (mbSyntax[nmb].x & mbSkipFlag) != 0u; }
+
 void main() {
     uint slot = gl_GlobalInvocationID.x;
     if (slot == 0u || slot > pc.sliceCount) return;
     cabacStateBase = 460 * int(slot - 1u);
-    cabacByteBase = 4096 * int(slot - 1u);
+    cabacByteBase = int(pc.slotWords * 4u) * int(slot - 1u);
     cabacWriteIndex = 0;
     uint meta = parallelMetaBase(slot);
     uint rawBase = parallelRawBase(slot);
     uint headerBits = scratchWords[meta + 2u];
-    uint byteStart = (headerBits + 7u) / 8u;
-    for (uint b = headerBits; b < byteStart * 8u; ++b)
-        scratchWords[rawBase + (b >> 5u)] |= 1u << (31u - (b & 31u));
+    uint byteStart = (headerBits + 7u) / 8u; // alignment padding bits remain zero (buffer is zero-filled)
     cabacInitContexts(idr() ? 1 : 0, frameQp(), 0);
     cabacInit();
 
     uint slice = slot - 1u;
     uint first = firstMb(slice), count = sliceLength(slice);
-    bool intra = idr();
+    bool intraSlice = idr();
+    uint activeRefs = intraSlice ? 1u : availableReferences();
     for (uint i = 0u; i < count; ++i) {
+        if (i > 0u) cabacTerminal();
         uint mb = first + i;
-        int base = int(mb * mbCoefficients);
-        uint pattern = patterns(mb * mbCoefficients);
-        bool mbIntra = intra || isIntraMb(mb);
-        bool skip = !mbIntra && (mbSyntax[mb].x & mbSkipFlag) != 0u;
-        if (skip) {
-            cabacDecision(11, 1); // zero neighbouring skips
-            continue;
-        }
-        if (!mbIntra) cabacDecision(11, 0);
-
+        uint base = mb * mbCoefficients;
+        int ibase = int(base);
+        uint pattern = patterns(base);
+        bool mbIntra = intraSlice || isIntraMb(mb);
+        bool left = leftAvailable(mb, i), top = topAvailable(i);
+        int cbpLft = left ? packedNeighbourCbp(mb - 1u) : -1;
+        int cbpTop = top ? packedNeighbourCbp(mb - pc.mbWidth) : -1;
         int cbpLuma = int(pattern & 15u);
         int chromaBits = int(pattern >> 4u);
         int cbpChroma = chromaBits == 0 ? 0 : (chromaBits == 1 ? 1 : 2);
+        bool dcNz = dcBlockNz(base);
+        if (mbIntra && dcNz) cbpLuma = 1;
+
+        if (!intraSlice) {
+            int skipCtx = 11 + (left && isSkipMb(mb - 1u) ? 1 : 0) +
+                          (top && isSkipMb(mb - pc.mbWidth) ? 1 : 0);
+            bool skip = isSkipMb(mb);
+            cabacDecision(skipCtx, skip ? 1 : 0);
+            if (skip) continue;
+        }
+
         if (mbIntra) {
-            int predMode = int((matches[5u * mb].mode >> mbIntraModeBits) & 3u);
-            int ctx0 = 3;
-        if (mb % pc.mbWidth != 0u) ++ctx0;
-        if (mb >= pc.mbWidth) ++ctx0;
-        cabacMbHeaderI16(ctx0, predMode, cbpLuma, cbpChroma);
-            // x264 cabac_block_residual_dc_cbf: cbf bin before luma DC.
-            // First row: top unavailable (1), left cbp from MB0 (0 from MB1 on).
-            int cbfCtx = 88;
-            if (mb % pc.mbWidth != 0u) --cbfCtx;
-            cabacDecision(cbfCtx, 0);
-            cabacResidualBlock(0, base + 384, 16);
+            int predMode = int(intra16Mode(mb));
+            if (intraSlice) {
+                int ctx0 = 3 + (left ? 1 : 0) + (top ? 1 : 0);
+                cabacMbTypeIntraI16(ctx0, 6, 7, 8, 9, 10, predMode, cbpLuma, cbpChroma);
+            } else {
+                cabacDecision(14, 1);
+                cabacMbTypeIntraI16(17, 18, 19, 19, 20, 20, predMode, cbpLuma, cbpChroma);
+            }
         } else {
             uint ref = referenceIndex(mb);
             ivec2 mv = matches[5u * mb].mv;
             ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
-            cabacMbHeaderP(int(ref), mv.x - predictor.x, mv.y - predictor.y);
+            cabacDecision(14, 0);
+            cabacDecision(15, 0);
+            cabacDecision(16, 0);
+            if (activeRefs > 1u)
+                cabacRefP(int(ref), neighbourRef(mb - 1u, left),
+                          neighbourRef(mb - pc.mbWidth, top));
+            int magLx, magLy, magTx, magTy;
+            neighbourMvdMag(mb - 1u, i - 1u, left, magLx, magLy);
+            neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, magTx, magTy);
+            cabacMvdPair(mv.x - predictor.x, mv.y - predictor.y, magLx + magTx, magLy + magTy);
+            cabacCbpLuma(cbpLuma, cbpLft, cbpTop);
+            cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
         }
-        // x264 encoder/cabac.c:966-971: I16x16 carries CBP in mb_type;
-        // only inter macroblocks code separate cbp_luma/cbp_chroma bins.
-        if (!mbIntra) {
-            cabacCbpLuma(cbpLuma);
-            cabacCbpChroma(cbpChroma);
+
+        if (cbpLuma != 0 || cbpChroma != 0 || mbIntra) {
+            cabacDecision(60, 0); // qp_delta = 0 (no AQ in CABAC v1)
+            if (mbIntra) {
+                int dcCtx = 85 + 2 * ((cbpTop >> 8) & 1) + ((cbpLft >> 8) & 1);
+                cabacDecision(dcCtx, dcNz ? 1 : 0);
+                if (dcNz) cabacResidualBlock(0, ibase + 384, 16);
+                if (cbpLuma != 0) {
+                    for (int b = 0; b < 16; ++b) {
+                        int nza = nnzLeftLuma(base, b, left, 64);
+                        int nzb = nnzTopLuma(base, b, top, 64);
+                        int ctx = 89 + 2 * (nzb != 0 ? 1 : 0) + (nza != 0 ? 1 : 0);
+                        if (nz(base, b) != 0) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(1, ibase + 16 * b + 1, 15);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                }
+                if (cbpChroma != 0) {
+                    for (int j = 0; j < 2; ++j) {
+                        int nza = cbpLft != -1 ? ((cbpLft >> (9 + j)) & 1) : 1;
+                        int nzb = cbpTop != -1 ? ((cbpTop >> (9 + j)) & 1) : 1;
+                        int ctx = 97 + 2 * nzb + nza;
+                        if (chromaDcNz(base, j)) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(3, ibase + 400 + 4 * j, 4);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                    if (cbpChroma == 2) {
+                        for (int b = 16; b < 24; ++b) {
+                            int nza = nnzLeftChroma(base, b, left, 64);
+                            int nzb = nnzTopChroma(base, b, top, 64);
+                            int ctx = 101 + 2 * (nzb != 0 ? 1 : 0) + (nza != 0 ? 1 : 0);
+                            if (nz(base, b) != 0) {
+                                cabacDecision(ctx, 1);
+                                cabacResidualBlock(4, ibase + 16 * b + 1, 15);
+                            } else {
+                                cabacDecision(ctx, 0);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int b = 0; b < 16; ++b) {
+                    if ((cbpLuma & (1 << b)) == 0) continue;
+                    int nza = nnzLeftLuma(base, b, left, 0);
+                    int nzb = nnzTopLuma(base, b, top, 0);
+                    int ctx = 93 + ((2 * nzb + nza) & 0x7f);
+                    if (nz(base, b) != 0) {
+                        cabacDecision(ctx, 1);
+                        cabacResidualBlock(2, ibase + 16 * b, 16);
+                    } else {
+                        cabacDecision(ctx, 0);
+                    }
+                }
+                if (cbpChroma != 0) {
+                    for (int j = 0; j < 2; ++j) {
+                        int nza = cbpLft != -1 ? ((cbpLft >> (9 + j)) & 1) : 0;
+                        int nzb = cbpTop != -1 ? ((cbpTop >> (9 + j)) & 1) : 0;
+                        int ctx = 97 + 2 * nzb + nza;
+                        if (chromaDcNz(base, j)) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(3, ibase + 400 + 4 * j, 4);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                }
+                if (cbpChroma == 2) {
+                    for (int b = 16; b < 24; ++b) {
+                        int nza = nnzLeftChroma(base, b, left, 0);
+                        int nzb = nnzTopChroma(base, b, top, 0);
+                        int ctx = 101 + ((2 * nzb + nza) & 0x7f);
+                        if (nz(base, b) != 0) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(4, ibase + 16 * b + 1, 15);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                }
+            }
         }
-        // x264 encoder/cabac.c:981: qp_delta precedes the residual blocks.
-        cabacDecision(60, 0);
-        for (int block = 0; block < 16; ++block)
-            if ((cbpLuma & (1 << block)) != 0)
-                cabacResidualBlock(2, base + 16 * block, 16);
-        if (cbpChroma != 0) {
-            cabacResidualBlock(3, base + 400, 4);
-            cabacResidualBlock(3, base + 404, 4);
-        }
-        if (cbpChroma == 2)
-            for (int block = 16; block < 24; ++block)
-                cabacResidualBlock(4, base + 16 * block, 16);
     }
     cabacFlush(int(pc.frameIndex));
+    cabacWriteByte(cabacWriteIndex++, 128); // rbsp_trailing_bits on a byte boundary
     for (int i = 0; i < cabacWriteIndex; ++i) {
         uint dst = rawBase + ((byteStart + uint(i)) >> 2u);
         uint shift = 24u - 8u * ((byteStart + uint(i)) & 3u);
         scratchWords[dst] |= uint(cabacReadByte(i)) << shift;
     }
-    scratchWords[meta + 3u] = byteStart + uint(cabacWriteIndex);
-    slices[slot].x = scratchWords[meta + 3u];
+    uint totalBytes = byteStart + uint(cabacWriteIndex);
+    if (totalBytes > pc.slotWords * 4u) scratchWords[meta + 4u] |= parallelFlagOverflow;
+    scratchWords[meta + 6u] = totalBytes;
+    scratchWords[meta + 7u] = (totalBytes + parallelChunkBytes - 1u) / parallelChunkBytes;
 }

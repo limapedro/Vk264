@@ -98,6 +98,7 @@ void usage() {
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
+              << "             [--cabac 0|1] (native backend CABAC entropy; I/P, 16x16 only)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
 }
@@ -122,6 +123,7 @@ int main(int argc, char** argv) try {
 
     Preset preset = defaultPreset;
     std::uint32_t bFrames = 0;
+    bool cabac = false; // native-backend CABAC entropy (aq bit 20)
     bool useVulkanPort = false;
     bool useCavlc = false;
     bool smoothAbr = false;
@@ -161,7 +163,7 @@ int main(int argc, char** argv) try {
             option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
             option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
             option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
-            option == "--twopass-dither"))
+            option == "--twopass-dither" || option == "--cabac"))
             throw std::runtime_error("The Vulkan port does not support " + std::string(option));
         if (option == "--preset" || option == "--backend") continue;
         if (option == "--entropy") {
@@ -183,6 +185,7 @@ int main(int argc, char** argv) try {
         else if (option == "--bframes") bFrames = number(argv[i + 1], 0, 1, "B frames between anchors");
         else if (option == "--flat-intra") config.flatIntra = number(argv[i + 1], 0, 1, "flat intra flag");
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
+        else if (option == "--cabac") cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u;
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
         else if (option == "--twopass") twoPass = number(argv[i + 1], 0, 1, "two-pass flag") != 0u;
         else if (option == "--twopass-alpha") twoPassAlpha = decimal(argv[i + 1], 0.3, 1.0, "two-pass qcomp exponent");
@@ -248,6 +251,15 @@ int main(int argc, char** argv) try {
     // disproportionate share of the budget on repeated frames.
     if (config.targetBits != 0u && !twoPass && config.fps >= 50u)
         config.initialQp = estimateAbrInitialQp(config);
+    if (cabac) {
+        // Native CABAC v1 scope: I/P slices, 16x16 only, constant per-slice QP.
+        if (bFrames) throw std::runtime_error("--cabac does not support --bframes yet");
+        if (config.partitions) throw std::runtime_error("--cabac requires --partitions 0");
+        if (config.sliceRows < 2) throw std::runtime_error("--cabac requires --p-slice-rows >= 2");
+        if (config.gop == 1) throw std::runtime_error("--cabac requires --gop > 1");
+        if (config.aq & 1u) throw std::runtime_error("--cabac does not support --aq yet");
+        config.aq |= 1u << 20; // cabacMode() in layout.glsl
+    }
     finalizeFrameConfig(config);
     fs::path inputPath = argv[1], outputPath = argv[2];
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};
