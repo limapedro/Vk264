@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lossless predictive intra prediction.
+//
+// Translated from:
+//   x264-vulkan/encoder/macroblock.c
+//     x264_predict_lossless_16x16()  (lines 595-613)
+//     x264_predict_lossless_4x4()    (lines 555-573)
+//     x264_predict_lossless_8x8()    (lines 575-593)
+//     x264_predict_lossless_chroma() (lines 526-553)
+//     x264_copy_column8()            (common/macroblock.c lines 561-566)
+//   x264-vulkan/common/predict.c (the standard predictors the lossless
+//   functions delegate to for every non-V/non-H mode), whose already
+//   verified Vulkan logic lives in vulkan/predict_intra_math.glsl and
+//   vulkan/predict_directional.comp; the corresponding code is adapted
+//   below to this unit's fixture layout.
+//
+// The lossless V/H modes are NOT the standard predictors: they copy
+// shifted *original* (fenc) samples into the destination and then
+// overwrite only the first row (V) / first column (H) with the
+// reconstructed (fdec / 8x8-edge) neighbours.  Net effect:
+//
+//   V: dst(x,0) = neighbour above dst / edge[16+x]
+//      dst(x,y) = fenc(x,y-1)        for y > 0
+//   H: dst(0,y) = neighbour left of dst / edge[14-y]
+//      dst(x,y) = fenc(x-1,y)        for x > 0
+//
+// (For chroma H the C code achieves the same column overwrite with
+// x264_copy_column8 at row offsets 4 and, for 4:2:2, 12.)
+//
+// Fixture layout (binding 0, one fixture per invocation):
+//   header: kind, mode, neighbors, filters, useFilter, pad
+//     kind 0 = 16x16 luma, 1 = 4x4 luma, 2 = 8x8 luma,
+//          3 = 8x8 chroma 4:2:0, 4 = 8x16 chroma 4:2:2
+//     mode = the x264 enum index for that kind (see predict.h)
+//     neighbors/filters/useFilter only used for kind 2 (8x8 luma):
+//       neighbors bits MB_LEFT=1, MB_TOP=2, MB_TOPRIGHT=4, MB_TOPLEFT=8
+//       filters   bits MB_LEFT=1, MB_TOP=2, MB_TOPRIGHT=4
+//       (same convention as dct_parity.cpp verifyPredictDirectional:
+//        neighbors in 0..15, filters in 0..7)
+//   fdec[544]: reconstructed canvas, stride 32, block origin at 40 (8,1)
+//   fenc[544]: original canvas, same layout; block origin at 40
+//   edge[36]: 8x8 luma filtered-edge array (predict_8x8_filter_c output)
+#version 450
+layout(local_size_x = 64) in;
+
+const int stride = 32;
+const int origin = stride + 8; // 40
+const int mbLeft = 1, mbTop = 2, mbTopRight = 4, mbTopLeft = 8;
+
+struct Fixture {
+    int kind, mode, neighbors, filters, useFilter, pad;
+    uint fdec[17 * stride];
+    uint fenc[17 * stride];
+    uint edge[36];
+};
+layout(std430, binding = 0) buffer Corpus { Fixture fixtures[]; };
+
+int fdecTop(uint f, int x) { return int(fixtures[f].fdec[origin - stride + x]); }
+int fdecLeft(uint f, int y) { return int(fixtures[f].fdec[origin - 1 + stride * y]); }
+int fencAt(uint f, int x, int y) { return int(fixtures[f].fenc[origin + y * stride + x]); }
+void putDec(uint f, int x, int y, int v) { fixtures[f].fdec[origin + y * stride + x] = uint(v); }
+
+int avg2(int a, int b) { return (a + b + 1) >> 1; }
+int avg3(int a, int b, int c) { return (a + 2 * b + c + 2) >> 2; }
+
+// ---- predict_8x8_filter_c (common/predict.c:632), adapted from the
+// ---- verified vulkan/predict_directional.comp implementation.
+void filter8x8(uint f) {
+    int neighbors = fixtures[f].neighbors;
+    int filters = fixtures[f].filters;
+    bool haveTopLeft = (neighbors & mbTopLeft) != 0;
+    if ((filters & mbLeft) != 0) {
+        fixtures[f].edge[15] = uint(avg3(fdecTop(f, 0), fdecTop(f, -1), fdecLeft(f, 0)));
+        fixtures[f].edge[14] = uint(avg3(haveTopLeft ? fdecTop(f, -1) : fdecLeft(f, 0),
+                                         fdecLeft(f, 0), fdecLeft(f, 1)));
+        for (int y = 1; y <= 6; ++y)
+            fixtures[f].edge[14 - y] = uint(avg3(fdecLeft(f, y - 1), fdecLeft(f, y), fdecLeft(f, y + 1)));
+        uint tail = uint(avg3(fdecLeft(f, 6), fdecLeft(f, 7), fdecLeft(f, 7)));
+        fixtures[f].edge[6] = tail;
+        fixtures[f].edge[7] = tail;
+    }
+    if ((filters & mbTop) != 0) {
+        bool haveTopRight = (neighbors & mbTopRight) != 0;
+        fixtures[f].edge[16] = uint(avg3(haveTopLeft ? fdecTop(f, -1) : fdecTop(f, 0),
+                                         fdecTop(f, 0), fdecTop(f, 1)));
+        for (int x = 1; x <= 6; ++x)
+            fixtures[f].edge[16 + x] = uint(avg3(fdecTop(f, x - 1), fdecTop(f, x), fdecTop(f, x + 1)));
+        fixtures[f].edge[23] = uint(avg3(fdecTop(f, 6), fdecTop(f, 7),
+                                         haveTopRight ? fdecTop(f, 8) : fdecTop(f, 7)));
+        if ((filters & mbTopRight) != 0) {
+            for (int x = 8; x <= 15; ++x) {
+                int value = haveTopRight ? avg3(fdecTop(f, x - 1), fdecTop(f, x),
+                                                fdecTop(f, min(x + 1, 15))) : fdecTop(f, 7);
+                fixtures[f].edge[16 + x] = uint(value);
+            }
+            fixtures[f].edge[32] = fixtures[f].edge[31];
+        }
+    }
+}
+
+// ---- Standard 16x16 / chroma predictors (predict.c 16x16, 8x8c, 8x16c),
+// ---- adapted from the verified vulkan/predict_intra_math.glsl.
+void predictStd16Chroma(uint f, int width, int height, int mode, bool luma) {
+    // Unified mode numbers as in predict_intra_math.glsl:
+    //   dc=0, horizontal=1, vertical=2, plane=3, dcLeft=4, dcTop=5, dcMidpoint=6
+    // Callers pass the already-unified number.
+    int topSum[4] = int[4](0, 0, 0, 0);
+    int leftSum[4] = int[4](0, 0, 0, 0);
+    if (mode == 0 || mode == 5)
+        for (int x = 0; x < width; ++x) topSum[luma ? 0 : x / 4] += fdecTop(f, x);
+    if (mode == 0 || mode == 4)
+        for (int y = 0; y < height; ++y) leftSum[luma ? 0 : y / 4] += fdecLeft(f, y);
+
+    int start = 0, slopeX = 0, slopeY = 0;
+    if (mode == 3) { // plane
+        int gradientX = 0, gradientY = 0;
+        int halfWidth = width / 2, halfHeight = height / 2;
+        for (int i = 0; i < halfWidth; ++i)
+            gradientX += (i + 1) * (fdecTop(f, halfWidth + i) - fdecTop(f, halfWidth - 2 - i));
+        for (int i = 0; i < halfHeight; ++i)
+            gradientY += (i + 1) * (fdecLeft(f, halfHeight + i) - fdecLeft(f, halfHeight - 2 - i));
+        slopeX = width == 16 ? (5 * gradientX + 32) >> 6 : (17 * gradientX + 16) >> 5;
+        slopeY = height == 16 ? (5 * gradientY + 32) >> 6 : (17 * gradientY + 16) >> 5;
+        start = 16 * (fdecLeft(f, height - 1) + fdecTop(f, width - 1))
+                - (halfWidth - 1) * slopeX - (halfHeight - 1) * slopeY + 16;
+    }
+
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            int value = 128;
+            int to = luma ? 0 : x / 4;
+            int le = luma ? 0 : y / 4;
+            if (mode == 2) value = fdecTop(f, x);                       // vertical
+            else if (mode == 1) value = fdecLeft(f, y);                 // horizontal
+            else if (mode == 3) value = clamp((start + x * slopeX + y * slopeY) >> 5, 0, 255);
+            else if (mode == 4) value = luma ? (leftSum[0] + 8) >> 4 : (leftSum[le] + 2) >> 2;
+            else if (mode == 5) value = luma ? (topSum[0] + 8) >> 4 : (topSum[to] + 2) >> 2;
+            else if (mode == 0) {
+                if (luma) value = (topSum[0] + leftSum[0] + 16) >> 5;
+                else if (to == 1 && le == 0) value = (topSum[to] + 2) >> 2;
+                else if (to == 0 && le > 0) value = (leftSum[le] + 2) >> 2;
+                else value = (topSum[to] + leftSum[le] + 4) >> 3;
+            }
+            putDec(f, x, y, value);
+        }
+}
+
+// ---- Directional 4x4 / 8x8 luma predictors (predict.c), adapted from the
+// ---- verified vulkan/predict_directional.comp intraPixel().
+const int corner = 8;
+int verticalRight(int refs[25], int x, int y, int direction) {
+    int z = 2 * x - y;
+    if (z < 0) {
+        int p = corner + direction * z;
+        return avg3(refs[p], refs[p + direction], refs[p + 2 * direction]);
+    }
+    int p = corner + direction * (x - y / 2);
+    if ((y & 1) == 0) return avg2(refs[p], refs[p + direction]);
+    return avg3(refs[p - direction], refs[p], refs[p + direction]);
+}
+int intraPixel(int refs[25], int side, int mode, int dc, int x, int y) {
+    switch (mode) {
+        case 0: return refs[corner + 1 + x]; // Vertical
+        case 1: return refs[corner - 1 - y]; // Horizontal
+        case 3: { // Diagonal down-left
+            int p = corner + 1 + x + y;
+            return avg3(refs[p], refs[p + 1], refs[min(p + 2, corner + 2 * side)]);
+        }
+        case 4: { // Diagonal down-right
+            int p = corner + x - y;
+            return avg3(refs[p - 1], refs[p], refs[p + 1]);
+        }
+        case 5: return verticalRight(refs, x, y, 1);  // Vertical-right
+        case 6: return verticalRight(refs, y, x, -1); // Horizontal-down
+        case 7: { // Vertical-left
+            int p = corner + 1 + x + y / 2;
+            if ((y & 1) == 0) return avg2(refs[p], refs[p + 1]);
+            return avg3(refs[p], refs[p + 1], refs[p + 2]);
+        }
+        case 8: { // Horizontal-up
+            int p = y + x / 2;
+            int a = refs[corner - 1 - min(p, side - 1)];
+            int b = refs[corner - 1 - min(p + 1, side - 1)];
+            if ((x & 1) == 0) return avg2(a, b);
+            return avg3(a, b, refs[corner - 1 - min(p + 2, side - 1)]);
+        }
+        default: return dc;
+    }
+}
+void predictDirectional(uint f, int side, int mode) {
+    int refs[25];
+    if (side == 4) {
+        refs[corner] = fdecTop(f, -1);
+        for (int i = 0; i < 2 * side; ++i) refs[corner + 1 + i] = fdecTop(f, i);
+        for (int i = 0; i < side; ++i) refs[corner - 1 - i] = fdecLeft(f, i);
+    } else {
+        refs[corner] = int(fixtures[f].edge[15]);
+        for (int i = 0; i < 2 * side; ++i) refs[corner + 1 + i] = int(fixtures[f].edge[16 + i]);
+        for (int i = 0; i < side; ++i) refs[corner - 1 - i] = int(fixtures[f].edge[14 - i]);
+    }
+    int dc = 128;
+    if (mode == 2 || mode == 9 || mode == 10) {
+        int sum = 0;
+        for (int i = 0; i < side; ++i) {
+            if (mode != 9) sum += refs[corner + 1 + i];
+            if (mode != 10) sum += refs[corner - 1 - i];
+        }
+        int count = mode == 2 ? side * 2 : side;
+        dc = (sum + count / 2) / count;
+    }
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            putDec(f, x, y, intraPixel(refs, side, mode, dc, x, y));
+}
+
+// ---- Lossless V/H (encoder/macroblock.c): shifted fenc copy with the
+// ---- first row/column overwritten from fdec (or edge[] for 8x8 luma).
+void losslessVerticalFB(uint f, int width, int height) {
+    // x264_predict_lossless_{16x16,4x4}: copy from p_src-stride, then
+    // memcpy(p_dst, p_dst-FDEC_STRIDE, width).
+    // x264_predict_lossless_chroma V: same, 8*SIZEOF_PIXEL.
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            putDec(f, x, y, y == 0 ? fdecTop(f, x) : fencAt(f, x, y - 1));
+}
+void losslessHorizontalFB(uint f, int width, int height) {
+    // x264_predict_lossless_{16x16,4x4}: copy from p_src-1, then
+    // p_dst[i*stride] = p_dst[i*stride-1].
+    // x264_predict_lossless_chroma H: copy from p_fenc-1, then
+    // x264_copy_column8(dst+4*stride, dst+4*stride-1) (rows 0..7) and,
+    // for 4:2:2, again at row 12 (rows 8..15): same net column.
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            putDec(f, x, y, x == 0 ? fdecLeft(f, y) : fencAt(f, x - 1, y));
+}
+
+void main() {
+    uint f = gl_GlobalInvocationID.x;
+    if (f >= fixtures.length()) return;
+    int kind = fixtures[f].kind;
+    int mode = fixtures[f].mode;
+
+    if (kind == 2 && fixtures[f].useFilter != 0) filter8x8(f);
+
+    if (kind == 0) { // 16x16 luma; enum V=0 H=1 DC=2 P=3 DCL=4 DCT=5 DC128=6
+        if (mode == 0) losslessVerticalFB(f, 16, 16);
+        else if (mode == 1) losslessHorizontalFB(f, 16, 16);
+        else {
+            // unified: DC->0 stays, P->3, DCL->4, DCT->5, DC128->6;
+            // V/H already handled, so map 2->0.
+            int m = mode == 2 ? 0 : mode;
+            predictStd16Chroma(f, 16, 16, m, true);
+        }
+    } else if (kind == 1) { // 4x4 luma; enum V=0 H=1 rest as in predict.h
+        if (mode == 0) losslessVerticalFB(f, 4, 4);
+        else if (mode == 1) losslessHorizontalFB(f, 4, 4);
+        else predictDirectional(f, 4, mode);
+    } else if (kind == 2) { // 8x8 luma; enum V=0 H=1, edge-based
+        if (mode == 0) {
+            // copy from fenc-stride, then memcpy(p_dst, &edge[16], 8*SIZEOF_PIXEL)
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x)
+                    putDec(f, x, y, y == 0 ? int(fixtures[f].edge[16 + x]) : fencAt(f, x, y - 1));
+        } else if (mode == 1) {
+            // copy from fenc-1, then p_dst[i*stride] = edge[14-i]
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x)
+                    putDec(f, x, y, x == 0 ? int(fixtures[f].edge[14 - y]) : fencAt(f, x - 1, y));
+        } else predictDirectional(f, 8, mode);
+    } else { // chroma; enum DC=0 H=1 V=2 P=3 DCL=4 DCT=5 DC128=6
+        int height = kind == 3 ? 8 : 16;
+        if (mode == 2) losslessVerticalFB(f, 8, height);
+        else if (mode == 1) losslessHorizontalFB(f, 8, height);
+        else predictStd16Chroma(f, 8, height, mode, false);
+    }
+}
