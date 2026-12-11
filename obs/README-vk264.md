@@ -21,9 +21,9 @@ system-wide plugin directory.
    into `obs-studio/plugins/obs-vk264/bin/64bit/` instead.
 
 3. Start portable OBS with its existing launcher (for example
-   `Launch-Wx264-OBS.bat`, which starts `obs64.exe --portable --multi
+   `Launch-Vk264-OBS.bat`, which starts `obs64.exe --portable --multi
    --disable-updater`). The new encoder appears independently of any
-   installed `wx264` plugin.
+   installed `vk264` plugin.
 4. Settings > Video: use an even resolution up to 1920x1080 and an integer
    frame rate up to 60 fps.
 5. Settings > Output > Advanced > Recording: choose **Vk264/H.264** as the

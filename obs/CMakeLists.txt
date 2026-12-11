@@ -11,7 +11,7 @@ add_custom_command(OUTPUT "${obs_import}"
 add_custom_target(wx_obs_import DEPENDS "${obs_import}")
 
 add_library(obs-wx264 MODULE obs-wx264.cpp ../src/gpu.cpp)
-add_dependencies(obs-wx264 wx264_shaders wx_obs_import)
+add_dependencies(obs-wx264 vk264_shaders wx_obs_import)
 target_include_directories(obs-wx264 PRIVATE ../src "${WX_OBS_HEADERS}")
 target_compile_features(obs-wx264 PRIVATE cxx_std_17)
 target_compile_definitions(obs-wx264 PRIVATE WX_SHADER_DIR="${shader_dir}")
@@ -31,7 +31,7 @@ target_link_libraries(wx264_obs_smoke PRIVATE "${obs_import}")
 # Vk264/H.264: a separately named encoder so it can coexist with the
 # wx264 preview plugin in the same portable OBS installation.
 add_library(obs-vk264 MODULE obs-vk264.cpp ../src/gpu.cpp)
-add_dependencies(obs-vk264 wx264_shaders wx_obs_import)
+add_dependencies(obs-vk264 vk264_shaders wx_obs_import)
 target_include_directories(obs-vk264 PRIVATE ../src "${WX_OBS_HEADERS}")
 target_compile_features(obs-vk264 PRIVATE cxx_std_17)
 target_compile_definitions(obs-vk264 PRIVATE WX_SHADER_DIR="${shader_dir}")

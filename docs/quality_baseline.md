@@ -1,13 +1,13 @@
-# Wx264 shader encoder — measured quality baseline
+# Vk264 shader encoder — measured quality baseline
 
-Source encoder copied from `E:\__PROJECTS__\Wx264-ChatGPT` into this repository
+Source encoder copied from `E:\__PROJECTS__\Vk264-ChatGPT` into this repository
 (source, shaders, x264-vulkan fork, docs, harness, result markdown only).
 Build: `cmake -S . -B build -A x64`, `cmake --build build --config Release -j`.
 `ctest --test-dir build -C Release`: 45/46 pass; the one failure
 `x264_cavlc_packet_parity` is pre-existing ("Unknown kernel test" — the stage
 is registered but has no dispatch branch in `dct_parity.cpp`).
 
-Smoke: `build\Release\wx264.exe build\smoke.yuv build\smoke.h264 64 64 2 30 --qp 30`
+Smoke: `build\Release\vk264.exe build\smoke.yuv build\smoke.h264 64 64 2 30 --qp 30`
 → exit 0, 1032 bytes, GPU NVIDIA GeForce GTX 1660 SUPER.
 
 ## Real-video baseline
@@ -19,17 +19,17 @@ target, GOP 50. Command:
 ```
 python harness/benchmark.py --input build/baseline_640x360_60f.yuv \
   --out build/baseline_q --width 640 --height 360 --fps 25 --frames 60 \
-  --bitrate 6000 --encoders wx264-slow x264-slow nvenc-p4
+  --bitrate 6000 --encoders vk264-slow x264-slow nvenc-p4
 ```
 
 | Encoder | Achieved kb/s | Process fps | PSNR-Y | SSIM |
 |---|---:|---:|---:|---:|
-| wx264-slow | 6108 | 176 | 48.13 dB | 0.99369 |
+| vk264-slow | 6108 | 176 | 48.13 dB | 0.99369 |
 | x264-slow | 5675 | 98 | 54.57 dB | 0.99834 |
 | nvenc-p4 | 6526 | 153 | 53.96 dB | 0.99797 |
 
 Gap: ~6.4 dB PSNR-Y vs x264, ~5.8 dB vs NVENC at the same target bitrate.
-Wx264 is faster than x264 here but below NVENC. Full data:
+Vk264 is faster than x264 here but below NVENC. Full data:
 `build/baseline_q/summary.json`.
 
 ## Relevant encoder settings from the run
@@ -42,10 +42,10 @@ Wx264 is faster than x264 here but below NVENC. Full data:
 
 | Clip | Encoder | kb/s | PSNR-Y | SSIM | VMAF |
 |---|---|---:|---:|---:|---:|
-| youtube 640x360/60f | wx264-slow | 6164 | 51.35 | 0.99537 | 99.52 |
+| youtube 640x360/60f | vk264-slow | 6164 | 51.35 | 0.99537 | 99.52 |
 | youtube 640x360/60f | x264-slow | 5731 | 54.62 | 0.99836 | 99.52 |
 | youtube 640x360/60f | nvenc-p4 | 6526 | 53.96 | 0.99797 | 99.50 |
-| real 1920x1080/60f | wx264-slow | 6529 | 45.87 | 0.99350 | 93.96 |
+| real 1920x1080/60f | vk264-slow | 6529 | 45.87 | 0.99350 | 93.96 |
 | real 1920x1080/60f | x264-slow | 4998 | 49.91 | 0.99743 | 96.94 |
 | real 1920x1080/60f | nvenc-p4 | 6410 | 50.41 | 0.99709 | 96.66 |
 
@@ -58,18 +58,18 @@ Real 1080p source `D:\Videos\ssstwitter.com_1732160055221.mp4`:
 
 | Case | Encoder | kb/s | Process fps | PSNR-Y | SSIM | VMAF |
 |---|---|---:|---:|---:|---:|---:|
-| 60f @6000 | wx264-slow | 6529 | 41 | 45.87 | 0.99350 | 93.96 |
+| 60f @6000 | vk264-slow | 6529 | 41 | 45.87 | 0.99350 | 93.96 |
 | 60f @6000 | x264-slow | 4998 | 52 | 49.91 | 0.99743 | 96.94 |
 | 60f @6000 | nvenc-p4 | 6410 | 154 | 50.41 | 0.99709 | 96.66 |
-| 60f @8000 | wx264-slow | 8613 | 41 | 47.76 | 0.99515 | 95.92 |
+| 60f @8000 | vk264-slow | 8613 | 41 | 47.76 | 0.99515 | 95.92 |
 | 60f @8000 | x264-slow | 6606 | 55 | 51.32 | 0.99795 | 97.52 |
 | 60f @8000 | nvenc-p4 | 8444 | 157 | 51.60 | 0.99758 | 97.25 |
-| 300f @6000 | wx264-slow | 6026 | 63.5 | 46.62 | 0.99321 | 95.30 |
+| 300f @6000 | vk264-slow | 6026 | 63.5 | 46.62 | 0.99321 | 95.30 |
 | 300f @6000 | x264-slow | 5603 | 65.3 | 51.50 | 0.99779 | 97.90 |
-| 300f @8000 | wx264-slow | 8031 | 59.7 | 48.07 | 0.99436 | 96.67 |
+| 300f @8000 | vk264-slow | 8031 | 59.7 | 48.07 | 0.99436 | 96.67 |
 | 300f @8000 | x264-slow | 7533 | 58.4 | 52.92 | 0.99827 | 98.26 |
 
-Preset sweep at 6000 kbps/60f: wx264-fast/medium/slow/veryslow VMAF
+Preset sweep at 6000 kbps/60f: vk264-fast/medium/slow/veryslow VMAF
 93.84/93.93/93.96/93.95, process fps 43.9/45.0/44.6/43.1 — preset effort
 has almost no effect on speed because the entropy stage dominates
 (`gpu_stages_mean_ms.entropy = 10.57 ms`, motion 1.94, residual 2.68,
@@ -90,7 +90,7 @@ parallel and concatenated — the next performance work item.
 
 ## Negative quality experiments (reverted)
 
-All measured on the real 1080p clip unless noted; wx264-slow, 60 f, VMAF:
+All measured on the real 1080p clip unless noted; vk264-slow, 60 f, VMAF:
 
 | Experiment | Result | Decision |
 |---|---|---|
@@ -280,10 +280,10 @@ E:\__PROJECTS__\Optim\Warzone120Plan\assets\video\trailerA.mp4
 `
 python harness/benchmark.py --input build/native60_1080.yuv --out build/q60_6000 \
   --width 1920 --height 1080 --fps 60 --frames 840 --bitrate 6000 --gop 300 \
-  --encoders wx264-slow x264-slow nvenc-p4 --vmaf
+  --encoders vk264-slow x264-slow nvenc-p4 --vmaf
 `
 
-| @6000, true 60 fps | wx264 | x264-slow | NVENC P4 |
+| @6000, true 60 fps | vk264 | x264-slow | NVENC P4 |
 |---|---:|---:|---:|
 | VMAF | **72.30** | 95.43 | 93.80 |
 | PSNR-Y | 31.21 | 40.71 | 39.14 |

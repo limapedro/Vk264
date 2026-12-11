@@ -33,7 +33,7 @@ def main():
     ap.add_argument("--frames", type=int, default=300)
     ap.add_argument("--rates", nargs="+", type=int, default=[2000, 4000, 6000, 8000])
     ap.add_argument("--encoders", nargs="+",
-                    default=[f"wx264-{P}" for P in ("slow",)] +
+                    default=[f"vk264-{P}" for P in ("slow",)] +
                             ["x264-slow", "nvenc-p5"])
     a = ap.parse_args()
 

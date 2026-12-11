@@ -7,7 +7,7 @@
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-wx264", "en-US")
-OBS_MODULE_AUTHOR("Wx264 contributors")
+OBS_MODULE_AUTHOR("Vk264 contributors")
 
 namespace {
 const uint8_t* nextStartCode(const uint8_t* current, const uint8_t* end) {
@@ -33,7 +33,7 @@ void removeNalPadding(const EncodedFrame& frame, std::vector<uint8_t>& packet) {
         if (payloadEnd > nal + 4) packet.insert(packet.end(), nal, payloadEnd);
         nal = next;
     }
-    if (packet.empty()) throw std::runtime_error("Wx264 received an empty encoded access unit");
+    if (packet.empty()) throw std::runtime_error("Vk264 received an empty encoded access unit");
 }
 
 struct Encoder {
@@ -65,7 +65,7 @@ struct Encoder {
                 break;
             }
         }
-        if (headers.empty()) throw std::runtime_error("Wx264 could not generate SPS and PPS");
+        if (headers.empty()) throw std::runtime_error("Vk264 could not generate SPS and PPS");
     }
 };
 
@@ -83,10 +83,10 @@ void* encoder_create(obs_data_t* settings, obs_encoder_t* owner) {
         auto qp = obs_data_get_int(settings, "qp");
         auto keyint = obs_data_get_int(settings, "keyint_sec");
         std::string_view rate = obs_data_get_string(settings, "rate_control");
-        if (!vi) throw std::runtime_error("Wx264 could not read the OBS video format");
+        if (!vi) throw std::runtime_error("Vk264 could not read the OBS video format");
         if (bitrate < 64 || bitrate > 50000 || qp < 0 || qp > 51 ||
             keyint < 1 || keyint > 4 || (rate != "ABR" && rate != "CQP"))
-            throw std::runtime_error("Wx264 encoder settings are out of range");
+            throw std::runtime_error("Vk264 encoder settings are out of range");
 
         auto config = makeFrameConfig(width, height, vi->fps_num, vi->fps_den,
                                       findPreset(obs_data_get_string(settings, "preset")));
@@ -102,7 +102,7 @@ void* encoder_create(obs_data_t* settings, obs_encoder_t* owner) {
         finalizeFrameConfig(config);
         const auto* data_path = obs_get_module_data_path(obs_current_module());
         if (!data_path || !*data_path)
-            throw std::runtime_error("Wx264 module data path is missing");
+            throw std::runtime_error("Vk264 module data path is missing");
         return new Encoder(owner, config, std::filesystem::u8path(data_path) / "shaders");
     } catch (const std::exception& error) {
         obs_encoder_set_last_error(owner, error.what());
@@ -121,7 +121,7 @@ bool encoder_encode(void* data, struct encoder_frame* frame, struct encoder_pack
             const auto width = plane == 0 ? config.width : config.width / 2;
             const auto height = plane == 0 ? config.height : config.height / 2;
             if (!frame->data[plane] || frame->linesize[plane] < width)
-                throw std::runtime_error("Wx264 received an invalid I420 plane");
+                throw std::runtime_error("Vk264 received an invalid I420 plane");
             for (unsigned row = 0; row < height; ++row) {
                 std::memcpy(input, frame->data[plane] + size_t(row) * frame->linesize[plane], width);
                 input += width;
@@ -200,4 +200,4 @@ bool obs_module_load(void) {
     return true;
 }
 
-const char* obs_module_description(void) { return "Wx264 Vulkan compute H.264 encoder"; }
+const char* obs_module_description(void) { return "Vk264 Vulkan compute H.264 encoder"; }

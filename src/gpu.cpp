@@ -270,7 +270,7 @@ struct EncoderGpu::Impl {
         RT("init: ringActive");
 #endif
         auto app = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-        app.pApplicationName = "Wx264";
+        app.pApplicationName = "Vk264";
         app.apiVersion = VK_API_VERSION_1_1;
         auto instanceInfo = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
         instanceInfo.pApplicationInfo = &app;
@@ -422,7 +422,7 @@ struct EncoderGpu::Impl {
         // on every EncoderGpu construction (three per two-pass run) and made
         // encoder startup depend on a shader nothing uses. Opt in explicitly
         // while the CABAC work is in flight.
-        if (envFlag("WX264_CABAC_PIPELINE")) cabac = makePipeline("cabac");
+        if (envFlag("VK264_CABAC_PIPELINE")) cabac = makePipeline("cabac");
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");

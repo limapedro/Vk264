@@ -87,7 +87,7 @@ bool samePath(const fs::path& a, const fs::path& b) {
 }
 
 void usage() {
-    std::cerr << "Usage: wx264 input.yuv output.h264 width height frames fps [--preset fast|medium|slow|veryslow]\n"
+    std::cerr << "Usage: vk264 input.yuv output.h264 width height frames fps [--preset fast|medium|slow|veryslow]\n"
               << "             [--qp N] [--bitrate KBPS] [--satd-candidates N] [--ref N]\n"
               << "             [--gop N] [--search N] [--subpel 0|1] [--partitions 0|1] [--deblock 0|1|2]\n"
               << "             [--smooth-abr 0|1] (opt-in smoothed rate controller)\n"
@@ -99,7 +99,7 @@ void usage() {
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
-              << "       wx264 --list-presets\n";
+              << "       vk264 --list-presets\n";
 }
 }
 
@@ -449,7 +449,7 @@ int main(int argc, char** argv) try {
         starts.pop_front();
         // Per-frame diagnostics must stay opt-in: harness/check.py treats any
         // stderr output as failure, and at 60 fps this was pure log spam.
-        if (completed.b && envFlag("WX264_DEBUG"))
+        if (completed.b && envFlag("VK264_DEBUG"))
             std::cerr << "BFRAME display=" << completed.display << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         WX_PROF_START(h264Write);
@@ -524,6 +524,6 @@ int main(int argc, char** argv) try {
     profileDump();
     return 0;
 } catch (const std::exception& error) {
-    std::cerr << "wx264: " << error.what() << '\n';
+    std::cerr << "vk264: " << error.what() << '\n';
     return 1;
 }

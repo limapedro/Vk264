@@ -25,11 +25,11 @@ byte-exact.** Known concrete defects to retire along the way:
   `cavlc_packet` is in the CMake stage list but has no case in
   `runParityTests` (`dct_parity.cpp` dispatch, ~line 5765).
 - `rate_control.comp` is built but has no parity case at all.
-- Native wx264 CABAC (`shaders/cabac.comp`) has three P0 binarization
+- Native vk264 CABAC (`shaders/cabac.comp`) has three P0 binarization
   defects (missing `end_of_slice` terminal for MB≥1, missing chroma
   ctx64 bin, qp_delta/DC order + unconditional DC sigmap) — a
   candidate to retire by adopting the x264-vulkan CABAC sequence
-  verified by U01/U08 instead of debugging the wx264 shader further.
+  verified by U01/U08 instead of debugging the vk264 shader further.
 
 ## Architecture of the campaign
 
@@ -124,7 +124,7 @@ Wave 3 — decision units (hardest, inherently sequential):
 2. Integrated: full `ctest` — no previously-passing test regresses;
    `x264_cavlc_packet_parity` must pass once U07 lands.
 3. End-to-end: `x264_cabac_raw_decode` stream still FFmpeg-exact; the
-   wx264 CAVLC default stream still byte-exact (`shader_reconstruction`).
+   vk264 CAVLC default stream still byte-exact (`shader_reconstruction`).
 
 ## Campaign status (2026-12-11)
 
@@ -160,7 +160,7 @@ Open integrator follow-ups (not unit work):
 - Fix the four `cabac.comp` inter-path defects U08 documented
   (hardcoded decisions 14/15/16, boolean cbf contexts, capped-median
   mvd contexts, no B syntax) — either by adopting U08's sequences or
-  by retiring the wx264-native CABAC shader in favour of U01+U08.
+  by retiring the vk264-native CABAC shader in favour of U01+U08.
 - Performance pass: several units are deliberately sequential
   (single invocation). Any parallelisation must re-prove parity.
 
@@ -169,7 +169,7 @@ Open integrator follow-ups (not unit work):
 - **Sequential algorithms on GPU**: CABAC, ME walk, trellis and rate
   control are serial in C. Byte-exact ports may be slow (one
   workgroup); that is accepted for this campaign — a later perf pass
-  must re-prove parity. This is the same wall the wx264-native CABAC
+  must re-prove parity. This is the same wall the vk264-native CABAC
   hit, but here the oracle is per-function, so progress is measurable
   even if the final integrated encoder needs a host/GPU split.
 - **Fixture completeness**: byte-exact over fixtures ≠ byte-exact over

@@ -43,7 +43,7 @@ real costs for dead groundwork — addressed partially below (**FIXED**):
 the pipeline was created (shader load + compile) on every `EncoderGpu`
 construction, three times per two-pass run, and was never destroyed in
 the destructor — a per-instance Vulkan object leak. It is now opt-in via
-`WX264_CABAC_PIPELINE`, and the destructor destroys it. The two SSBOs
+`VK264_CABAC_PIPELINE`, and the destructor destroys it. The two SSBOs
 (bindings 15/16) remain allocated; removing them is safe only together
 with a descriptor-layout change, so that is left to the CABAC work.
 
@@ -55,7 +55,7 @@ therefore *decodable but not encoder-verified* — the harness's byte-exact
 gate would fail it. **FIXED (minor):** the B path also printed one stderr
 line per frame unconditionally, which `check.py` treats as failure
 (any stderr → raise) and which is log spam at 60 fps. Now behind
-`WX264_DEBUG`.
+`VK264_DEBUG`.
 
 ### 4. The CLI loads the entire input into RAM
 `src/main.cpp` allocates `frameCount × frameBytes` before encoding
@@ -105,7 +105,7 @@ verified"; that still requires a GPU machine running full `ctest`.
   Provenance/patch discipline lives only in `x264-vulkan/vulkan/INVENTORY.md`.
   **Recommendation:** submodule + patch series, or at minimum a
   `VENDORED.md` recording upstream commit and every local patch.
-- `handoff/Wx264-Vulkan-Opencode.zip` (1.9 MB binary snapshot of the
+- `handoff/Vk264-Vulkan-Opencode.zip` (1.9 MB binary snapshot of the
   import commit) was tracked in git. **FIXED:** untracked
   (`git rm --cached`, file kept locally, `*.zip` under `handoff/` ignored).
   Note: removing it from *history* needs a rewrite — not done unilaterally.
@@ -123,7 +123,7 @@ verified"; that still requires a GPU machine running full `ctest`.
 ### 10. No root license — and the tree contains GPL code
 `x264-vulkan/COPYING` is GPL-2.0; the CAVLC tables are BSD (OpenH264,
 `src/OPENH264_LICENSE.txt`); the project's own code has no license at
-all. Because `wx264` links `x264_vulkan_backend`, *distribution* of
+all. Because `vk264` links `x264_vulkan_backend`, *distribution* of
 built binaries likely carries GPL obligations regardless of intent.
 **This needs the owner's decision** (e.g. GPL-2.0-or-later for the whole
 tree, or separating the x264 backend so the native encoder can be
@@ -161,14 +161,14 @@ mismatch needs a decision from whoever maintains the scripts.
   `--keep-probes` note — at minimum they're now git-ignored.
 - `frameCount`'s 1,000,000 cap paired with flaw #4 is a promise the
   allocator cannot keep; see #4.
-- The OBS plugin builds two near-identical modules (`obs-wx264`,
+- The OBS plugin builds two near-identical modules (`obs-vk264`,
   `obs-vk264`) sharing `src/gpu.cpp`; any ABI change must be smoke-tested
   in both. That is currently manual (`obs/smoke*.c`).
 
 ## Verification performed for these fixes
 
 - `cmake --build build --config Release` — succeeds with no warnings in
-  the `wx264` target (all shaders incl. `cabac.spv` compile; the
+  the `vk264` target (all shaders incl. `cabac.spv` compile; the
   CABAC pipeline gate does not affect the build or the stream).
 - Python syntax-checked: `harness/*.py`, `tools/*.py`.
 - Full `ctest` (Release, GPU machine): **47/48 passed**, 1 skipped

@@ -99,7 +99,7 @@ void main() {
             float bpp = share / float(max(1, pc.width * pc.height));
             newQp = int(round(36.0 - qpHalf * log2(max(bpp, 0.001) / 0.1))) - (intra ? iBoost : 0);
         }
-        // wx264's rate-accurate solution is an essentially constant QP; the
+        // vk264's rate-accurate solution is an essentially constant QP; the
         // model still adapts, but confine it to a narrow band around the
         // rate-derived start.  Wide excursions cost ~1-2 VMAF at matched
         // rate because the stream then pays for duplicate refinement instead

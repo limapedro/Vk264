@@ -69,7 +69,7 @@ inline FrameConfig makeFrameConfig(std::uint32_t width, std::uint32_t height,
                                    Preset preset) {
     if (!width || !height || width > maxFrameDimension || height > maxFrameDimension ||
         ((width | height) & 1u))
-        throw std::runtime_error("Wx264 requires even dimensions from 2 to 4096 pixels per axis");
+        throw std::runtime_error("Vk264 requires even dimensions from 2 to 4096 pixels per axis");
     if (!denominator || numerator < denominator || numerator > 240ull * denominator)
         throw std::runtime_error("Frame rate must be between 1 and 240 fps");
     auto divisor = std::gcd(numerator, denominator);
@@ -86,7 +86,7 @@ inline FrameConfig makeFrameConfig(std::uint32_t width, std::uint32_t height,
     config.mbWidth = (config.width + 15u) / 16u;
     config.mbHeight = (config.height + 15u) / 16u;
     if (config.mbWidth * config.mbHeight > maxFrameMacroblocks)
-        throw std::runtime_error("Wx264 supports up to 36864 macroblocks per frame");
+        throw std::runtime_error("Vk264 supports up to 36864 macroblocks per frame");
     config.slicesPerRow = (config.mbWidth + singleSliceWidth - 1u) / singleSliceWidth;
     config.sliceCount = config.slicesPerRow * config.mbHeight;
     config.slotWords = singleSliceWidth * macroblockSlotWords;
@@ -111,7 +111,7 @@ inline FrameConfig makeFrameConfig(std::uint32_t width, std::uint32_t height,
 }
 
 // Starting QP for the model rate controller at >=50 fps.  Calibrated on
-// wx264's own two-pass operating points (8000 kbit/s/60 fps -> QP 30,
+// vk264's own two-pass operating points (8000 kbit/s/60 fps -> QP 30,
 // 6000 kbit/s/60 fps -> QP 33-34): starting at QP 14 overspends the first
 // second on duplicated capture, starving the rest of the stream at the same
 // aggregate rate (-1.9 VMAF at 6000).  No source preload is involved: this

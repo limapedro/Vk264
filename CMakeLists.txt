@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Wx264 LANGUAGES CXX)
+project(Vk264 LANGUAGES CXX)
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
@@ -30,23 +30,23 @@ foreach(pass RANGE 0 2)
     list(APPEND shaders "${output}")
 endforeach()
 
-add_custom_target(wx264_shaders DEPENDS ${shaders})
-add_executable(wx264 src/main.cpp src/gpu.cpp
+add_custom_target(vk264_shaders DEPENDS ${shaders})
+add_executable(vk264 src/main.cpp src/gpu.cpp
     src/encode_loop.hpp src/frame_source.hpp src/schedule.hpp src/twopass.hpp)
-add_dependencies(wx264 wx264_shaders)
-target_link_libraries(wx264 PRIVATE Vulkan::Vulkan)
-target_compile_features(wx264 PRIVATE cxx_std_17)
-target_compile_definitions(wx264 PRIVATE WX_SHADER_DIR="${shader_dir}"
+add_dependencies(vk264 vk264_shaders)
+target_link_libraries(vk264 PRIVATE Vulkan::Vulkan)
+target_compile_features(vk264 PRIVATE cxx_std_17)
+target_compile_definitions(vk264 PRIVATE WX_SHADER_DIR="${shader_dir}"
     WX_RING)
 if(MSVC)
-    target_compile_options(wx264 PRIVATE /W4)
+    target_compile_options(vk264 PRIVATE /W4)
 else()
-    target_compile_options(wx264 PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(vk264 PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 include(CTest)
 add_subdirectory(x264-vulkan/vulkan)
-target_link_libraries(wx264 PRIVATE x264_vulkan_backend)
+target_link_libraries(vk264 PRIVATE x264_vulkan_backend)
 
 option(WX_REQUIRE_TESTS "Fail configuration when test prerequisites are missing instead of silently registering no reconstruction tests" OFF)
 
@@ -54,14 +54,14 @@ if(BUILD_TESTING)
     # CLI smoke tests need no GPU, Python, or FFmpeg: they guard argument
     # handling and preset reporting on machines that cannot run the full
     # reconstruction suite (e.g. headless CI). They exit before Vulkan init.
-    add_test(NAME cli_help COMMAND $<TARGET_FILE:wx264> --help)
-    add_test(NAME cli_list_presets COMMAND $<TARGET_FILE:wx264> --list-presets)
+    add_test(NAME cli_help COMMAND $<TARGET_FILE:vk264> --help)
+    add_test(NAME cli_list_presets COMMAND $<TARGET_FILE:vk264> --list-presets)
 
     # GPU-free unit tests for the pure host modules (schedule, two-pass
     # planner, frame source). They exercise CPU-side logic on any machine.
-    add_executable(wx264_unit_tests tests/unit_tests.cpp)
-    target_compile_features(wx264_unit_tests PRIVATE cxx_std_17)
-    add_test(NAME unit_tests COMMAND $<TARGET_FILE:wx264_unit_tests>
+    add_executable(vk264_unit_tests tests/unit_tests.cpp)
+    target_compile_features(vk264_unit_tests PRIVATE cxx_std_17)
+    add_test(NAME unit_tests COMMAND $<TARGET_FILE:vk264_unit_tests>
              WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
     find_package(Python3 COMPONENTS Interpreter)
@@ -78,13 +78,13 @@ if(BUILD_TESTING)
     if(Python3_FOUND AND FFMPEG AND FFPROBE)
         add_test(NAME shader_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
-                    --encoder $<TARGET_FILE:wx264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
         add_test(NAME vulkan_encoder_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
-                    --encoder $<TARGET_FILE:wx264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan)
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan)
         add_test(NAME vulkan_cavlc_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
-                    --encoder $<TARGET_FILE:wx264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan --entropy cavlc)
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan --entropy cavlc)
     endif()
 endif()
 

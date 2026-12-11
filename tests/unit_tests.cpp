@@ -112,7 +112,7 @@ void testPlannerThrowsOnEmpty() {
 }
 
 void testFrameSource() {
-    const char* path = "wx264_unit_frame_source.yuv";
+    const char* path = "vk264_unit_frame_source.yuv";
     const std::uint32_t frameBytes = 24; // 4x4 luma + 2x 2x2 chroma
     {
         std::ofstream out(path, std::ios::binary);

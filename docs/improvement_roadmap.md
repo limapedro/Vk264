@@ -10,7 +10,7 @@
 ## Reference artifact — user-reported quality failure (2026-11-28)
 
 Source clip: `C:\Users\multi\Videos\2026-11-28 05-56-44.mp4`
-(1920x1080, 60 fps, 2404 frames, 40.07 s). Re-encoded by wx264 at a 6000
+(1920x1080, 60 fps, 2404 frames, 40.07 s). Re-encoded by vk264 at a 6000
 kbit/s target to `C:\Users\multi\Videos\2026-11-28 05-56-44-vk264-6000.mp4`
 (6041 kb/s measured). User feedback: visible block separation, colour
 distortion and an extreme low-bitrate look; "x264 superfast might look better".
@@ -99,11 +99,11 @@ wiring so the shipping CAVLC path stays valid; `check.py` 13/13 restored.
 `--p-slice-rows 1` 7281 kb/s (references/deblock forced), rows 2 6594, rows 4
 6485 — multi-slice headers cost only ~100 kb/s. `--partitions 1` (8x8 inter)
 8058 kb/s with PSNR-Y 43.22 vs 43.66 for CAVLC 16x16 — worse. At QP26
-6485 kb/s wx264 PSNR-Y 43.66 is only 0.14 dB behind x264-slow at 5985 kb/s;
+6485 kb/s vk264 PSNR-Y 43.66 is only 0.14 dB behind x264-slow at 5985 kb/s;
 the remaining gap is chroma and CABAC/RDO efficiency.
 
 **Compression-efficiency floor (2026-11-28):** matched-rate streams have
-mean slice QP 28.25 (wx264) vs 25.12 (x264-slow) — x264 needs ~3 QP fewer
+mean slice QP 28.25 (vk264) vs 25.12 (x264-slow) — x264 needs ~3 QP fewer
 steps for the same 5985 kb/s, i.e. ~25% better coding efficiency. Fixed-QP
 bitrate curve on this clip: QP20 9754, QP26 6485, QP30 4902, QP34 3634,
 QP38 2376, QP44 1305 kb/s — so at QP34 ~3.6 Mb/s is spent on syntax (slice
@@ -118,22 +118,22 @@ byte-exact recon parity at every QP 24-51 and check.py 13/13. But at matched
 rate (5986 vs 5985 kb/s) it changes only U 44.73→44.99, V 44.55→44.68 dB and
 VMAF 94.822→94.799. Offset -6 is worse (U 44.21); narrower chroma inter
 deadzone is worse; deblock-off is worse (U 43.31). x264-slow has no chroma
-mean bias either (both <0.06), but chroma noise std 0.68 vs wx264 1.15 dB.
-x264-slow varies slice QP -3..10 per frame while wx264 is constant 33.
+mean bias either (both <0.06), but chroma noise std 0.68 vs vk264 1.15 dB.
+x264-slow varies slice QP -3..10 per frame while vk264 is constant 33.
 Conclusion: the 5.6 dB chroma gap is RD/entropy quality, not QP placement.
 B+8 QP offset still costs 9.7 Mb/s on this clip. CABAC and adaptive frame QP
 remain the structural work.
 
 **x264-slow gap localised to chroma (2026-11-28):** 600f 1080p60 segment at
-matched rate (wx264 5974 kb/s, x264-slow 5985 kb/s), VMAF 94.822 vs 96.547.
-Per-plane PSNR at frame 600: wx264 Y 43.20 / U 44.73 / V 44.55, x264-slow
+matched rate (vk264 5974 kb/s, x264-slow 5985 kb/s), VMAF 94.822 vs 96.547.
+Per-plane PSNR at frame 600: vk264 Y 43.20 / U 44.73 / V 44.55, x264-slow
 Y 43.80 / U **50.30** / V **50.25**. The luma gap is only 0.6 dB; chroma is
-~5.6 dB behind. x264-slow signals `chroma_qp_index_offset=-2` (wx264 uses 0),
+~5.6 dB behind. x264-slow signals `chroma_qp_index_offset=-2` (vk264 uses 0),
 but enabling that here breaks encoder/decoder chroma recon parity at QPs with
 certain qPC residues (a latent chroma-DC dequant bug); attempts with table and
 raw qPC mappings failed at qp 30-48. Reverted. B frames are not a fix: at
 fixed QP 26 they double bitrate (12638 vs 6485 kb/s). `--preset veryslow`
-saves 2% bits but loses 0.01 VMAF. CABAC (x264-slow) vs CAVLC (wx264) and the
+saves 2% bits but loses 0.01 VMAF. CABAC (x264-slow) vs CAVLC (vk264) and the
 chroma QP/DC path are the remaining structural work.
 
 **Root cause found (2026-11-28):** the ABR controller let IDR QP drift to 37
@@ -145,7 +145,7 @@ controller raises that frame to 44.1 dB. 600-frame 1080p60 A/B at ~5.86 Mb/s:
 VMAF 94.144 -> **94.733**, worst frame 85.33 -> 87.71; x264-superfast scored
 94.978 at 6.10 Mb/s. Non-B check.py 13/13, ctest 45/46, B recon parity pass,
 25 fps ABR 6285 kb/s @6000. CABAC remains a separate ~5% efficiency gap
-(x264-superfast uses CABAC, wx264 CAVLC). — ranked by effort vs expected VMAF gain
+(x264-superfast uses CABAC, vk264 CAVLC). — ranked by effort vs expected VMAF gain
 
 Status: HEAD `0451b2d` plus the local rate-control/artifact fixes described in
 section 1a. This document is the single source of truth for what
@@ -170,34 +170,34 @@ no CABAC, no trellis/RDO, no MB-tree, no lookahead.
 | Entropy | ~0.08 ms/frame |
 
 ### Quality on the 25 fps game clip (300f, `--gop 125 --qp 14`, VMAF v0)
-| Rate | wx264 | x264-slow | NVENC P5 |
+| Rate | vk264 | x264-slow | NVENC P5 |
 |---|---:|---:|---:|
 | 6000 | VMAF 96.15, PSNR 47.42, 6178 kb/s | 97.99 | 97.46 |
 | 8000 | VMAF 97.11, PSNR 48.64, 8129 kb/s | 98.31 | 97.87 |
 
 ### Quality on the user's 1080p60 desktop-capture content
-`python harness/benchmark.py --input build/obs_new_src.yuv --out build/matrix_<br> --width 1920 --height 1080 --fps 60 --frames 300 --bitrate <br> --gop 120 --encoders wx264-medium x264-medium nvenc-p5 --vmaf`
+`python harness/benchmark.py --input build/obs_new_src.yuv --out build/matrix_<br> --width 1920 --height 1080 --fps 60 --frames 300 --bitrate <br> --gop 120 --encoders vk264-medium x264-medium nvenc-p5 --vmaf`
 
-| Target | wx264 ABR | x264-medium | NVENC P5 | wx264 fixed-QP ceiling |
+| Target | vk264 ABR | x264-medium | NVENC P5 | vk264 fixed-QP ceiling |
 |---:|---:|---:|---:|---:|
 | 2000 | 18.64 Mb/s, VMAF 96.63 ❌ | 2.07 Mb/s, **84.31** | 1.93 Mb/s, 80.19 | 1.95 Mb/s, 68.86 |
 | 4000 | 20.79 Mb/s, VMAF 96.93 ❌ | 4.15 Mb/s, **91.21** | 3.85 Mb/s, 89.11 | 4.14 Mb/s, 87.18 |
 | 6000 | 20.93 Mb/s, VMAF 96.98 ❌ | 6.22 Mb/s, **93.39** | 5.78 Mb/s, 91.77 | 6.15 Mb/s, 92.13 |
 | 8000 | 21.05 Mb/s, VMAF 97.00 ❌ | 8.19 Mb/s, **94.58** | 7.70 Mb/s, 93.54 | 7.65 Mb/s, 93.66 |
 
-wx264 process fps in this matrix: 107–116 fps (target-independent).
+vk264 process fps in this matrix: 107–116 fps (target-independent).
 
 Re-run with the merged `harness/matrix.py` and x264-slow instead of medium
 (`build/matrix_baseline_full/matrix.json`), same source and flags:
 
-| Target | wx264-slow | x264-slow | NVENC P5 |
+| Target | vk264-slow | x264-slow | NVENC P5 |
 |---:|---:|---:|---:|
 | 2000 | 18.59 Mb/s, 96.64 | 2.07 Mb/s, **84.66** | 1.93 Mb/s, 80.19 |
 | 4000 | 20.51 Mb/s, 96.90 | 4.11 Mb/s, **91.48** | 3.85 Mb/s, 89.11 |
 | 6000 | 20.75 Mb/s, 96.95 | 6.12 Mb/s, **93.65** | 5.78 Mb/s, 91.77 |
 | 8000 | 20.83 Mb/s, 96.96 | 8.16 Mb/s, **94.76** | 7.70 Mb/s, 93.54 |
 
-wx264 loop fps 149–160 on this content; x264-slow process 75–105 fps.
+vk264 loop fps 149–160 on this content; x264-slow process 75–105 fps.
 
 **Dominant problem: the ABR controller, not the codec.** Fixed QP is within
 ~1 VMAF of x264 at 6000/8000, but ABR limit-cycles at QP 18/22 and never
@@ -213,7 +213,7 @@ and the build/test baseline. Concrete fixes landed in the working tree:
 | Fix | Evidence / result |
 |---|---|
 | Offline planner: per-frame bit/QP curve from the two probes replaces one global exponential; QP-51 frames stay at 51 in dithering; slope fit uses the complex quartile; duplicate frames pinned to the same QP | 120f 1080p60 `latest_src.yuv` @6000: planned 1,500,000 B vs achieved 1,565,556 B (6262 kb/s, +4.4%); previously 6291 kb/s with constant QP. Tiny 2f clip no longer reads uninitialised ring slots (`drainAll` now drains `min(ringSlots, frameCount)`). |
-| CLI ABR without `--qp` starts at QP 14, matching OBS; OBS no longer clamps ABR-SMOOTH where the CLI deliberately does not | `wx264 smoke 2f --bitrate 100` reports `initial_qp:14`. |
+| CLI ABR without `--qp` starts at QP 14, matching OBS; OBS no longer clamps ABR-SMOOTH where the CLI deliberately does not | `vk264 smoke 2f --bitrate 100` reports `initial_qp:14`. |
 | Flat-DC intra candidate enabled at QP 14-19 (was QP>=20) | Conformant; recon parity 13/13. On the tested clips no dark flat QP<20 blocks, so no aggregate change - keep for the reported Warzone dark-region case. |
 | Zero-motion skip penalised on source edges (BS stays spec-correct); deblock mode 1 forced to mode 2 on one-row/partition slices; subgroup optimisation guarded for non-32-lane GPUs | Conservative penalty 0.004. A 0.03 penalty was measured and rejected: VMAF 59.46 -> 57.88 on `latest_src`. Default 2-row/4-row path unchanged in seam metric (h 3.449 -> 3.460, v 3.308 -> 3.332).
 | Harness: `matrix.py` forwards all two-pass flags; `summary.json` labels two-pass/smoothed ABR correctly | `harness/benchmark.py --twopass 1` now self-describes. |
@@ -234,12 +234,12 @@ bug; closing it requires the scope decision taken above (B/lookahead,
 reconstruction RD), not another small shader tweak.
 
 Quality-parity investigation (2026-11-28 evening): matched-rate A/B on
-`obs_master600.yuv` (600f 1080p60) with the new CBR-like build gives wx264
+`obs_master600.yuv` (600f 1080p60) with the new CBR-like build gives vk264
 7425 kb/s / VMAF 93.998 / PSNR-Y 42.66 vs x264-slow 7586 / 96.66 / 47.34 and
 x264-veryslow 7275 / 96.68 / 47.20 — **−2.62 VMAF** at matched rate, **+21.8%
 BD-rate**. x264-veryslow is only +0.01 VMAF over slow here. 66% of the
 frame-summed VMAF deficit sits in frames 180-359 (a high-motion burst); the
-deficit is VIF-scale0 fine detail (0.809 vs 0.889), not blocking. wx264 spends
+deficit is VIF-scale0 fine detail (0.809 vs 0.889), not blocking. vk264 spends
 *more* bits on hard frames (56 kB vs 14 kB) and still loses; correlation of
 VMAF gap with bit difference is −0.134, so bit reallocation cannot fix it. The
 rank-1 untried conformant lever — exact CAVLC VLC-length bit cost in the
@@ -350,7 +350,7 @@ OBS packaging (2026-11-28): both plugins rebuilt and installed into `dist/`.
 `obs-vk264` now exposes deblock mode (2 default / 1 within-slice / 0 off) and
 the flat-DC intra toggle as artifact A/B controls; the Effective readout logs
 both plus the real ABR starting QP. Missing/old saved keys default to
-full-frame deblocking and flat-intra on. `obs-wx264` ABR now also starts at QP 14.
+full-frame deblocking and flat-intra on. `obs-vk264` ABR now also starts at QP 14.
 The stale `dist/obs-vk264/bin/64bit/obs-vk264.dll` was refreshed so both the
 portable (root DLL) and system-wide layouts carry the new code. libobs smoke
 tests: 240 submitted / 240 encoded packets, exit 0 for both plugins.
@@ -410,7 +410,7 @@ divisor splits, more refs, veryslow preset as default.
 python harness/benchmark.py --input <master.yuv> --out <results> \
   --width 1920 --height 1080 --fps {25|60} --frames 300 \
   --bitrate {2000|4000|6000|8000} --gop {125|120|300} --qp 14 \
-  --encoders wx264-slow x264-slow nvenc-p5 --vmaf
+  --encoders vk264-slow x264-slow nvenc-p5 --vmaf
 ```
 Acceptance gates: VMAF >= baseline +0.3 OR PSNR +0.3 dB at matched rate;
 achieved bitrate within +/-5%; loop >=100 fps; process >=85 fps; ctest
@@ -442,7 +442,7 @@ OBS plugin built and verified at each ABI change (PRs #509-#512, #517).
 
 ## 3b. Ceiling on the user's 1080p60 capture content
 
-Fixed QP28 (`wx264-medium`, no ABR) on `obs_new_src.yuv`: **7646.8 kb/s,
+Fixed QP28 (`vk264-medium`, no ABR) on `obs_new_src.yuv`: **7646.8 kb/s,
 VMAF 92.372** (slow preset: 7485.8 kb/s / 92.376). The baseline ABR at
 21 Mb/s reaches VMAF 96.996. Therefore **VMAF >=95 at 8 Mb/s is impossible on
 this clip with the current codec** — the ~4.6-point drop is inherent to the
@@ -477,8 +477,8 @@ The definitive x264-slow parity study is in the sibling lab repo
 conclusion:
 
 - The 1080p60 gap is **structural**, not a parameter: on the user's brief
-  capture, wx264 fixed QP40 = 8.55 Mb/s / VMAF **76.38** vs x264-slow
-  **86.3** (~9.9 VMAF). On `obs_new_src.yuv`, wx264 fixed-QP ceiling
+  capture, vk264 fixed QP40 = 8.55 Mb/s / VMAF **76.38** vs x264-slow
+  **86.3** (~9.9 VMAF). On `obs_new_src.yuv`, vk264 fixed-QP ceiling
   92.37 @7.65 Mb/s vs x264-slow 94.76 @8 Mb/s.
 - Realistic ceiling without a structural rewrite: **~93–94 game / ~76–80
   capture**. Stacking the best conformant ≤2 ms ideas gives only +0.4…+0.9

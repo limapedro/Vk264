@@ -7,7 +7,7 @@ compute shader, with a golden C-reference parity driver.
 
 `x264-vulkan/vulkan/rate_control.comp` (1253 bytes, read-only) is **not** a
 port of `encoder/ratecontrol.c` at all. It is a bespoke GOP-budget heuristic
-for the wx264-style backend in `dct_parity.cpp` (~line 5058–5061, struct
+for the vk264-style backend in `dct_parity.cpp` (~line 5058–5061, struct
 `RateState{interQp,idrQp,bitDebt,budget,gop,fps,gopPosition,actualBits}`):
 
 - allocates a per-GOP bit budget, spreads IDR surplus over inter frames,
@@ -23,7 +23,7 @@ for the wx264-style backend in `dct_parity.cpp` (~line 5058–5061, struct
   reference above). Its state is also not the x264 state, so it cannot be
   verified against upstream semantics; it is left untouched per campaign
   rules. This unit supersedes its *logic* for the x264 path; the integrator
-  decides whether the wx264 backend keeps the heuristic.
+  decides whether the vk264 backend keeps the heuristic.
 
 ## Ported scope (this unit: `ratecontrol.comp`)
 
@@ -194,7 +194,7 @@ list(APPEND shaders "${ratecontrol}")
 Plus a dispatch/`verifyRateControl` case in `dct_parity.cpp` feeding the
 same 3-binding layout (state/frames/out) with one workgroup. The existing
 `rate_control.comp`/`rate_control.spv` name is kept distinct
-(`ratecontrol.spv`) to avoid colliding with the wx264 heuristic until the
+(`ratecontrol.spv`) to avoid colliding with the vk264 heuristic until the
 integrator retires it.
 
 ## Gaps (explicitly not ported)
