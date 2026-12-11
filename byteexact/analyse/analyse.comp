@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Byte-exact port (subset) of x264 encoder/analyse.c mode-decision cost
+// arithmetic. See README.md for the audited scope and the precise list of
+// what is NOT here (pixel prediction, SATD kernels, ME search, rd_cost_mb
+// DCT/quant/CABAC evaluation, cache update: those are inputs supplied by
+// their own units; this shader owns the candidate-selection arithmetic
+// that analyse.c performs on them, sequentially, in C order).
+//
+// One invocation owns one candidate case. Two tasks via push.task:
+//  task 0: init_costs tables (analyse.c:143-177, 179-202)
+//  task 1: decision core (lambda/PCM init, mode-available tables,
+//          mb_analyse_intra_chroma + mb_analyse_intra I16/I8/I4 generic
+//          aggregation, P/B SATD selection from x264_macroblock_analyse,
+//          mb_analyse_p_rd / mb_analyse_b_rd gating over supplied RD
+//          costs, transform-RD arithmetic, final COPY2_IF_LT compares).
+//
+// Bindings (harness): 0 = input words, 1 = output words, 2..7 unused.
+// Task 0 input per case (stride COST_IN=3): [qp, mv_range, interlaced]
+//   output per case (stride COST_OUT=629): cost_mv[513] (only first
+//   2*4*mv_range+1 valid), cost_ref[3][33] at 513, cost_i4x4_mode[17] at 612.
+// Task 1 input/output strides are IN_STRIDE/OUT_STRIDE below (int32 words,
+//   values >= 0 unless a sentinel -1 is documented in README).
+#version 450
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Push {
+    uint task, nCases, inStride, outStride;
+} pc;
+
+layout(std430, binding = 0) buffer Buf0 { uint buf0[]; };
+layout(std430, binding = 1) buffer Buf1 { uint buf1[]; };
+layout(std430, binding = 2) buffer Buf2 { uint buf2[]; };
+layout(std430, binding = 3) buffer Buf3 { uint buf3[]; };
+layout(std430, binding = 4) buffer Buf4 { uint buf4[]; };
+layout(std430, binding = 5) buffer Buf5 { uint buf5[]; };
+layout(std430, binding = 6) buffer Buf6 { uint buf6[]; };
+layout(std430, binding = 7) buffer Buf7 { uint buf7[]; };
+
+const int COST_MAX = 268435456; // encoder/me.h:30 (1<<28)
+const int MB_LEFT = 1, MB_TOP = 2, MB_TOPRIGHT = 4, MB_TOPLEFT = 8;
+
+// ---- x264_lambda_tab / x264_lambda2_tab / chroma offset (common/tables.c:97-177)
+const int LAMBDA_TAB[82] = int[82](
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,3,3,3,4,4,4,5,6,6,7,8,9,10,11,13,14,16,18,20,23,25,29,32,36,40,45,51,57,64,72,81,91,102,114,128,144,161,181,203,228,256,287,323,362,406,456,512,575,645,724,813,912,1024,1149,1290,1448,1625,1825,2048,2299,2580,2896);
+const int LAMBDA2_TAB[82] = int[82](
+14,18,22,28,36,45,57,72,91,115,145,182,230,290,365,460,580,731,921,1161,1462,1843,2322,2925,3686,4644,5851,7372,9289,11703,14745,18578,23407,29491,37156,46814,58982,74313,93628,117964,148626,187257,235929,297252,374514,471859,594505,749029,943718,1189010,1498059,1887436,2378021,2996119,3774873,4756042,5992238,7549747,9512085,11984476,15099494,19024170,23968953,30198988,38048341,47937906,60397977,76096683,95875813,120795955,134217727,134217727,134217727,134217727,134217727,134217727,134217727,134217727,134217727,134217727,134217727,134217727);
+const int CHROMA_OFF_TAB[37] = int[37](
+16,20,25,32,40,50,64,80,101,128,161,203,256,322,406,512,645,812,1024,1290,1625,2048,2580,3250,4096,5160,6501,8192,10321,13003,16384,20642,26007,32768,41285,52015,65535);
+
+// bs_size_ue (common/bitstream.h:278-281) via x264_ue_size_tab (201-219):
+// ue_size_tab[val+1], i.e. 2*floor(log2(val+1))+1. Exact integer form.
+int ueSize(int v) { // v >= 0
+    int n = v + 1, s = 1;
+    while (n > 1) { n >>= 1; s += 2; }
+    return s;
+}
+int bsSizeTe(int x, int v) { return x == 1 ? 1 : ueSize(v); } // bitstream.h:301-307
+
+int imin(int a, int b) { return a < b ? a : b; }
+int imin3(int a, int b, int c) { return imin(imin(a, b), c); }
+int imin4(int a, int b, int c, int d) { return imin(imin3(a, b, c), d); }
+
+// ---- mode-available tables, analyse.c:476-558 (verbatim values) ----
+// kind: 0=16x16 (5x5), 1=chroma (5x5), 2=i8x8 (2x5x10), 3=i4x4 (2x5x10)
+int availMode(int kind, int tbl, int row, int pos) {
+    if (kind == 0) {
+        const int t[5][5] = int[5][5](
+            int[5](6,-1,-1,-1,-1), int[5](4,1,-1,-1,-1), int[5](5,0,-1,-1,-1),
+            int[5](0,1,2,-1,-1), int[5](0,1,2,3,-1));
+        return t[row][pos];
+    } else if (kind == 1) {
+        const int t[5][5] = int[5][5](
+            int[5](6,-1,-1,-1,-1), int[5](4,1,-1,-1,-1), int[5](5,2,-1,-1,-1),
+            int[5](2,1,0,-1,-1), int[5](2,1,0,3,-1));
+        return t[row][pos];
+    } else if (kind == 2) {
+        const int t[2][5][10] = int[2][5][10](
+            int[5][10](int[10](2,-1,-1,-1,-1,-1,-1,-1,-1,-1), int[10](9,1,8,-1,-1,-1,-1,-1,-1,-1), int[10](10,0,3,7,-1,-1,-1,-1,-1,-1), int[10](2,1,0,3,7,8,-1,-1,-1,-1), int[10](2,1,0,3,4,5,6,7,8,-1)),
+            int[5][10](int[10](2,-1,-1,-1,-1,-1,-1,-1,-1,-1), int[10](9,1,8,-1,-1,-1,-1,-1,-1,-1), int[10](-1,-1,-1,-1,-1,-1,-1,-1,-1,-1), int[10](1,8,-1,-1,-1,-1,-1,-1,-1,-1), int[10](1,6,8,-1,-1,-1,-1,-1,-1,-1)));
+        return t[tbl][row][pos];
+    } else {
+        const int t[2][5][10] = int[2][5][10](
+            int[5][10](int[10](2,-1,-1,-1,-1,-1,-1,-1,-1,-1), int[10](9,1,8,-1,-1,-1,-1,-1,-1,-1), int[10](10,0,3,7,-1,-1,-1,-1,-1,-1), int[10](2,1,0,3,7,8,-1,-1,-1,-1), int[10](2,1,0,3,4,5,6,7,8,-1)),
+            int[5][10](int[10](2,-1,-1,-1,-1,-1,-1,-1,-1,-1), int[10](9,1,8,-1,-1,-1,-1,-1,-1,-1), int[10](10,0,-1,-1,-1,-1,-1,-1,-1,-1), int[10](2,1,0,8,-1,-1,-1,-1,-1,-1), int[10](2,1,0,4,5,8,-1,-1,-1,-1)));
+        return t[tbl][row][pos];
+    }
+}
+int availIdx(int neigh) { // predict_*_mode_available, analyse.c:530-558
+    int idx = neigh & (MB_TOP | MB_LEFT | MB_TOPLEFT);
+    idx = (idx == (MB_TOP | MB_LEFT | MB_TOPLEFT)) ? 4 : idx & (MB_TOP | MB_LEFT);
+    return idx;
+}
+int fix16(int m) { const int t[7] = int[7](0,1,2,3,2,2,2); return t[m]; }      // predict.h:62
+int fixChroma(int m) { const int t[7] = int[7](0,1,2,3,0,0,0); return t[m]; }  // predict.h:45
+int fix4(int m) { const int t[13] = int[13](-1,0,1,2,3,4,5,6,7,8,2,2,2); return t[m+1]; } // predict.h:84
+
+// i_mb_b_cost_table / i_mb_b16x8_cost_table, analyse.c:124-135
+int mbBCost(int t) {
+    const int tb[19] = int[19](9,9,9,9,0,0,0,1,3,7,7,7,3,7,7,7,5,9,0);
+    return tb[t];
+}
+int mbB16x8Cost(int t) {
+    const int tb[17] = int[17](0,0,0,0,0,0,0,0,5,7,7,7,5,7,9,9,9);
+    return tb[t];
+}
+
+// mb types (macroblock.h:64-89), partitions (115-141), slices (base.h:111-116)
+const int I_4x4 = 0, I_8x8 = 1, I_16x16 = 2, I_PCM = 3;
+const int P_L0 = 4, P_8x8 = 5;
+const int B_DIRECT = 7, B_L0_L0 = 8, B_L1_L1 = 12, B_BI_BI = 16, B_8x8 = 17, B_SKIP = 18;
+const int D_L0_4x4 = 0, D_L0_8x4 = 1, D_L0_4x8 = 2, D_L0_8x8 = 3, D_L1_8x8 = 7, D_BI_8x8 = 11;
+const int D_8x8 = 13, D_16x8 = 14, D_8x16 = 15, D_16x16 = 16;
+const int SLICE_P = 0, SLICE_B = 1, SLICE_I = 2;
+
+// flag bits (input word 1)
+const int F_FAST_INTRA = 1, F_AVOID_TR = 2, F_LOSSLESS = 4, F_AVCINTRA = 8;
+const int F_PSY_RD = 16, F_I8 = 32, F_I4 = 64, F_PSUB16 = 128, F_PSUB8 = 256;
+const int F_BSUB16 = 512, F_CHROMA_ME = 1024, F_DIRECT_AVAIL = 2048;
+const int F_BPSY = 4096, F_TRANSFORM_RD = 8192;
+
+// input word offsets (task 1)
+const int IN_QP=0, IN_FLAGS=1, IN_SUBPEL=2, IN_SLICE=3, IN_EFFCQP=4, IN_NEIGH=5;
+const int IN_NEIGH8=6, IN_NEIGH4=10, IN_PRED8=26, IN_PRED4=30;
+const int IN_S16=46, IN_U=50, IN_V=57, IN_S8=64, IN_S4=112;
+const int IN_P_ME16=304, IN_P_C8=305, IN_P_ME8C=306, IN_P_ME8CMV=310, IN_P_ME8REF=314;
+const int IN_P_C4x4=318, IN_P_C8x4=322, IN_P_C4x8=326, IN_P_CMV4MID=330;
+const int IN_P_C16x8=334, IN_P_C8x16=335, IN_P_SATD8=336;
+const int IN_B_L0=340, IN_B_L1=341, IN_B_BI=342, IN_B_DIR=343, IN_B_C8BI=344, IN_B_SATD8=345;
+const int IN_B_L0CMV=357, IN_B_L0REF=361, IN_B_L1CMV=365, IN_B_L1REF=369;
+const int IN_B_C16x8BI=373, IN_B_C8x16BI=374, IN_B_T16x8=375, IN_B_T8x16=376;
+const int IN_PRD16EX=377, IN_PRD16=378, IN_PRD16x8=379, IN_PRD8x16=380, IN_PRD8x8=381;
+const int IN_SUBRD=382;
+const int IN_BRD_DIR=398, IN_BRD_L0=399, IN_BRD_L1=400, IN_BRD_BI=401, IN_BRD_8BI=402, IN_BRD_16BI=403, IN_BRD_8x16BI=404;
+const int IN_BRD_EX=405; // 7 words: direct,l0,l1,bi,8x8bi,16x8bi,8x16bi
+const int IN_TRD8=412, IN_BSKIP_SSD=413;
+const int IN_STRIDE = 420;
+
+// output word offsets (task 1)
+const int O_LAMBDA=0, O_LAMBDA2=1, O_CHROMA_OFF=2, O_MBRD=3, O_EARLY=4, O_PCM=5;
+const int O_S16=6, O_P16=7, O_D16=8;          // +4 dir
+const int O_SCH=12, O_PCH=13, O_DCH=14;       // +7 dir
+const int O_S8=21, O_P8=22, O_D8=26;          // pred +4, dir [4][16] +64
+const int O_S4=90, O_P4=91, O_D4=107;          // pred +16, dir [16][12] +192
+const int O_I8COST=299, O_I8DONE=300, O_I4DONE=301, O_EARLY16=302, O_EARLY8=303;
+const int O_PT=304, O_PPART=305, O_PCOST=306, O_PC8AFTER=307, O_PSUB=308; // +4
+const int O_PEST16_1=312, O_PEST8_1=313, O_PEVAL16=314, O_PEVAL8=315;
+const int O_BT=316, O_BPART=317, O_BCOST=318, O_BEST16_0=319, O_BEST16_1=320, O_BEST8_0=321, O_BEST8_1=322;
+const int O_BTRY16=323, O_BEVAL16=324, O_BEVAL8=325, O_BPART16=326, O_BPART8=328;
+const int O_PRDTHR=330, O_PRD16=331, O_PRD16x8=332, O_PRD8x16=333, O_PRD8x8=334;
+const int O_PSUBRD=335, O_PSUBBC=339, O_PSUBCH=343;
+const int O_BRDTHR=347, O_BRD=348;            // +7 (direct,l0,l1,bi,8bi,16bi,8x16bi)
+const int O_PRE_TYPE=355, O_PRE_PART=356, O_PRE_COST=357;
+const int O_TR_APPLIED=358, O_TR_SATD=359, O_TR_COST=360;
+const int O_BSKIP=361, O_FIN_TYPE=362, O_FIN_PART=363, O_FIN_COST=364;
+const int OUT_STRIDE = 368;
+
+int I(int base, int off) { return int(buf0[base + off]); }
+void O(int base, int off, int v) { buf1[base + off] = uint(v); }
+
+// X264_PCM_COST for 8-bit 4:2:0: FRAME_SIZE(256*8)+16, common.h:57,90.
+// = 2048 + 2*(2048>>2) + 16 = 3088. Pcm cost computed with exact 64-bit
+// semantics ((uint64)3088*lambda2 + 128) >> 8 via hi/lo decomposition
+// (all intermediates < 2^32 for lambda2 <= 134217727; see README).
+int pcmCost(int lambda2, int mbrd, int flags) {
+    if ((flags & F_AVCINTRA) != 0 || (flags & F_PSY_RD) != 0 || mbrd == 0) return COST_MAX;
+    uint L = uint(lambda2);
+    uint hi = L >> 16, lo = L & 65535u;
+    uint lowPart = (lo * 3088u + 128u) >> 8;          // < 2^21
+    uint val = hi * 3088u * 256u + lowPart;           // exact ((3088*L+128)>>8) since lo term < 2^28 before shift and 65536*3088 = 256 * (3088*256)... see README derivation; verified vs uint64 in driver
+    return val < uint(COST_MAX) ? int(val) : COST_MAX;
+}
+
+// Exact (a*b)/c for uint32 a,b,c (c>0) with 64-bit product, emulated in
+// 32-bit limbs (base 2^16). Used only for mb_analyse_transform_rd:
+// (int64)i_satd * i_rd8 / i_rd (analyse.c:2792). Quotient digits found by
+// binary search with limb-exact comparisons; all values exact mod 2^32.
+int mulDivU(uint ua, uint ub, uint c) {
+    uint uc = uint(c);
+    uint aHi = ua >> 16, aLo = ua & 65535u, bHi = ub >> 16, bLo = ub & 65535u;
+    uint t0 = aLo * bLo;
+    uint t1 = aLo * bHi + aHi * bLo + (t0 >> 16);
+    uint t2 = aHi * bHi + (t1 >> 16);
+    uint prod[4];
+    prod[0] = t0 & 65535u; prod[1] = t1 & 65535u; prod[2] = t2 & 65535u; prod[3] = (t2 >> 16) & 65535u;
+    uint uHi = uc >> 16, uLo = uc & 65535u;
+    uint r = 0u;
+    uint qd[4];
+    for (int li = 3; li >= 0; li--) {
+        uint c0 = prod[li], c1 = r & 65535u, c2 = r >> 16;
+        uint loD = 0u, hiD = 65535u;
+        for (int it = 0; it < 16; it++) {
+            uint mid = (loD + hiD + 1u) >> 1;
+            uint q0 = mid * uLo;
+            uint q1 = mid * uHi + (q0 >> 16);
+            uint pp0 = q0 & 65535u, pp1 = q1 & 65535u, pp2 = (q1 >> 16) & 65535u;
+            bool le;
+            if (pp2 != c2) le = pp2 < c2;
+            else if (pp1 != c1) le = pp1 < c1;
+            else le = pp0 <= c0;
+            if (le) loD = mid; else hiD = mid - 1u;
+        }
+        uint dig = loD;
+        qd[li] = dig;
+        uint q0 = dig * uLo;
+        uint q1 = dig * uHi + (q0 >> 16);
+        uint pp0 = q0 & 65535u, pp1 = q1 & 65535u, pp2 = (q1 >> 16) & 65535u;
+        uint s0 = c0 - pp0; uint b0 = (c0 < pp0) ? 1u : 0u;
+        uint c1b = c1 - b0;
+        uint s1 = c1b - pp1; uint b1 = (c1b < pp1) ? 1u : 0u;
+        uint s2 = c2 - b1 - pp2;
+        r = s1 * 65536u + s0; // s2 == 0: remainder < uc <= 2^32
+    }
+    return int((qd[1] << 16) | qd[0]);
+}
+
+// logs[] bit patterns (analyse.c:186-188) evaluated with C log2f; GLSL log2 is not correctly rounded to <1ulp on all drivers, so the constant table is embedded bit-exact (multiply/add below remain fp32 IEEE ops).
+const uint LOGS_BITS[513] = uint[513](
+1060622041,1080947638,1083992546,1085733339,1087083603,1088186850,1089119631,1089927643,1090579700,1090898474,1091186840,1091450097,1091692270,1091916488,1092125229,1092320494,1092503917,1092676853,1092840436,1092995626,1093143243,1093283992,1093418483,1093547249,1093670758,1093789423,1093903608,1094013640,1094119811,1094222381,1094321589,1094417646,1094510747,1094601069,1094688772,1094774005,1094856902,1094937588,1095016178,1095092778,1095167487,1095240395,1095311588,1095381144,1095449137,1095515635,1095580703,1095644401,1095706786,1095767910,1095827824,1095886575,1095944206,1096000760,1096056276,1096110792,1096164343,1096216963,1096268683,1096319533,1096369544,1096418741,1096467151,1096514798,1096561707,1096607899,1096653397,1096698221,1096742390,1096785924,1096828840,1096871157,1096912889,1096954054,1096994666,1097034740,1097074290,1097113330,1097151872,1097189930,1097227515,1097264639,1097301313,1097337547,1097373353,1097408740,1097443718,1097478296,1097512483,1097546289,1097579721,1097612787,1097645496,1097677855,1097709872,1097741553,1097772906,1097803938,1097834654,1097865062,1097895168,1097924976,1097954494,1097983727,1098012679,1098041358,1098069767,1098097912,1098125797,1098153428,1098180809,1098207944,1098234838,1098261495,1098287919,1098314115,1098340085,1098365835,1098391367,1098416685,1098441794,1098466696,1098491394,1098515893,1098540194,1098564303,1098588220,1098611950,1098635495,1098658859,1098682043,1098705051,1098727886,1098750549,1098773044,1098795373,1098817538,1098839542,1098861388,1098883076,1098904610,1098916820,1098927436,1098937978,1098948447,1098958844,1098969170,1098979427,1098989614,1098999733,1099009784,1099019770,1099029689,1099039545,1099049336,1099059065,1099068731,1099078336,1099087880,1099097365,1099106790,1099116157,1099125467,1099134719,1099143915,1099153056,1099162142,1099171173,1099180151,1099189076,1099197949,1099206770,1099215539,1099224259,1099232928,1099241548,1099250119,1099258641,1099267116,1099275544,1099283925,1099292260,1099300549,1099308793,1099316993,1099325148,1099333259,1099341327,1099349353,1099357336,1099365277,1099373176,1099381035,1099388853,1099396631,1099404369,1099412067,1099419727,1099427348,1099434931,1099442476,1099449984,1099457454,1099464888,1099472285,1099479647,1099486973,1099494263,1099501519,1099508739,1099515926,1099523079,1099530198,1099537283,1099544336,1099551356,1099558343,1099565298,1099572222,1099579114,1099585974,1099592804,1099599603,1099606372,1099613110,1099619819,1099626498,1099633147,1099639768,1099646359,1099652922,1099659457,1099665964,1099672442,1099678893,1099685317,1099691714,1099698083,1099704426,1099710742,1099717033,1099723297,1099729535,1099735748,1099741935,1099748097,1099754234,1099760346,1099766434,1099772497,1099778536,1099784551,1099790542,1099796510,1099802454,1099808375,1099814273,1099820148,1099826000,1099831829,1099837637,1099843422,1099849185,1099854926,1099860645,1099866343,1099872019,1099877675,1099883309,1099888922,1099894515,1099900086,1099905638,1099911169,1099916680,1099922171,1099927642,1099933094,1099938526,1099943938,1099949331,1099954705,1099960060,1099965396,1099970714,1099976012,1099981292,1099986554,1099991798,1099997023,1100002231,1100007420,1100012592,1100017747,1100022883,1100028003,1100033105,1100038190,1100043258,1100048309,1100053343,1100058360,1100063361,1100068346,1100073314,1100078266,1100083201,1100088121,1100093025,1100097912,1100102784,1100107641,1100112482,1100117307,1100122117,1100126912,1100131692,1100136457,1100141206,1100145941,1100150661,1100155366,1100160057,1100164734,1100169395,1100174043,1100178676,1100183295,1100187901,1100192492,1100197069,1100201632,1100206182,1100210718,1100215241,1100219750,1100224245,1100228728,1100233197,1100237653,1100242095,1100246525,1100250942,1100255346,1100259737,1100264116,1100268482,1100272835,1100277176,1100281504,1100285820,1100290124,1100294416,1100298695,1100302962,1100307218,1100311461,1100315693,1100319912,1100324120,1100328317,1100332501,1100336675,1100340836,1100344987,1100349125,1100353253,1100357370,1100361475,1100365569,1100369652,1100373724,1100377785,1100381835,1100385875,1100389904,1100393922,1100397929,1100401926,1100405912,1100409888,1100413853,1100417808,1100421753,1100425687,1100429611,1100433525,1100437429,1100441323,1100445207,1100449081,1100452945,1100456799,1100460644,1100464478,1100468303,1100472119,1100475924,1100479720,1100483507,1100487284,1100491052,1100494811,1100498560,1100502300,1100506030,1100509752,1100513464,1100517167,1100520862,1100524547,1100528223,1100531890,1100535549,1100539198,1100542839,1100546471,1100550095,1100553710,1100557316,1100560913,1100564502,1100568083,1100571655,1100575219,1100578774,1100582321,1100585859,1100589390,1100592912,1100596426,1100599932,1100603430,1100606919,1100610401,1100613875,1100617340,1100620798,1100624248,1100627690,1100631124,1100634551,1100637969,1100641380,1100644784,1100648179,1100651567,1100654948,1100658321,1100661686,1100665044,1100668395,1100671738,1100675074,1100678402,1100681723,1100685037,1100688344,1100691643,1100694936,1100698221,1100701499,1100704769,1100708033,1100711290,1100714540,1100717783,1100721019,1100724248,1100727470,1100730685,1100733893,1100737095,1100740290,1100743478,1100746659,1100749834,1100753002,1100756164,1100759319,1100762467,1100765609,1100768744,1100771873,1100774995,1100778111,1100781221,1100784324,1100787421,1100790511,1100793595,1100796673,1100799745,1100802810,1100805869,1100808922,1100811969,1100815010,1100818045,1100821073,1100824096,1100827112,1100830123,1100833127,1100836126,1100839118,1100842105,1100845086,1100848061,1100851030,1100853993,1100856951,1100859903);
+
+// Signed (int64)a*b/c (c>0), trunc toward zero like C99 division.
+int mulDiv32(int a, int b, int c) {
+    uint ua = a < 0 ? uint(-(a + 1)) + 1u : uint(a);
+    uint ub = b < 0 ? uint(-(b + 1)) + 1u : uint(b);
+    int q = mulDivU(ua, ub, c);
+    return ((a < 0) != (b < 0)) ? -q : q;
+}
+
+void runCostCase(int c) {
+    int qb = c * int(pc.inStride);
+    int ob = c * int(pc.outStride);
+    int qp = I(qb, 0);
+    int mvRange = I(qb, 1) << I(qb, 2); // analyse.c:148 PARAM_INTERLACED shift
+    int lambda = LAMBDA_TAB[qp];
+    int n = 2 * 4 * mvRange;
+    for (int i = 0; i <= n; i++) {
+        float logs = uintBitsToFloat(LOGS_BITS[i]); // :186-188, bit-exact table
+        int v = int(float(lambda) * logs + 0.5f);                            // :156 (int) cast truncates
+        buf1[ob + i] = uint(imin(v, 65535));
+    }
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 33; j++)
+            // analyse.c:160: ref[qp][i][j] = i ? MIN(lambda*bs_size_te(i,j),65535) : 0
+            buf1[ob + 513 + i * 33 + j] = uint(i == 0 ? 0 : imin(lambda * bsSizeTe(i, j), 65535));
+    for (int i = 0; i < 17; i++) // :172-173 cost_i4x4_mode
+        buf1[ob + 612 + i] = uint((3 * lambda * (i != 8 ? 1 : 0)) & 65535);
+}
+
+void runDecisionCase(int c) {
+    int ib = c * int(pc.inStride);
+    int ob = c * int(pc.outStride);
+    for (int i = 0; i < OUT_STRIDE; i++) buf1[ob + i] = 0u;
+    int qp = I(ib, IN_QP);
+    int flags = I(ib, IN_FLAGS);
+    int subpel = I(ib, IN_SUBPEL);
+    int slice = I(ib, IN_SLICE);
+    int effCqp = I(ib, IN_EFFCQP);
+    int neigh = I(ib, IN_NEIGH);
+    bool fastIntra = (flags & F_FAST_INTRA) != 0;
+    bool avoidTR = (flags & F_AVOID_TR) != 0;
+    bool lossless = (flags & F_LOSSLESS) != 0;
+    bool psy = (flags & F_BPSY) != 0;
+    bool psyRd = (flags & F_PSY_RD) != 0;
+    bool chromaMe = (flags & F_CHROMA_ME) != 0;
+
+    // mb_analyse_init_qp (analyse.c:255-292), lambda-relevant part
+    int lambda = LAMBDA_TAB[qp];
+    int lambda2 = LAMBDA2_TAB[qp];
+    int chromaOffIdx = imin(qp - effCqp + 12, 36);
+    int chromaOff = psy ? CHROMA_OFF_TAB[chromaOffIdx] : 256;
+    O(ob, O_LAMBDA, lambda); O(ob, O_LAMBDA2, lambda2); O(ob, O_CHROMA_OFF, chromaOff);
+
+    // mb_analyse_init (294-325): mbrd / early_terminate / PCM cost
+    int subme = subpel - (slice == SLICE_B ? 1 : 0);
+    int mbrd = (subme >= 6 ? 1 : 0) + (subme >= 8 ? 1 : 0) + (subpel >= 10 ? 1 : 0);
+    int early = subpel < 11 ? 1 : 0;
+    O(ob, O_MBRD, mbrd); O(ob, O_EARLY, early);
+    int satdPcm = pcmCost(lambda2, mbrd, flags);
+    O(ob, O_PCM, satdPcm);
+
+    // ---------- inter SATD selection (x264_macroblock_analyse P/B) ----------
+    int pType = P_L0, pPart = D_16x16, pCost = I(ib, IN_P_ME16);
+    int pCost8After = I(ib, IN_P_C8);
+    int pSub[4]; for (int i = 0; i < 4; i++) pSub[i] = D_L0_8x8;
+    int pEst16_1 = -1, pEst8_1 = -1, pEval16 = 0, pEval8 = 0;
+    if (slice == SLICE_P) {
+        bool psub16 = (flags & F_PSUB16) != 0;
+        bool psub8 = (flags & F_PSUB8) != 0;
+        if (psub16 && (early == 0 || I(ib, IN_P_C8) < I(ib, IN_P_ME16))) { // :3060-3061
+            pType = P_8x8; pPart = D_8x8; pCost = I(ib, IN_P_C8);
+            if (psub8) {
+                for (int i = 0; i < 4; i++) { // :3070-3090
+                    int thr8x4 = I(ib, IN_P_CMV4MID + i);
+                    int me8 = I(ib, IN_P_ME8C + i);
+                    if (early == 0 || I(ib, IN_P_C4x4 + i) < me8 + thr8x4) {
+                        int best8 = I(ib, IN_P_C4x4 + i);
+                        int sub = D_L0_4x4;
+                        if (I(ib, IN_P_C8x4 + i) < best8) { best8 = I(ib, IN_P_C8x4 + i); sub = D_L0_8x4; }
+                        if (I(ib, IN_P_C4x8 + i) < best8) { best8 = I(ib, IN_P_C4x8 + i); sub = D_L0_4x8; }
+                        pSub[i] = sub;
+                        pCost += best8 - me8;
+                    }
+                }
+                pCost8After = pCost;
+            }
+        }
+        int thr16x8 = I(ib, IN_P_ME8CMV + 1) + I(ib, IN_P_ME8CMV + 2); // :3096
+        if (psub16 && (early == 0 || pCost8After < I(ib, IN_P_ME16) + thr16x8)) { // :3097-3098
+            int avg = (I(ib, IN_P_ME8CMV + 2) + I(ib, IN_P_ME8REF + 2) + I(ib, IN_P_ME8CMV + 3) + I(ib, IN_P_ME8REF + 3) + 1) >> 1; // :3100-3101
+            pEst16_1 = I(ib, IN_P_SATD8 + 2) + I(ib, IN_P_SATD8 + 3) + avg; // :3102
+            pEval16 = 1;
+            if (I(ib, IN_P_C16x8) < pCost) { pCost = I(ib, IN_P_C16x8); pType = P_L0; pPart = D_16x8; } // :3105 COPY3
+            int avg2 = (I(ib, IN_P_ME8CMV + 1) + I(ib, IN_P_ME8REF + 1) + I(ib, IN_P_ME8CMV + 3) + I(ib, IN_P_ME8REF + 3) + 1) >> 1; // :3107-3108
+            pEst8_1 = I(ib, IN_P_SATD8 + 1) + I(ib, IN_P_SATD8 + 3) + avg2; // :3109
+            pEval8 = 1;
+            if (I(ib, IN_P_C8x16) < pCost) { pCost = I(ib, IN_P_C8x16); pType = P_L0; pPart = D_8x16; } // :3112
+        }
+    }
+    O(ob, O_PT, pType); O(ob, O_PPART, pPart); O(ob, O_PCOST, pCost); O(ob, O_PC8AFTER, pCost8After);
+    for (int i = 0; i < 4; i++) O(ob, O_PSUB + i, pSub[i]);
+    O(ob, O_PEST16_1, pEst16_1); O(ob, O_PEST8_1, pEst8_1); O(ob, O_PEVAL16, pEval16); O(ob, O_PEVAL8, pEval8);
+
+    int bType = B_L0_L0, bPart = D_16x16, bCost = I(ib, IN_B_L0);
+    int bEst16 = 0, bEst8 = 0, bEst16_0 = -1, bEst16_1 = -1, bEst8_0 = -1, bEst8_1 = -1;
+    int bTry16 = 0, bEval16 = 0, bEval8 = 0;
+    int bPart16[2]; bPart16[0] = D_L0_8x8; bPart16[1] = D_L0_8x8;
+    int bPart8[2]; bPart8[0] = D_L0_8x8; bPart8[1] = D_L0_8x8;
+    if (slice == SLICE_B) {
+        if (I(ib, IN_B_L1) < bCost) { bCost = I(ib, IN_B_L1); bType = B_L1_L1; }      // :3400
+        if (I(ib, IN_B_BI) < bCost) { bCost = I(ib, IN_B_BI); bType = B_BI_BI; }       // :3401
+        if (I(ib, IN_B_DIR) < bCost) { bCost = I(ib, IN_B_DIR); bType = B_DIRECT; }    // :3402
+        if ((flags & F_BSUB16) != 0) {
+            if (I(ib, IN_B_C8BI) < bCost) { bCost = I(ib, IN_B_C8BI); bType = B_8x8; bPart = D_8x8; } // :3425
+            int est16arr[2]; int est8arr[2];
+            for (int i = 0; i < 2; i++) { // :3430-3461
+                int l0s = I(ib, IN_B_SATD8 + 0 * 4 + i * 2) + I(ib, IN_B_SATD8 + 0 * 4 + i * 2 + 1);
+                int l1s = I(ib, IN_B_SATD8 + 1 * 4 + i * 2) + I(ib, IN_B_SATD8 + 1 * 4 + i * 2 + 1);
+                int bis = I(ib, IN_B_SATD8 + 2 * 4 + i * 2) + I(ib, IN_B_SATD8 + 2 * 4 + i * 2 + 1);
+                int aL0 = (I(ib, IN_B_L0CMV + i * 2) + I(ib, IN_B_L0REF + i * 2) + I(ib, IN_B_L0CMV + i * 2 + 1) + I(ib, IN_B_L0REF + i * 2 + 1) + 1) >> 1;
+                int aL1 = (I(ib, IN_B_L1CMV + i * 2) + I(ib, IN_B_L1REF + i * 2) + I(ib, IN_B_L1CMV + i * 2 + 1) + I(ib, IN_B_L1REF + i * 2 + 1) + 1) >> 1;
+                int best = COST_MAX; int part = D_L0_8x8;
+                if (l0s + aL0 < best) { best = l0s + aL0; part = D_L0_8x8; }
+                if (l1s + aL1 < best) { best = l1s + aL1; part = D_L1_8x8; }
+                if (bis + aL0 + aL1 < best) { best = bis + aL0 + aL1; part = D_BI_8x8; }
+                est16arr[i] = best; bPart16[i] = part;
+                int l0s8 = I(ib, IN_B_SATD8 + 0 * 4 + i) + I(ib, IN_B_SATD8 + 0 * 4 + i + 2);
+                int l1s8 = I(ib, IN_B_SATD8 + 1 * 4 + i) + I(ib, IN_B_SATD8 + 1 * 4 + i + 2);
+                int bis8 = I(ib, IN_B_SATD8 + 2 * 4 + i) + I(ib, IN_B_SATD8 + 2 * 4 + i + 2);
+                int aL0b = (I(ib, IN_B_L0CMV + i) + I(ib, IN_B_L0REF + i) + I(ib, IN_B_L0CMV + i + 2) + I(ib, IN_B_L0REF + i + 2) + 1) >> 1;
+                int aL1b = (I(ib, IN_B_L1CMV + i) + I(ib, IN_B_L1REF + i) + I(ib, IN_B_L1CMV + i + 2) + I(ib, IN_B_L1REF + i + 2) + 1) >> 1;
+                int best8 = COST_MAX; int part8 = D_L0_8x8;
+                if (l0s8 + aL0b < best8) { best8 = l0s8 + aL0b; part8 = D_L0_8x8; }
+                if (l1s8 + aL1b < best8) { best8 = l1s8 + aL1b; part8 = D_L1_8x8; }
+                if (bis8 + aL0b + aL1b < best8) { best8 = bis8 + aL0b + aL1b; part8 = D_BI_8x8; }
+                est8arr[i] = best8; bPart8[i] = part8;
+            }
+            int mbt16 = B_L0_L0 + (bPart16[0] >> 2) * 3 + (bPart16[1] >> 2); // :3462
+            est16arr[1] += lambda * mbB16x8Cost(mbt16);                      // :3463
+            bEst16 = est16arr[0] + est16arr[1];                              // :3464
+            int mbt8 = B_L0_L0 + (bPart8[0] >> 2) * 3 + (bPart8[1] >> 2);    // :3465
+            est8arr[1] += lambda * mbB16x8Cost(mbt8);                        // :3466
+            bEst8 = est8arr[0] + est8arr[1];                                 // :3467
+            bEst16_0 = est16arr[0]; bEst16_1 = est16arr[1]; bEst8_0 = est8arr[0]; bEst8_1 = est8arr[1];
+            bTry16 = bEst16 < bEst8 ? 1 : 0;                                 // :3470
+            if (bTry16 == 1 && (early == 0 || bEst16 < bCost)) {             // :3471
+                bEval16 = 1;
+                if (I(ib, IN_B_C16x8BI) < bCost) { bCost = I(ib, IN_B_C16x8BI); bType = I(ib, IN_B_T16x8); bPart = D_16x8; } // :3474
+            }
+            if (early == 0 || bEst8 < bCost) {                               // :3476 (bCost may be updated above)
+                bEval8 = 1;
+                if (I(ib, IN_B_C8x16BI) < bCost) { bCost = I(ib, IN_B_C8x16BI); bType = I(ib, IN_B_T8x16); bPart = D_8x16; } // :3479
+            }
+            if (bTry16 == 0 && (early == 0 || bEst16 < bCost)) {             // :3481
+                bEval16 = 1;
+                if (I(ib, IN_B_C16x8BI) < bCost) { bCost = I(ib, IN_B_C16x8BI); bType = I(ib, IN_B_T16x8); bPart = D_16x8; } // :3484
+            }
+        }
+    }
+    O(ob, O_BT, bType); O(ob, O_BPART, bPart); O(ob, O_BCOST, bCost);
+    O(ob, O_BEST16_0, bEst16_0); O(ob, O_BEST16_1, bEst16_1); O(ob, O_BEST8_0, bEst8_0); O(ob, O_BEST8_1, bEst8_1);
+    O(ob, O_BTRY16, bTry16); O(ob, O_BEVAL16, bEval16); O(ob, O_BEVAL8, bEval8);
+    O(ob, O_BPART16, bPart16[0]); O(ob, O_BPART16 + 1, bPart16[1]);
+    O(ob, O_BPART8, bPart8[0]); O(ob, O_BPART8 + 1, bPart8[1]);
+
+    // ---------- chroma (mb_analyse_intra_chroma, :586-665, 4:2:0 subset) ----------
+    int satdChroma = COST_MAX, predChroma = 0;
+    int dirCh[7]; for (int i = 0; i < 7; i++) dirCh[i] = -1;
+    {
+        int row = availIdx(neigh);
+        int m3 = availMode(1, 0, row, 3);
+        bool x3path = (m3 >= 0 && !lossless); // :619 (x3 SATD inputs supplied)
+        for (int p = 0; p < 5; p++) {
+            int m = availMode(1, 0, row, p);
+            if (m < 0) break;
+            int s;
+            if (x3path) s = I(ib, IN_U + m) + I(ib, IN_V + m) + lambda * ueSize(m);              // :632
+            else s = I(ib, IN_U + m) + I(ib, IN_V + m) + lambda * ueSize(fixChroma(m));          // :655-657
+            dirCh[m] = s;
+            if (s < satdChroma) { satdChroma = s; predChroma = m; }                              // :635 COPY2
+        }
+    }
+    O(ob, O_SCH, satdChroma); O(ob, O_PCH, predChroma);
+    for (int i = 0; i < 7; i++) O(ob, O_DCH + i, dirCh[i]);
+
+    // effective inter cost handed to mb_analyse_intra (:3185-3198, :3595-3608)
+    int interSatd = (slice == SLICE_P) ? pCost : (slice == SLICE_B) ? bCost : COST_MAX;
+    int effInter = interSatd;
+    if (slice != SLICE_I && chromaMe) effInter = interSatd - satdChroma;
+
+    // ---------- I16x16 (mb_analyse_intra :690-742, generic/x3 paths) ----------
+    int satd16 = COST_MAX, pred16 = -1;
+    int dir16[4]; for (int i = 0; i < 4; i++) dir16[i] = -1;
+    int early16 = 0;
+    if ((flags & F_AVCINTRA) == 0) {
+        const int lut[11] = int[11](2,2,2,3,3,4,4,4,4,4,4); // :695
+        int spc = imin(subpel, 10); if (spc < 0) spc = 0;
+        int thr16 = fastIntra ? (lut[spc] * effInter) >> 1 : COST_MAX; // :696
+        int row = availIdx(neigh);
+        int m3 = availMode(0, 0, row, 3);
+        if (!lossless && m3 >= 0) { // :698 x3 path (raw SATDs supplied)
+            for (int m = 0; m < 3; m++) {
+                dir16[m] = I(ib, IN_S16 + m) + lambda * ueSize(m); // :701-703
+                if (dir16[m] < satd16) { satd16 = dir16[m]; pred16 = m; } // :704-706
+            }
+            if (satd16 <= thr16) { // :709
+                dir16[3] = I(ib, IN_S16 + 3) + lambda * ueSize(3); // :712-713
+                if (dir16[3] < satd16) { satd16 = dir16[3]; pred16 = 3; } // :714
+            }
+        } else { // :717-734
+            for (int p = 0; p < 5; p++) {
+                int m = availMode(0, 0, row, p);
+                if (m < 0) break;
+                int s = I(ib, IN_S16 + m) + lambda * ueSize(fix16(m)); // :729-730
+                if (s < satd16) { satd16 = s; pred16 = m; }          // :731
+                dir16[m] = s;                                        // :732
+            }
+        }
+        if (slice == SLICE_B) satd16 += lambda * mbBCost(I_16x16);   // :736-738
+        if (satd16 > thr16) early16 = 1;                             // :740-741 (return)
+    }
+    O(ob, O_EARLY16, early16);
+
+    // ---------- I8x8 aggregation (:746-862, generic path) ----------
+    int satd8 = COST_MAX;
+    int pred8[4]; for (int i = 0; i < 4; i++) pred8[i] = -1;
+    int dir8[4][16]; for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) dir8[a][b] = -1;
+    int i8CostVar = COST_MAX, i8Done = 0, early8 = 0;
+    if (early16 == 0 && (flags & F_I8) != 0) {
+        const int div8[3] = int[3](1024, 512, 341);            // :854
+        const int thr8lut[11] = int[11](4,4,4,5,5,5,6,6,6,6,6); // :859
+        int iCost = lambda * 4;                                // :753
+        if (slice == SLICE_B) iCost += lambda * mbBCost(I_8x8); // :756-757
+        int thr8 = (mbrd != 0) ? COST_MAX : imin(effInter, satd16); // :750
+        int idx = 0;
+        for (;; idx++) {
+            int neigh8 = I(ib, IN_NEIGH8 + idx);
+            int ipred = I(ib, IN_PRED8 + idx);
+            int tbl = (avoidTR && ((idx & 1) != 0)) ? 1 : 0;   // :544-549
+            int row = availIdx(neigh8);
+            int listLen5 = availMode(2, tbl, row, 5);
+            int best = COST_MAX, pmode = -1;
+            if (!lossless && listLen5 >= 0) { // :784 generic x3-first3 path
+                int adj[3];
+                for (int m = 0; m < 3; m++) adj[m] = I(ib, IN_S8 + idx * 12 + m);
+                if (ipred < 3) adj[ipred] -= 3 * lambda;       // :789-790
+                for (int m = 2; m >= 0; m--) {                 // :791-796 reverse order
+                    dir8[idx][m] = adj[m] + 4 * lambda;
+                    if (adj[m] < best) { best = adj[m]; pmode = m; }
+                }
+                for (int p = 0; p < 10; p++) {                 // remaining modes (shortcut omitted, README)
+                    int m = availMode(2, tbl, row, p);
+                    if (m < 0) break;
+                    if (m < 3) continue;
+                    if (!(best >= 0 || mbrd >= 2)) break;      // :806 loop guard
+                    int s = I(ib, IN_S8 + idx * 12 + m);
+                    if (ipred == fix4(m)) s -= 3 * lambda;     // :817-818
+                    if (s < best) { best = s; pmode = m; }     // :820
+                    dir8[idx][m] = s + 4 * lambda;             // :821
+                }
+            } else {
+                for (int p = 0; p < 10; p++) {
+                    int m = availMode(2, tbl, row, p);
+                    if (m < 0) break;
+                    int s = I(ib, IN_S8 + idx * 12 + m);
+                    if (ipred == fix4(m)) s -= 3 * lambda;     // :817-818
+                    if (s < best) { best = s; pmode = m; }     // :820
+                    dir8[idx][m] = s + 4 * lambda;             // :821
+                }
+            }
+            pred8[idx] = pmode;
+            iCost += best + 3 * lambda;                        // :823
+            if (idx == 3 || iCost > thr8) break;               // :825
+        }
+        i8CostVar = iCost;
+        if (idx == 3) { satd8 = iCost; i8Done = 1; }           // :837-839
+        else { satd8 = COST_MAX; i8CostVar = (iCost * div8[idx]) >> 8; } // :852-857
+        int spc = imin(subpel, 10); if (spc < 0) spc = 0;
+        if (early == 1 && imin(i8CostVar, satd16) > (effInter * thr8lut[spc]) >> 2) early8 = 1; // :860-861
+    }
+    O(ob, O_I8COST, i8CostVar); O(ob, O_I8DONE, i8Done); O(ob, O_EARLY8, early8);
+    O(ob, O_S8, satd8);
+    for (int i = 0; i < 4; i++) { O(ob, O_P8 + i, pred8[i]); for (int m = 0; m < 16; m++) O(ob, O_D8 + i * 16 + m, dir8[i][m]); }
+
+    // ---------- I4x4 aggregation (:865-979, generic path) ----------
+    int satd4 = COST_MAX;
+    int pred4[16]; for (int i = 0; i < 16; i++) pred4[i] = -1;
+    int dir4[16][12]; for (int a = 0; a < 16; a++) for (int b = 0; b < 12; b++) dir4[a][b] = -1;
+    int i4Done = 0;
+    if (early16 == 0 && early8 == 0 && (flags & F_I4) != 0) {
+        int iCost = lambda * (24 + 16);                        // :867
+        int thr4 = (early == 1) ? imin3(effInter, satd16, satd8) : COST_MAX; // :868
+        if (early == 1 && mbrd != 0) thr4 = thr4 * (10 - (fastIntra ? 1 : 0)) / 8; // :871-872
+        if (slice == SLICE_B) iCost += lambda * mbBCost(I_4x4); // :874-875
+        int idx = 0;
+        for (;; idx++) {
+            int neigh4 = I(ib, IN_NEIGH4 + idx);
+            int ipred = I(ib, IN_PRED4 + idx);
+            int tbl = (avoidTR && ((idx & 5) == 5)) ? 1 : 0;   // :552-558
+            int row = availIdx(neigh4);
+            int listLen5 = availMode(3, tbl, row, 5);
+            int best = COST_MAX, pmode = -1;
+            if (!lossless && listLen5 >= 0) { // :903 generic path
+                int adj[3];
+                for (int m = 0; m < 3; m++) adj[m] = I(ib, IN_S4 + idx * 12 + m);
+                if (ipred < 3) adj[ipred] -= 3 * lambda;       // :908-909
+                best = adj[2]; pmode = 2;                      // :910
+                if (adj[1] < best) { best = adj[1]; pmode = 1; } // :911
+                if (adj[0] < best) { best = adj[0]; pmode = 0; } // :912
+                for (int m = 0; m < 3; m++) dir4[idx][m] = adj[m];
+                if (best > 0) {                                // :922
+                    for (int p = 0; p < 10; p++) {
+                        int m = availMode(3, tbl, row, p);
+                        if (m < 0) break;
+                        if (m < 3) continue;
+                        int s = I(ib, IN_S4 + idx * 12 + m);
+                        if (ipred == fix4(m)) {                // :935-943
+                            s -= lambda * 3;
+                            if (s <= 0) { best = s; pmode = m; dir4[idx][m] = s; break; }
+                        }
+                        if (s < best) { best = s; pmode = m; } // :946
+                        dir4[idx][m] = s;
+                    }
+                }
+            } else {
+                for (int p = 0; p < 10; p++) {
+                    int m = availMode(3, tbl, row, p);
+                    if (m < 0) break;
+                    int s = I(ib, IN_S4 + idx * 12 + m);
+                    if (best > 0 || p == 0) { /* loop equivalent to C for-list; break rule below */ }
+                    if (ipred == fix4(m)) {
+                        s -= lambda * 3;
+                        if (s <= 0) { best = s; pmode = m; dir4[idx][m] = s; break; }
+                    }
+                    if (s < best) { best = s; pmode = m; }
+                    dir4[idx][m] = s;
+                    // C else-branch still runs the *predict_mode loop when i_best<=0
+                    // is only possible inside the lossless=listLen5<0 arm after x3;
+                    // here (lossless or short list) C runs: if(i_best>0){loop}
+                    // following the x3 block. Short-list falls into that same
+                    // guard with i_best==COST_MAX>0 initialised from x3 only when
+                    // x3 ran; when x3 did not run i_best stays COST_MAX>0 -> loop runs.
+                    // Our forward loop therefore matches; see README.
+                }
+            }
+            pred4[idx] = pmode;
+            iCost += best + 3 * lambda;                        // :950
+            if (iCost > thr4 || idx == 15) break;              // :951
+        }
+        if (idx == 15) { satd4 = iCost; i4Done = 1; }          // :962-964
+    }
+    O(ob, O_I4DONE, i4Done); O(ob, O_S4, satd4);
+    for (int i = 0; i < 16; i++) { O(ob, O_P4 + i, pred4[i]); for (int m = 0; m < 12; m++) O(ob, O_D4 + i * 12 + m, dir4[i][m]); }
+    O(ob, O_S16, satd16); O(ob, O_P16, pred16);
+    for (int i = 0; i < 4; i++) O(ob, O_D16 + i, dir16[i]);
+
+    // chroma added to intra luma costs when b_chroma_me (:3193-3195/:3603-3605)
+    int s16f = satd16, s8f = satd8, s4f = satd4;
+    if (slice != SLICE_I && chromaMe) { s16f += satdChroma; s8f += satdChroma; s4f += satdChroma; }
+
+    // ---------- RD gating + selection ----------
+    int preType, prePart, preCost;
+    int finCost, finType, finPart;
+    int trApplied = 0, trSatd = interSatd, trCost = 0;
+    int bskip = ((flags & F_DIRECT_AVAIL) != 0 && I(ib, IN_BSKIP_SSD) <= ((6 * lambda2 + 128) >> 8)) ? 1 : 0; // :3350 predicate
+    O(ob, O_BSKIP, bskip);
+
+    if (slice == SLICE_P) {
+        // mb_analyse_p_rd (:2547-2620) over supplied rd_* candidates
+        int intraMin = imin3(s16f, s8f, s4f);                  // :3201-3203
+        int satdParam = imin(interSatd, intraMin);             // :3207 argument
+        int thr = (early == 1) ? satdParam * 5 / 4 + 1 : COST_MAX; // :2549
+        O(ob, O_PRDTHR, thr);
+        int rd16 = I(ib, IN_PRD16EX);                          // :2552
+        if (rd16 == COST_MAX && (early == 0 || I(ib, IN_P_ME16) <= satdParam * 3 / 2)) rd16 = I(ib, IN_PRD16);
+        int rd16x8 = (I(ib, IN_P_C16x8) < thr) ? I(ib, IN_PRD16x8) : COST_MAX;  // :2559-2566
+        int rd8x16 = (I(ib, IN_P_C8x16) < thr) ? I(ib, IN_PRD8x16) : COST_MAX;  // :2568-2575
+        int rd8x8 = (pCost8After < thr) ? I(ib, IN_PRD8x8) : COST_MAX;          // :2577-2619
+        O(ob, O_PRD16, rd16); O(ob, O_PRD16x8, rd16x8); O(ob, O_PRD8x16, rd8x16); O(ob, O_PRD8x8, rd8x8);
+        int subRdType[4]; for (int i = 0; i < 4; i++) subRdType[i] = pSub[i];
+        int subBc[4]; for (int i = 0; i < 4; i++) subBc[i] = -1;
+        int subCh[4]; for (int i = 0; i < 4; i++) subCh[i] = 0;
+        if (pCost8After < thr && (flags & F_PSUB8) != 0) {
+            for (int i = 0; i < 4; i++) { // :2589-2611
+                int costs[4];
+                costs[0] = I(ib, IN_P_C4x4 + i); costs[1] = I(ib, IN_P_C8x4 + i);
+                costs[2] = I(ib, IN_P_C4x8 + i); costs[3] = I(ib, IN_P_ME8C + i);
+                int subThr = (early == 1) ? imin4(costs[0], costs[1], costs[2], costs[3]) * 5 / 4 : COST_MAX; // :2592
+                int btype = D_L0_8x8; int bcost = -1; bool have = false;
+                for (int subtype = D_L0_4x4; subtype <= D_L0_8x8; subtype++) { // :2595-2606
+                    if (costs[subtype] > subThr) continue;
+                    if (subtype == btype) continue;
+                    int cst = I(ib, IN_SUBRD + i * 4 + subtype);
+                    if (!have || cst < bcost) { bcost = cst; btype = subtype; have = true; }
+                }
+                subRdType[i] = btype; subBc[i] = bcost;
+                subCh[i] = (pSub[i] != btype) ? 1 : 0;         // :2607
+            }
+        }
+        for (int i = 0; i < 4; i++) { O(ob, O_PSUBRD + i, subRdType[i]); O(ob, O_PSUBBC + i, subBc[i]); O(ob, O_PSUBCH + i, subCh[i]); }
+
+        if (mbrd != 0) { // :3208-3213 selection
+            preType = P_L0; prePart = D_16x16; preCost = rd16;
+            if (rd16x8 < preCost) { preCost = rd16x8; prePart = D_16x8; }
+            if (rd8x16 < preCost) { preCost = rd8x16; prePart = D_8x16; }
+            if (rd8x8 < preCost) { preCost = rd8x8; prePart = D_8x8; preType = P_8x8; }
+        } else { preType = pType; prePart = pPart; preCost = pCost; }
+    } else if (slice == SLICE_B) {
+        // mb_analyse_b_rd (:2622-2690)
+        int thr = (early == 1) ? interSatd * (17 + (psyRd ? 1 : 0)) / 16 + 1 : COST_MAX; // :2624
+        O(ob, O_BRDTHR, thr);
+        int exD = I(ib, IN_BRD_EX + 0), ex0 = I(ib, IN_BRD_EX + 1), ex1 = I(ib, IN_BRD_EX + 2);
+        int exBI = I(ib, IN_BRD_EX + 3), ex8 = I(ib, IN_BRD_EX + 4), ex16 = I(ib, IN_BRD_EX + 5), ex8x16 = I(ib, IN_BRD_EX + 6);
+        int oD = exD; if ((flags & F_DIRECT_AVAIL) != 0 && exD == COST_MAX) oD = I(ib, IN_BRD_DIR); // :2626-2634
+        int o0 = ex0; if (I(ib, IN_B_L0) < thr && ex0 == COST_MAX) o0 = I(ib, IN_BRD_L0);            // :2640
+        int o1 = ex1; if (I(ib, IN_B_L1) < thr && ex1 == COST_MAX) o1 = I(ib, IN_BRD_L1);            // :2648
+        int oBI = exBI; if (I(ib, IN_B_BI) < thr && exBI == COST_MAX) oBI = I(ib, IN_BRD_BI);        // :2656
+        int o8 = ex8; if (I(ib, IN_B_C8BI) < thr && ex8 == COST_MAX) o8 = I(ib, IN_BRD_8BI);         // :2664
+        int o16 = ex16; if (I(ib, IN_B_C16x8BI) < thr && ex16 == COST_MAX) o16 = I(ib, IN_BRD_16BI); // :2674
+        int o8x16 = ex8x16; if (I(ib, IN_B_C8x16BI) < thr && ex8x16 == COST_MAX) o8x16 = I(ib, IN_BRD_8x16BI); // :2682
+        O(ob, O_BRD + 0, oD); O(ob, O_BRD + 1, o0); O(ob, O_BRD + 2, o1); O(ob, O_BRD + 3, oBI);
+        O(ob, O_BRD + 4, o8); O(ob, O_BRD + 5, o16); O(ob, O_BRD + 6, o8x16);
+        if (mbrd != 0) { // :3576-3585 selection
+            preType = B_SKIP; prePart = D_16x16; preCost = I(ib, IN_BSKIP_SSD);
+            if (o0 < preCost) { preCost = o0; preType = B_L0_L0; }
+            if (o1 < preCost) { preCost = o1; preType = B_L1_L1; }
+            if (oBI < preCost) { preCost = oBI; preType = B_BI_BI; }
+            if (oD < preCost) { preCost = oD; preType = B_DIRECT; }
+            if (o16 < preCost) { preCost = o16; preType = I(ib, IN_B_T16x8); prePart = D_16x8; }
+            if (o8x16 < preCost) { preCost = o8x16; preType = I(ib, IN_B_T8x16); prePart = D_8x16; }
+            if (o8 < preCost) { preCost = o8; preType = B_8x8; prePart = D_8x8; }
+        } else { preType = bType; prePart = bPart; preCost = bCost; }
+    } else {
+        preType = I_16x16; prePart = D_16x16; preCost = satd16; // :2943-2944
+        if (satd4 < preCost) { preCost = satd4; preType = I_4x4; } // :2945
+        if (satd8 < preCost) { preCost = satd8; preType = I_8x8; } // :2946
+    }
+    O(ob, O_PRE_TYPE, preType); O(ob, O_PRE_PART, prePart); O(ob, O_PRE_COST, preCost);
+
+    // mb_analyse_transform_rd arithmetic (:2789-2799), P/B only
+    finCost = preCost; finType = preType; finPart = prePart;
+    if (slice != SLICE_I && (flags & F_TRANSFORM_RD) != 0 && finCost < COST_MAX) {
+        int rd8 = I(ib, IN_TRD8);
+        if (finCost >= rd8) { // :2789
+            trApplied = 1;
+            if (finCost > 0) trSatd = mulDiv32(interSatd, rd8, finCost); // :2792 (int64)(satd)*rd8/rd
+            finCost = rd8;
+        }
+    }
+    O(ob, O_TR_APPLIED, trApplied); O(ob, O_TR_SATD, trSatd); O(ob, O_TR_COST, finCost);
+
+    // final intra compare (:3221-3224 / :3616-3619 / I-slice :2945-2948)
+    if (slice == SLICE_I) {
+        finCost = preCost; finType = preType; finPart = prePart;
+        if (satdPcm < finCost) finType = I_PCM;
+    } else {
+        if (s16f < finCost) { finCost = s16f; finType = I_16x16; }
+        if (s8f < finCost) { finCost = s8f; finType = I_8x8; }
+        if (s4f < finCost) { finCost = s4f; finType = I_4x4; }
+        if (satdPcm < finCost) { finCost = satdPcm; finType = I_PCM; }
+    }
+    O(ob, O_FIN_TYPE, finType); O(ob, O_FIN_PART, finPart); O(ob, O_FIN_COST, finCost);
+    // final intra costs after optional chroma add (for driver visibility, stored in O_S16/O_S8/O_S4 slots? no:
+    // those hold luma stage values; chroma-added finals are recomputed by driver from O_SCH. fin* above uses them.)
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.nCases) return;
+    if (pc.task == 0) runCostCase(int(idx)); else runDecisionCase(int(idx));
+}
