@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Translated from common/mvpred.c (x264 snapshot in x264-vulkan/), B-slice
+// paths, plus the dist_scale_factor / map_col_to_list0 helpers from
+// common/macroblock.c that temporal direct consumes.
+// Copyright (C) 2003-2024 x264 project.
+//
+// Layout: binding 0 = input words (INW per case), binding 1 = output words
+// (OUTW per case), one invocation per case. See README.md for the word maps.
+// Colocated gathers (which 4x4/8x8 slot a partition reads) are fixture
+// setup, exactly as in the existing mv_predict.comp slot model; every
+// decision/arithmetic step after the gather is ported from mvpred.c.
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer InBuf { uint inp[]; };
+layout(set = 0, binding = 1) buffer OutBuf { uint outp[]; };
+layout(push_constant) uniform Push { uint count; uint inW; uint outW; } pc;
+
+// mvpred.c partition enum (common/macroblock.h): D_8x8=13 D_16x16=16.
+const int D_8x8 = 13;
+const int D_16x8 = 14;
+const int D_8x16 = 15;
+const int D_16x16 = 16;
+// mb types (macroblock.h): intra are I_4x4=0 I_8x8=1 I_16x16=2 I_PCM=3.
+bool isIntra(int t) { return t == 0 || t == 1 || t == 2 || t == 3; }
+
+int trunc16(int v) { v &= 0xffff; return v >= 32768 ? v - 65536 : v; }
+int clip3i(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+// x264_median_mv (common/base.h): componentwise median via the same
+// a+b+c-min-max identity used by mv_predict_math.glsl.
+ivec2 medianMv(ivec2 a, ivec2 b, ivec2 c) {
+    return a + b + c - min(a, min(b, c)) - max(a, max(b, c));
+}
+
+int I(uint base, uint off) { return int(inp[base + off]); }
+void put(uint base, uint off, int v) { outp[base + off] = uint(v); }
+
+// --- x264_mb_predict_mv (mvpred.c:30-127), MBAFF topright included -------
+ivec2 predictMvGeneral(uint b, int sliceMbaff, int mbInterlaced, int partCur,
+                       int idx, int iWidth, int iRefCur,
+                       int refA, int refB, int refC, int refTL,
+                       ivec2 mvA, ivec2 mvB, ivec2 mvC, ivec2 mvTL,
+                       int cornerRef, int leftField,
+                       int trRef0, int trRef1, int trRef2,
+                       ivec2 trMv0, ivec2 trMv1, ivec2 trMv2) {
+    int refc = refC; ivec2 mvc = mvC;
+    if (((idx & 3) >= 2 + (iWidth & 1)) || refc == -2) {
+        refc = refTL; mvc = mvTL;
+        if (sliceMbaff != 0 && cornerRef != -2 && leftField != mbInterlaced) {
+            if (idx == 2) { mvc = trMv0; refc = trRef0; }
+            else if (idx == 8) { mvc = trMv1; refc = trRef1; }
+            else if (idx == 10) { mvc = trMv2; refc = trRef2; }
+        }
+    }
+    if (partCur == D_16x8) {
+        if (idx == 0) { if (refB == iRefCur) return mvB; }
+        else { if (refA == iRefCur) return mvA; }
+    } else if (partCur == D_8x16) {
+        if (idx == 0) { if (refA == iRefCur) return mvA; }
+        else { if (refc == iRefCur) return mvc; }
+    }
+    int cnt = int(refA == iRefCur) + int(refB == iRefCur) + int(refc == iRefCur);
+    if (cnt > 1) return medianMv(mvA, mvB, mvc);
+    if (cnt == 1) {
+        if (refA == iRefCur) return mvA;
+        if (refB == iRefCur) return mvB;
+        return mvc;
+    }
+    if (refB == -2 && refc == -2 && refA != -2) return mvA;
+    return medianMv(mvA, mvB, mvc);
+}
+
+// --- x264_mb_predict_mv_16x16 (mvpred.c:129-163) --------------------------
+ivec2 predictMv16(int iRef, int refA, int refB, int refC, int refTL,
+                  ivec2 mvA, ivec2 mvB, ivec2 mvC, ivec2 mvTL) {
+    int refc = refC; ivec2 mvc = mvC;
+    if (refc == -2) { refc = refTL; mvc = mvTL; }
+    int cnt = int(refA == iRef) + int(refB == iRef) + int(refc == iRef);
+    if (cnt > 1) return medianMv(mvA, mvB, mvc);
+    if (cnt == 1) {
+        if (refA == iRef) return mvA;
+        if (refB == iRef) return mvB;
+        return mvc;
+    }
+    if (refB == -2 && refc == -2 && refA != -2) return mvA;
+    return medianMv(mvA, mvB, mvc);
+}
+
+// Interlaced colocated derivation shared by temporal & spatial direct
+// (mvpred.c:195-229 and 343-372). Fills typeCol/partition handling and the
+// effective partition; temporal also needs preshift/postshift/offset/yshift.
+struct ColCtx {
+    int type0, type1, part0, part1, partEff;
+    int preshift, postshift, offset, yshift;
+};
+ColCtx deriveCol(int useInterlacedBranch /*PARAM_INTERLACED or b_interlaced*/,
+                 int mbInterlaced, int mbX, int mbY, int mbStride, int mbXy,
+                 int colField, int typeRow0, int typeRow1, int partRow0, int partRow1,
+                 int fdecPoc, int fdecDelta0, int fdecDelta1,
+                 int colPoc, int colDelta0, int colDelta1,
+                 bool temporal) {
+    ColCtx c;
+    c.type0 = typeRow0; c.type1 = typeRow0;
+    c.part0 = partRow0; c.part1 = partRow0;
+    c.preshift = mbInterlaced; c.postshift = mbInterlaced;
+    c.offset = 1; c.yshift = 1;
+    c.partEff = partRow0;
+    if (useInterlacedBranch != 0 && colField != mbInterlaced) {
+        if (mbInterlaced != 0) {
+            c.type0 = typeRow0; c.type1 = typeRow1;
+            c.part0 = partRow0; c.part1 = partRow1;
+            if (temporal) { c.preshift = 0; c.yshift = 0; }
+            if ((isIntra(c.type0) || c.part0 == D_16x16) &&
+                (isIntra(c.type1) || c.part1 == D_16x16) && c.part0 != D_8x8)
+                c.partEff = D_16x8;
+            else
+                c.partEff = D_8x8;
+        } else {
+            int curPoc = fdecPoc + ((mbInterlaced & mbY & 1) == 0 ? fdecDelta0 : fdecDelta1);
+            int p0 = abs(colPoc + colDelta0 - curPoc);
+            int p1 = abs(colPoc + colDelta1 - curPoc);
+            int colParity = p0 >= p1 ? 1 : 0;
+            // Fixtures use even mb_y, so mb_xy is the top row of the field
+            // pair and mb_xy+stride the bottom row; the parity-selected
+            // row is one of those two (see README for the odd-mb_y note).
+            c.type0 = c.type1 = colParity != 0 ? typeRow1 : typeRow0;
+            c.part0 = c.part1 = colParity != 0 ? partRow1 : partRow0;
+            if (temporal) { c.preshift = 1; c.yshift = 2; }
+            c.partEff = c.part0;
+        }
+        if (temporal) c.offset = 0;
+    }
+    return c;
+}
+
+void main() {
+    uint f = gl_GlobalInvocationID.x;
+    if (f >= pc.count) return;
+    uint b = f * pc.inW;
+    uint o = f * pc.outW;
+
+    int sliceMbaff = I(b, 1), mbInter = I(b, 2), paramInter = I(b, 3);
+    int threadsGt1 = I(b, 4), mvMaxY = I(b, 5);
+    int mbX = I(b, 6), mbY = I(b, 7), mbStride = I(b, 8), mbXy = I(b, 9);
+    int fdecD0 = I(b, 10), fdecD1 = I(b, 11), fdecPoc = I(b, 12);
+    int colPoc = I(b, 13), colD0 = I(b, 14), colD1 = I(b, 15), colField = I(b, 16);
+    int colType0 = I(b, 17), colType1 = I(b, 18), colPart0 = I(b, 19), colPart1 = I(b, 20);
+    int partitionCur = I(b, 21), leftField = I(b, 22);
+
+    // predict_mv general
+    {
+        ivec2 r = predictMvGeneral(b, sliceMbaff, mbInter, partitionCur,
+            I(b, 24), I(b, 25), I(b, 26),
+            I(b, 27), I(b, 28), I(b, 29), I(b, 30),
+            ivec2(I(b,31),I(b,32)), ivec2(I(b,33),I(b,34)),
+            ivec2(I(b,35),I(b,36)), ivec2(I(b,37),I(b,38)),
+            I(b,39), leftField,
+            I(b,40), I(b,41), I(b,42),
+            ivec2(I(b,43),I(b,44)), ivec2(I(b,45),I(b,46)), ivec2(I(b,47),I(b,48)));
+        put(o, 0, r.x); put(o, 1, r.y);
+    }
+    // spatial neighbour arrays per list
+    int srefA[2], srefB[2], srefC[2], srefD[2];
+    ivec2 smvA[2], smvB[2], smvC[2], smvD[2];
+    for (int l = 0; l < 2; l++) {
+        uint rb = 49 + uint(l) * 4; uint mb = 57 + uint(l) * 8;
+        srefA[l] = I(b, rb); srefB[l] = I(b, rb+1); srefC[l] = I(b, rb+2); srefD[l] = I(b, rb+3);
+        smvA[l] = ivec2(I(b,mb), I(b,mb+1)); smvB[l] = ivec2(I(b,mb+2), I(b,mb+3));
+        smvC[l] = ivec2(I(b,mb+4), I(b,mb+5)); smvD[l] = ivec2(I(b,mb+6), I(b,mb+7));
+    }
+    {   // predict_mv_16x16 for (i_list_a, i_ref_a)
+        int l = I(b, 23);
+        ivec2 r = predictMv16(I(b,26), srefA[l], srefB[l], srefC[l], srefD[l],
+                              smvA[l], smvB[l], smvC[l], smvD[l]);
+        put(o, 2, r.x); put(o, 3, r.y);
+    }
+
+    // ---- spatial init (mvpred.c:293-335 first loop) + spatial direct ----
+    int spRefInit[2]; ivec2 spMvInit[2];
+    for (int l = 0; l < 2; l++) {
+        int refc = srefC[l]; ivec2 mvc = smvC[l];
+        if (refc == -2) { refc = srefD[l]; mvc = smvD[l]; }
+        int iRef = int(min(uint(srefA[l]), min(uint(srefB[l]), uint(refc))));
+        if (iRef < 0) { spRefInit[l] = -1; spMvInit[l] = ivec2(0); }
+        else {
+            int cnt = int(srefA[l]==iRef)+int(srefB[l]==iRef)+int(refc==iRef);
+            spRefInit[l] = iRef;
+            if (cnt > 1) spMvInit[l] = medianMv(smvA[l], smvB[l], mvc);
+            else if (srefA[l]==iRef) spMvInit[l] = smvA[l];
+            else if (srefB[l]==iRef) spMvInit[l] = smvB[l];
+            else spMvInit[l] = mvc;
+        }
+    }
+    put(o, 4, spMvInit[0].x); put(o, 5, spMvInit[0].y);
+    put(o, 6, spMvInit[1].x); put(o, 7, spMvInit[1].y);
+    put(o, 8, spRefInit[0]); put(o, 9, spRefInit[1]);
+
+    int spatBInter = I(b, 271);
+    ColCtx sc = deriveCol(spatBInter, mbInter, mbX, mbY, mbStride, mbXy, colField,
+                          colType0, colType1, colPart0, colPart1,
+                          fdecPoc, fdecD0, fdecD1, colPoc, colD0, colD1, false);
+    int spPartMv0x[4], spPartMv0y[4], spPartMv1x[4], spPartMv1y[4];
+    int spPartRef0[4], spPartRef1[4];
+    for (int p = 0; p < 4; p++) {
+        spPartMv0x[p] = spMvInit[0].x; spPartMv0y[p] = spMvInit[0].y;
+        spPartMv1x[p] = spMvInit[1].x; spPartMv1y[p] = spMvInit[1].y;
+        spPartRef0[p] = spRefInit[0]; spPartRef1[p] = spRefInit[1];
+    }
+    int spRet;
+    if ((spRefInit[0] & 0x80) != 0 && (spRefInit[1] & 0x80) != 0) {
+        // (M16(ref)&0x8080)==0x8080 in C: both refs negative (only -1 here)
+        for (int p = 0; p < 4; p++) { spPartRef0[p] = 0; spPartRef1[p] = 0; }
+        spRet = 1;
+    } else if (threadsGt1 != 0 && (spMvInit[0].y > mvMaxY || spMvInit[1].y > mvMaxY)) {
+        spRet = 0;
+    } else if ((spMvInit[0].x==0 && spMvInit[0].y==0 && spMvInit[1].x==0 && spMvInit[1].y==0)
+               || (spatBInter == 0 && isIntra(sc.type0))
+               || (spRefInit[0] != 0 && spRefInit[1] != 0)) {
+        spRet = 1;
+    } else {
+        int maxI8 = (D_16x16 - sc.partEff) + 1;
+        int step = (sc.partEff == D_16x8 ? 1 : 0) + 1;
+        for (int i8 = 0; i8 < maxI8; i8 += step) {
+            int x8 = i8 & 1, y8 = i8 >> 1;
+            if (spatBInter != 0 && isIntra(y8 == 0 ? sc.type0 : sc.type1)) continue;
+            int l0r = I(b, 135 + uint(i8)), l1r = I(b, 139 + uint(i8));
+            int idx;
+            if (l0r == 0) idx = 0;
+            else if (l0r < 0 && l1r == 0) idx = 1;
+            else continue;
+            ivec2 cmv = idx == 0 ? ivec2(I(b,143+uint(i8)*2), I(b,144+uint(i8)*2))
+                                 : ivec2(I(b,151+uint(i8)*2), I(b,152+uint(i8)*2));
+            if (abs(cmv.x) <= 1 && abs(cmv.y) <= 1) {
+                if (spRefInit[0] == 0) { spPartMv0x[i8] = 0; spPartMv0y[i8] = 0; }
+                if (spRefInit[1] == 0) { spPartMv1x[i8] = 0; spPartMv1y[i8] = 0; }
+            }
+        }
+        spRet = 1;
+    }
+    put(o, 30, spRet); put(o, 31, sc.partEff);
+    for (int p = 0; p < 4; p++) {
+        put(o, 32+p, spPartRef0[p]); put(o, 36+p, spPartRef1[p]);
+        put(o, 40+p*2, spPartMv0x[p]); put(o, 41+p*2, spPartMv0y[p]);
+        put(o, 48+p*2, spPartMv1x[p]); put(o, 49+p*2, spPartMv1y[p]);
+    }
+
+    // ---- temporal direct (mvpred.c:183-287) ----
+    ColCtx tc = deriveCol(paramInter, mbInter, mbX, mbY, mbStride, mbXy, colField,
+                          colType0, colType1, colPart0, colPart1,
+                          fdecPoc, fdecD0, fdecD1, colPoc, colD0, colD1, true);
+    int tRef0[4], tMv0x[4], tMv0y[4], tMv1x[4], tMv1y[4], tIref[4];
+    for (int p = 0; p < 4; p++) { // list1 cache preset to ref 1 (mv untouched)
+        tRef0[p] = 7777; tMv0x[p] = 7777; tMv0y[p] = 7777; tMv1x[p] = 7777; tMv1y[p] = 7777;
+        tIref[p] = 7777;
+    }
+    int tRet = 1;
+    {
+        int maxI8 = (D_16x16 - tc.partEff) + 1;
+        int step = (tc.partEff == D_16x8 ? 1 : 0) + 1;
+        for (int i8 = 0; i8 < maxI8; i8 += step) {
+            int y8 = i8 >> 1;
+            int typeCol = y8 == 0 ? tc.type0 : tc.type1;
+            if (isIntra(typeCol)) {
+                tRef0[i8] = 0; tMv0x[i8] = 0; tMv0y[i8] = 0; tMv1x[i8] = 0; tMv1y[i8] = 0;
+                continue;
+            }
+            int raw = I(b, 73 + uint(i8));
+            int mapped = I(b, 117 + uint((raw >> tc.preshift) + 2));
+            int iRef = mapped * (1 << tc.postshift) + (tc.offset & raw & mbInter);
+            tIref[i8] = iRef;
+            if (iRef >= 0) {
+                int dsf = I(b, 85 + uint(iRef));
+                int mvx = I(b, 77 + uint(i8)*2), mvy0 = I(b, 78 + uint(i8)*2);
+                int mvy = (mvy0 * (1 << tc.yshift)) / 2;
+                int l0x = (dsf * mvx + 128) >> 8;
+                int l0y = (dsf * mvy + 128) >> 8;
+                if (threadsGt1 != 0 && (l0y > mvMaxY || l0y - mvy > mvMaxY)) { tRet = 0; break; }
+                tRef0[i8] = iRef;
+                tMv0x[i8] = trunc16(l0x); tMv0y[i8] = trunc16(l0y);
+                tMv1x[i8] = trunc16(l0x - mvx); tMv1y[i8] = trunc16(l0y - mvy);
+            } else { tRet = 0; break; }
+        }
+    }
+    put(o, 10, tRet); put(o, 11, tc.partEff);
+    put(o, 12, tc.preshift); put(o, 13, tc.postshift); put(o, 14, tc.offset); put(o, 15, tc.yshift);
+    for (int p = 0; p < 4; p++) {
+        put(o, 16+p, tRef0[p]); put(o, 20+p, tIref[p]);
+        put(o, 56+p*2, tMv0x[p]); put(o, 57+p*2, tMv0y[p]);
+        put(o, 64+p*2, tMv1x[p]); put(o, 65+p*2, tMv1y[p]);
+    }
+    // temporal list1 refs are preset 1 for untouched slots; store separately
+    for (int p = 0; p < 4; p++) put(o, 72+p, 1);
+
+    // ---- dispatcher x264_mb_predict_mv_direct16x16 (mvpred.c:454-516) ----
+    int mode = I(b, 0);
+    int bChangedNonnull = I(b, 245);
+    int dispRet = 0, changedOut = -99999;
+    int finalPart = partitionCur;
+    int dirPart = I(b, 246);
+    ivec2 dirMv[2][4]; int dirRef[2][4];
+    for (int l = 0; l < 2; l++) for (int p = 0; p < 4; p++) {
+        dirMv[l][p] = ivec2(I(b, 247 + uint((l*4+p)*2)), I(b, 248 + uint((l*4+p)*2)));
+        dirRef[l][p] = I(b, 263 + uint(l*4+p));
+    }
+    if (mode != 0) {
+        bool avail; int part;
+        ivec2 cacheMv[2][4]; int cacheRef[2][4];
+        if (mode == 1) {
+            avail = tRet != 0 && tRet == 1; part = tc.partEff;
+            for (int p = 0; p < 4; p++) {
+                cacheRef[0][p] = tRef0[p]; cacheRef[1][p] = 1;
+                if (tRef0[p] == 7777) { cacheRef[0][p] = 7777; }
+                cacheMv[0][p] = ivec2(tMv0x[p], tMv0y[p]);
+                cacheMv[1][p] = ivec2(tMv1x[p], tMv1y[p]);
+            }
+            // intra partitions in temporal have list1 ref untouched(=1 from preset)
+        } else {
+            avail = spRet == 1; part = sc.partEff;
+            for (int p = 0; p < 4; p++) {
+                cacheRef[0][p] = spPartRef0[p]; cacheRef[1][p] = spPartRef1[p];
+                cacheMv[0][p] = ivec2(spPartMv0x[p], spPartMv0y[p]);
+                cacheMv[1][p] = ivec2(spPartMv1x[p], spPartMv1y[p]);
+            }
+        }
+        finalPart = part;
+        int changed = 0;
+        bool doCheck = bChangedNonnull != 0 && avail;
+        if (doCheck) {
+            changed = int(dirMv[0][0].x != cacheMv[0][0].x || dirMv[0][0].y != cacheMv[0][0].y)
+                    | int(dirMv[1][0].x != cacheMv[1][0].x || dirMv[1][0].y != cacheMv[1][0].y)
+                    | (dirRef[0][0] ^ cacheRef[0][0]) | (dirRef[1][0] ^ cacheRef[1][0]);
+            // C uses M32 xor != 0; componentwise != is equivalent.
+            changed = changed != 0 ? 1 : 0;
+            if (changed == 0 && part != D_16x16) {
+                changed = (dirMv[0][3].x != cacheMv[0][3].x || dirMv[0][3].y != cacheMv[0][3].y
+                    || dirMv[1][3].x != cacheMv[1][3].x || dirMv[1][3].y != cacheMv[1][3].y
+                    || dirRef[0][3] != cacheRef[0][3] || dirRef[1][3] != cacheRef[1][3]) ? 1 : 0;
+            }
+            if (changed == 0 && part == D_8x8) {
+                changed = (dirMv[0][1].x != cacheMv[0][1].x || dirMv[0][1].y != cacheMv[0][1].y
+                    || dirMv[1][1].x != cacheMv[1][1].x || dirMv[1][1].y != cacheMv[1][1].y
+                    || dirRef[0][1] != cacheRef[0][1] || dirRef[1][1] != cacheRef[1][1]
+                    || dirMv[0][2].x != cacheMv[0][2].x || dirMv[0][2].y != cacheMv[0][2].y
+                    || dirMv[1][2].x != cacheMv[1][2].x || dirMv[1][2].y != cacheMv[1][2].y
+                    || dirRef[0][2] != cacheRef[0][2] || dirRef[1][2] != cacheRef[1][2]) ? 1 : 0;
+            }
+            changedOut = changed;
+            if (changed == 0) { dispRet = avail ? 1 : 0; }
+        }
+        if (!(bChangedNonnull != 0 && avail && changedOut == 0)) {
+            if (avail) {
+                for (int l = 0; l < 2; l++) for (int p = 0; p < 4; p++) {
+                    dirMv[l][p] = cacheMv[l][p]; dirRef[l][p] = cacheRef[l][p];
+                }
+                dirPart = part;
+            }
+            dispRet = avail ? 1 : 0;
+        }
+    }
+    put(o, 76, dispRet); put(o, 77, changedOut); put(o, 78, finalPart); put(o, 79, dirPart);
+    for (int l = 0; l < 2; l++) for (int p = 0; p < 4; p++) {
+        put(o, 80 + uint(l*4+p), dirRef[l][p]);
+        put(o, 88 + uint((l*4+p)*2), dirMv[l][p].x);
+        put(o, 89 + uint((l*4+p)*2), dirMv[l][p].y);
+    }
+
+    // ---- x264_mb_predict_mv_ref16x16 (mvpred.c:518-607) ----
+    {
+        ivec2 mvc[9];
+        for (int i = 0; i < 9; i++) mvc[i] = ivec2(31337, 31337);
+        int cnt = 0;
+        int rbList = I(b, 159), rbRef = I(b, 160);
+        if (I(b,161) != 0 && I(b,162) == rbRef) {
+            mvc[cnt++] = ivec2(I(b,163), I(b,164));
+        }
+        if (rbRef == 0 && I(b,165) != 0) {
+            int idx = I(b,166);
+            if (idx <= I(b,167)) {
+                int lx = I(b,169), ly = I(b,170);
+                if (lx != 0x7fff) {
+                    mvc[cnt++] = ivec2(trunc16((lx*2) & 0xfffe), trunc16((ly*2) & 0xffff));
+                }
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            if (sliceMbaff != 0) {
+                if (I(b,171+n) >= 0) {
+                    int shift = 1 + mbInter - I(b,175+n);
+                    mvc[cnt++] = ivec2(I(b,179+n*2), trunc16((I(b,180+n*2) * 2) >> shift));
+                }
+            } else {
+                mvc[cnt++] = ivec2(I(b,187+n*2), I(b,188+n*2));
+            }
+        }
+        if (I(b,195) != 0) {
+            int scale = (I(b,196) - I(b,197)) * I(b,198);
+            for (int n = 0; n < 3; n++) {
+                if (n == 1 && I(b,199) == 0) continue;
+                if (n == 2 && I(b,200) == 0) continue;
+                mvc[cnt++] = ivec2(clip3i((I(b,201+n*2)*scale + 128) >> 8, -32768, 32767),
+                                   clip3i((I(b,202+n*2)*scale + 128) >> 8, -32768, 32767));
+            }
+        }
+        put(o, 104, cnt);
+        for (int i = 0; i < 9; i++) { put(o, 105+i*2, mvc[i].x); put(o, 106+i*2, mvc[i].y); }
+    }
+
+    // ---- dsf helper (macroblock.c:1896-1921) ----
+    {
+        int poc0 = I(b,207), poc1 = I(b,208), curPoc = I(b,209);
+        int td = clip3i(poc1 - poc0, -128, 127);
+        int dsf, bip;
+        if (td == 0) { dsf = 256; bip = 32; }
+        else {
+            int tb = clip3i(curPoc - poc0, -128, 127);
+            int tx = (16384 + (abs(td) >> 1)) / td;
+            dsf = clip3i((tb * tx + 32) >> 6, -1024, 1023);
+            int d2 = dsf >> 2;
+            bip = (I(b,210) != 0 && d2 >= -64 && d2 <= 128) ? 64 - d2 : 32;
+        }
+        put(o, 123, dsf); put(o, 124, bip);
+    }
+    // ---- map_col_to_list0 (macroblock.c:443-455) ----
+    for (int col = -2; col <= 15; col++) {
+        int val;
+        if (col < 0) val = col;
+        else if (col >= I(b,211)) val = 7777; // slot never written in C
+        else {
+            int poc = I(b,229+col);
+            val = -2;
+            for (int j = 0; j < I(b,212); j++) {
+                if (I(b,213+j) == poc) { val = j; break; }
+            }
+        }
+        put(o, 125 + uint(col+2), val);
+    }
+}
