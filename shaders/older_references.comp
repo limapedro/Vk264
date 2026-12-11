@@ -64,7 +64,7 @@ void main() {
     barrier();
 
     // Recheck the best older picture on the same sample positions as reference
-    // zero and refine its full-pixel vector. Older luma uses integer positions.
+    // zero and refine its full-pixel vector to integer precision first.
     uint address = referenceOffset(bestReference);
     score = ~0u;
     if (lane <= 9u) {
@@ -82,8 +82,36 @@ void main() {
         score = sad * 64u + lane;
     }
     winner = bestLane(lane, score);
+    if (winner == 9u) return;
+
+    // Fractional refinement: half-pel and quarter-pel offsets around the
+    // integer winner, scored on the same 64 samples against the newest
+    // reference (lane 9). Older-reference MVs were previously integer-only,
+    // which badly under-predicts exactly the frames whose best reference is
+    // an older picture (e.g. duplicate-cadence content, where the previous
+    // distinct frame sits 2-3 references back). Fractional samples come
+    // from lumaPredictionAt, bit-identical to the decoder's prediction.
+    barrier();
+    ivec2 seedQ = candidates[winner] * 4;
+    score = ~0u;
+    if (lane <= 9u) {
+        const ivec2 offs[9] = ivec2[9](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2),
+                                       ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1), ivec2(0));
+        ivec2 mvq = lane == 9u ? latestMv : seedQ + offs[lane];
+        candidates[lane] = mvq;
+        uint sad = 0u;
+        for (uint i = 0u; i < 64u; ++i) {
+            ivec2 p = origin + 2 * ivec2(i & 7u, i >> 3u);
+            int predicted = lane == 9u ? lumaPrediction(p, latestMv)
+                                       : lumaPredictionAt(address, p, mvq);
+            sad += uint(abs(sampleY[i] - predicted));
+        }
+        if (lane != 9u) sad += 12u + 3u * uint(findMSB(bestReference + 1u));
+        score = sad * 64u + lane;
+    }
+    winner = bestLane(lane, score);
     if (lane == 0u && winner != 9u) {
-        matches[5u * mb].mv = candidates[winner] * 4;
+        matches[5u * mb].mv = candidates[winner];
         matches[5u * mb].mode = bestReference << 1u;
     }
 }

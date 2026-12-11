@@ -169,6 +169,73 @@ int lumaHalf(ivec2 xy, int plane) {
     return int((halfPel[ij.y * size.x + ij.x] >> (8 * (plane - 1))) & 255u);
 }
 
+int lumaPrediction(ivec2 xy, ivec2 mv);
+
+int sixTapFilter(int a, int b, int c, int d, int e, int f) {
+    return (a + f) + 20 * (c + d) - 5 * (b + e);
+}
+
+// Half-pel sample at integer position xy from an arbitrary reference
+// picture, computed on the fly with the same 6-tap filter and rounding as
+// halfpel.comp's precomputed planes (plane 0=int, 1=h, 2=v, 3=diag).
+int halfAtAddress(uint address, ivec2 xy, int plane) {
+    if (plane == 0) return refPixelAt(0, xy, address);
+    if (plane == 1) {
+        int s = sixTapFilter(refPixelAt(0, xy + ivec2(-2, 0), address),
+                             refPixelAt(0, xy + ivec2(-1, 0), address),
+                             refPixelAt(0, xy, address),
+                             refPixelAt(0, xy + ivec2(1, 0), address),
+                             refPixelAt(0, xy + ivec2(2, 0), address),
+                             refPixelAt(0, xy + ivec2(3, 0), address));
+        return clamp((s + 16) >> 5, 0, 255);
+    }
+    if (plane == 2) {
+        int s = sixTapFilter(refPixelAt(0, xy + ivec2(0, -2), address),
+                             refPixelAt(0, xy + ivec2(0, -1), address),
+                             refPixelAt(0, xy, address),
+                             refPixelAt(0, xy + ivec2(0, 1), address),
+                             refPixelAt(0, xy + ivec2(0, 2), address),
+                             refPixelAt(0, xy + ivec2(0, 3), address));
+        return clamp((s + 16) >> 5, 0, 255);
+    }
+    int rows[6];
+    for (int r = 0; r < 6; ++r) {
+        ivec2 y = xy + ivec2(0, r - 2);
+        rows[r] = sixTapFilter(refPixelAt(0, y + ivec2(-2, 0), address),
+                               refPixelAt(0, y + ivec2(-1, 0), address),
+                               refPixelAt(0, y, address),
+                               refPixelAt(0, y + ivec2(1, 0), address),
+                               refPixelAt(0, y + ivec2(2, 0), address),
+                               refPixelAt(0, y + ivec2(3, 0), address));
+    }
+    int d = sixTapFilter(rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]);
+    return clamp((d + 512) >> 10, 0, 255);
+}
+
+// lumaPrediction generalised to an arbitrary reference address. The newest
+// reference delegates to the precomputed half-pel planes (identical taps);
+// older references compute the same samples on the fly so their motion
+// vectors may use fractional precision exactly as the decoder predicts.
+int lumaPredictionAt(uint address, ivec2 xy, ivec2 mv) {
+    if (address == pc.previousWords) return lumaPrediction(xy, mv);
+    ivec2 base = xy + (mv >> 2), frac = mv & 3;
+    bool oddX = (frac.x & 1) != 0, oddY = (frac.y & 1) != 0;
+    int horizontal = (frac.x >> 1), vertical = (frac.y >> 1) * 2;
+    if (!oddX && !oddY) return halfAtAddress(address, base, horizontal + vertical);
+    int a, b;
+    if (oddX && oddY) {
+        a = halfAtAddress(address, base + ivec2(0, int(frac.y == 3)), 1);
+        b = halfAtAddress(address, base + ivec2(int(frac.x == 3), 0), 2);
+    } else if (oddX) {
+        a = halfAtAddress(address, base, horizontal + vertical);
+        b = halfAtAddress(address, base + ivec2(horizontal, 0), (1 - horizontal) + vertical);
+    } else {
+        a = halfAtAddress(address, base, horizontal + vertical);
+        b = halfAtAddress(address, base + ivec2(0, vertical / 2), horizontal + (2 - vertical));
+    }
+    return (a + b + 1) >> 1;
+}
+
 int lumaPrediction(ivec2 xy, ivec2 mv) {
     ivec2 base = xy + (mv >> 2), frac = mv & 3;
     bool oddX = (frac.x & 1) != 0, oddY = (frac.y & 1) != 0;
@@ -200,8 +267,7 @@ int reconPixel(int plane, ivec2 xy) {
 
 // Both luma and chroma receive a vector expressed in quarter luma pixels.
 int prediction(int plane, ivec2 xy, ivec2 mv, uint address) {
-    if (plane == 0) return address == pc.previousWords ? lumaPrediction(xy, mv)
-                                                      : refPixelAt(0, xy + (mv >> 2), address);
+    if (plane == 0) return lumaPredictionAt(address, xy, mv);
     ivec2 base = xy + (mv >> 3);
     ivec2 frac = mv & 7;
     int a = refPixelAt(plane, base, address);
