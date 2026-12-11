@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Standalone byte-exact port of x264 common/cabac.c (arithmetic coder only):
+//   x264_cabac_init (table build is host-side; this shader applies the same
+//     per-context formula via contextInit tables, see initialContext below),
+//   x264_cabac_context_init (models: I, PB[0..2]; slice-type mapping),
+//   x264_cabac_encode_init_core / x264_cabac_encode_init,
+//   cabac_putbyte, cabac_encode_renorm,
+//   x264_cabac_encode_decision_c, x264_cabac_encode_bypass_c,
+//   x264_cabac_encode_ue_bypass, x264_cabac_encode_terminal_c,
+//   x264_cabac_encode_flush.
+// Sequential semantics: exactly one invocation (local_size_x=1, groupsX=1)
+// owns the whole sequence, mirroring the C state threading. Logic copied
+// from x264-vulkan/vulkan/cabac.comp (putByte/renormalize/encodeDecision/
+// encodeBypass/encodeUeBypass/encodeFlush/initialContext), stripped of all
+// syntax-level operations (residual, intra, mvd, ...) which are out of
+// scope for this unit.
+#version 450
+layout(local_size_x = 1) in;
+
+const int MAX_OPS = 1024;
+const int MAX_BYTES = 8192; // includes slot 0 = preceding slice-header byte
+const int MAX_CONTEXTS = 1024;
+
+const int OP_DECISION = 0, OP_BYPASS = 1, OP_UE_BYPASS = 2, OP_TERMINAL = 3;
+const int SLICE_TYPE_I = 2;
+
+// Push constants (uint32 words): qp, sliceType, model, chroma444, frame, count, finish
+layout(push_constant) uniform Push {
+    uint qp;
+    uint sliceType;
+    uint model;
+    uint chroma444;
+    uint frame;
+    uint count;
+    uint finish;
+} pc;
+
+// Binding 0: lookup tables, filled by host from x264 tables.c verbatim.
+layout(std430, binding = 0) buffer Tables {
+    int contextInit[4][1024][2]; // [0]=I, [1..3]=PB[0..2]
+    int rangeLps[64][4];
+    int transition[128][2];
+    int renormShift[64];
+};
+
+// Binding 1: cabac contexts; context init writes first 460 or 1024 entries.
+layout(std430, binding = 1) buffer State {
+    uint state[MAX_CONTEXTS];
+};
+
+// Binding 2: operations, 3 ints each: kind, a, b.
+//   decision: a=ctx, b=bit; bypass: a=negated bit (-1/0); ue: a=exp_bits, b=val; terminal: unused.
+layout(std430, binding = 2) buffer Ops {
+    int ops[MAX_OPS * 3];
+};
+
+// Binding 3: output bytes; byte 0 is the preceding slice-header byte
+// (C writes carry into p[-1]); arithmetic stream starts at position 1.
+layout(std430, binding = 3) buffer Bytes {
+    uint bytes[MAX_BYTES];
+};
+
+// Binding 4: final coder state: low, range, queue, outstanding, position.
+layout(std430, binding = 4) buffer Out {
+    int outState[5];
+};
+
+struct Coder {
+    int low, range, queue, outstanding, position;
+};
+
+void writeByte(int position, uint value) {
+    if (position >= 0 && position < MAX_BYTES) bytes[position] = value;
+}
+
+// cabac_putbyte (cabac.c:69-99)
+void putByte(inout Coder coder) {
+    if (coder.queue < 0) return;
+    int outputByte = coder.low >> (coder.queue + 10);
+    coder.low &= (0x400 << coder.queue) - 1;
+    coder.queue -= 8;
+    if ((outputByte & 255) == 255) {
+        ++coder.outstanding;
+        return;
+    }
+    int carry = outputByte >> 8;
+    if (carry != 0 && coder.position > 0 && coder.position <= MAX_BYTES)
+        bytes[coder.position - 1] = (bytes[coder.position - 1] + uint(carry)) & 255u;
+    while (coder.outstanding > 0) {
+        writeByte(coder.position++, uint(carry - 1) & 255u);
+        --coder.outstanding;
+    }
+    writeByte(coder.position++, uint(outputByte) & 255u);
+}
+
+// cabac_encode_renorm (cabac.c:101-108)
+void renormalize(inout Coder coder) {
+    int shift = renormShift[coder.range >> 3];
+    coder.range <<= shift;
+    coder.low <<= shift;
+    coder.queue += shift;
+    putByte(coder);
+}
+
+// x264_cabac_encode_decision_c (cabac.c:113-125)
+void encodeDecision(inout Coder coder, int index, int bit) {
+    int s = int(state[index]);
+    int lps = rangeLps[s >> 1][(coder.range >> 6) - 4];
+    coder.range -= lps;
+    if (bit != (s & 1)) {
+        coder.low += coder.range;
+        coder.range = lps;
+    }
+    state[index] = uint(transition[s][bit]);
+    renormalize(coder);
+}
+
+// x264_cabac_encode_bypass_c (cabac.c:127-134); bit is negated by caller convention.
+void encodeBypass(inout Coder coder, int negatedBit) {
+    coder.low <<= 1;
+    coder.low += negatedBit & coder.range;
+    ++coder.queue;
+    putByte(coder);
+}
+
+const int bypassLut[16] = int[16](
+    -1, 0x2, 0x14, 0x68, 0x1d0, 0x7a0, 0x1f40, 0x7e80,
+    0x1fd00, 0x7fa00, 0x1ff400, 0x7fe800, 0x1ffd000, 0x7ffa000, 0x1fff4000, 0x7ffe8000
+);
+
+// x264_cabac_encode_ue_bypass (cabac.c:142-157)
+void encodeUeBypass(inout Coder coder, int expBits, int value) {
+    uint v = uint(value + (1 << expBits));
+    int k = findMSB(v);
+    uint x = (uint(bypassLut[k - expBits]) << expBits) + v;
+    k = 2 * k + 1 - expBits;
+    int chunk = ((k - 1) & 7) + 1;
+    do {
+        k -= chunk;
+        coder.low <<= chunk;
+        coder.low += int((x >> k) & 255u) * coder.range;
+        coder.queue += chunk;
+        putByte(coder);
+        chunk = 8;
+    } while (k > 0);
+}
+
+// x264_cabac_encode_terminal_c (cabac.c:159-163)
+void encodeTerminal(inout Coder coder) {
+    coder.range -= 2;
+    renormalize(coder);
+}
+
+// x264_cabac_encode_flush (cabac.c:165-183)
+void encodeFlush(inout Coder coder, int frame) {
+    coder.low += coder.range - 2;
+    coder.low |= 1;
+    coder.low <<= 9;
+    coder.queue += 9;
+    putByte(coder);
+    putByte(coder);
+    coder.low <<= -coder.queue;
+    coder.low |= ((0x35a4e4f5 >> (frame & 31)) & 1) << 10;
+    coder.queue = 0;
+    putByte(coder);
+    while (coder.outstanding > 0) {
+        writeByte(coder.position++, 255u);
+        --coder.outstanding;
+    }
+}
+
+// x264_cabac_init per-context formula + x264_cabac_context_init model select
+// (cabac.c:42-44, 48-51). model index here is already combined: 0=I, 1..3=PB[0..2].
+uint initialContext(int combinedModel, int qp_, int index) {
+    int m = contextInit[combinedModel][index][0], n = contextInit[combinedModel][index][1];
+    int s = clamp(((m * qp_) >> 4) + n, 1, 126);
+    return uint((min(s, 127 - s) << 1) | (s >> 6));
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    int combinedModel = int(pc.sliceType) == SLICE_TYPE_I ? 0 : int(pc.model) + 1;
+    int contexts = pc.chroma444 != 0u ? 1024 : 460;
+    for (int i = 0; i < contexts; ++i)
+        state[i] = initialContext(combinedModel, int(pc.qp), i);
+
+    // x264_cabac_encode_init_core (cabac.c:53-59); position 1 == p == p_data+1
+    // (x264_cabac_encode_init with p_data = bytes+1, cf. slot-0 header byte).
+    Coder coder = Coder(0, 0x1fe, -9, 0, 1);
+
+    uint n = min(pc.count, uint(MAX_OPS));
+    for (uint i = 0; i < n; ++i) {
+        int kind = ops[i * 3u + 0u];
+        int a = ops[i * 3u + 1u];
+        int b = ops[i * 3u + 2u];
+        if (kind == OP_DECISION) encodeDecision(coder, a, b);
+        else if (kind == OP_BYPASS) encodeBypass(coder, a);
+        else if (kind == OP_UE_BYPASS) encodeUeBypass(coder, a, b);
+        else if (kind == OP_TERMINAL) encodeTerminal(coder);
+    }
+    if (pc.finish != 0u) encodeFlush(coder, int(pc.frame));
+
+    outState[0] = coder.low;
+    outState[1] = coder.range;
+    outState[2] = coder.queue;
+    outState[3] = coder.outstanding;
+    outState[4] = coder.position;
+}
