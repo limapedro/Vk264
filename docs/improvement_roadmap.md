@@ -7,6 +7,51 @@
 > date, including B-frame work that is conformant but not yet
 > reconstruction-exact.
 
+## Quality-gap decomposition vs x264-slow (2026-12-11, Hangover 1920x1012@60, QP30 fixed)
+
+Goal: vk264 preset `slow` ≈ x264 `slow` quality at higher speed. Measured
+gap at matched rate: −1.3 to −2.8 VMAF and −3.2 to −6.2 dB PSNR-Y across
+four clips (harness `results/preset-throughput`, `bench-*`). Decomposition
+at fixed QP30 on Hangover (vk264 2628 kb/s vs x264-slow 1134 kb/s):
+
+- **Entropy (CABAC vs CAVLC): the single biggest chunk.** x264 with
+  `-coder 0` (CAVLC) costs 1475 kb/s (+30%) at −0.34 dB Y. vk264 gap to
+  x264-CAVLC remains 1.8× bits — prediction/mode decisions.
+- **Subpel ME**: x264 subme=0 loses 1.87 dB Y at ~same bits; vk264's
+  subpel on/off is worth only 0.59 dB. vk264 ME is luma-only SATD with
+  neighbor-seeded candidates; x264 slow = hex search + subme 8 +
+  chroma_me. Preset escalation (search 32, SATD 8, ref 16) recovers
+  only −3% bits in vk264, so candidate count is not the bottleneck.
+- **Rate control allocation is NOT the main gap**: two-pass (α=0.6,
+  matched achieved rate) gains ~+0.3–0.5 VMAF over default ABR;
+  smooth-ABR is a wash (+0.06). ABR accuracy is fine (5.6–6.5 Mb/s at
+  6.0 target).
+- **B-frames as-is are harmful**: vk264 `--bframes 1` at QP30 costs
+  7759 kb/s (3× the I/P bitrate) — direct-only B with borrowed anchor QP
+  and no RD. x264 ablation `bframes=0` is ~neutral on this content, so
+  B-frames are not where x264's advantage lives here.
+- **Chroma is disproportionately weak** (gap ~2 dB wider than luma;
+  e.g. −9.4 dB U on 1776405664582). Fixes landed: PPS
+  `chroma_qp_index_offset=-2` with matching shader mapping (+0.18/+0.21
+  dB U/V at QP30, recon byte-exact), chroma SATD term in `spatial.comp`
+  finalist scoring (+0.15/+0.11 dB U/V at identical bits), fractional-pel
+  prediction/refinement for older references in `older_references.comp`
+  (~neutral on Hangover — newest ref usually wins; kept for
+  occlusion/repeat content).
+- **Not the problem**: I-frame tools (vk264 IDRs total 42 KB vs x264
+  keys 83 KB), GOP length/scenecut (x264 `scenecut=0,keyint=300`:
+  −0.13 dB Y), weighted prediction (~0), psy-RD (x264 *spends* bits for
+  it), AQ/partitions/deblock variants (measured ≤0.2 dB or negative).
+
+Next lever, in order: (1) integrate CABAC entropy into the native
+pipeline using the byte-exact U01 (`common/cabac.c`) + U08
+(`encoder/cabac.c` inter/B syntax) shaders from `byteexact/` — worth
+~30% bits here; (2) strengthen subpel ME (chroma-aware refinement is
+started; partition-level subpel SATD à la subme 8 remains); (3) true
+RD mode decisions with reconstruction for finalists. The x264-vulkan
+backend (`--backend vulkan`) is not a shortcut: its CAVLC path measured
+VMAF 88.2 and its CABAC path is nondeterministic/corrupt at 1080p.
+
 ## Reference artifact — user-reported quality failure (2026-11-28)
 
 Source clip: `C:\Users\multi\Videos\2026-11-28 05-56-44.mp4`
