@@ -119,7 +119,7 @@ void prefix(bool intra) {
     nal(0x68u);
     ue(0u); ue(0u); bits(0u, 2); // PPS and SPS IDs, CAVLC, no bottom field order
     ue(0u); ue(0u); ue(0u); bits(0u, 3); // one slice group, one reference, no weighting
-    se(0); se(0); se(0);
+    se(0); se(0); se(-2); // pic_init_qp/qs, chroma_qp_index_offset = -2 (x264 default)
     bits(1u, 1); bits(pc.flatIntra, 1); bits(0u, 1); // deblock control, constrained intra, no redundancy
     finishRbsp();
 }

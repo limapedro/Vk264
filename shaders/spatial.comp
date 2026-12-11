@@ -11,6 +11,7 @@ shared ivec2 candidates[candidateCount];
 shared uint shortlist[8];
 shared int samples[256];
 shared int blockSatd[128];
+shared int chromaBlockSatd[64]; // 8 finalists * (2 planes * 4 chroma 4x4 blocks)
 // SHADER: the 23x64 cheap candidate-SAD terms are computed by all 64 lanes
 // instead of only the first 23, then summed in the original n order so the
 // arithmetic and tie-break bits stay byte-identical.
@@ -64,6 +65,27 @@ int satd(ivec2 origin, ivec2 block, ivec2 mv) {
         for (int x = 0; x < 4; ++x) {
             ivec2 xy = block + ivec2(x, y);
             difference[x] = samples[xy.y * 16 + xy.x] - lumaPrediction(origin + xy, mv);
+        }
+        rows[y] = hadamard4(difference);
+    }
+    ivec4 total = ivec4(0);
+    for (int x = 0; x < 4; ++x)
+        total += abs(hadamard4(ivec4(rows[0][x], rows[1][x], rows[2][x], rows[3][x])));
+    return (total.x + total.y + total.z + total.w) >> 1;
+}
+
+// Chroma SATD for one 4x4 chroma block, mirroring satd() above. x264's
+// chroma_me scores motion candidates with chroma SATD as well as luma;
+// scoring luma-only systematically mis-picks vectors on chroma-rich
+// content (our chroma PSNR gap is ~2 dB wider than the luma gap).
+int chromaSatd(ivec2 originC, ivec2 block, ivec2 mv, int plane) {
+    ivec4 rows[4];
+    for (int y = 0; y < 4; ++y) {
+        ivec4 difference;
+        for (int x = 0; x < 4; ++x) {
+            ivec2 xy = block + ivec2(x, y);
+            difference[x] = srcPixel(plane, originC + xy) -
+                            prediction(plane, originC + xy, mv, pc.previousWords);
         }
         rows[y] = hadamard4(difference);
     }
@@ -139,11 +161,20 @@ void main() {
         blockSatd[item] = satd(origin, 4 * ivec2(block & 3u, block >> 2u), mv);
     }
     barrier();
+    for (uint item = lane; item < finalists * 8u; item += 64u) {
+        uint rank = item >> 3u, block = item & 7u;
+        ivec2 mv = candidates[shortlist[rank]];
+        int plane = block >= 4u ? 2 : 1;
+        ivec2 blockC = 4 * ivec2(int(block & 1u), int((block >> 1u) & 1u));
+        chromaBlockSatd[item] = chromaSatd(origin >> 1, blockC, mv, plane);
+    }
+    barrier();
     if (lane == 0u) {
         uint best = 0xffffffffu;
         for (uint i = 0u; i < finalists; ++i) {
             int cost = motionCost(candidates[shortlist[i]], predictor, 2 * weight);
             for (uint j = 0u; j < 16u; ++j) cost += blockSatd[i*16u+j];
+            for (uint j = 0u; j < 8u; ++j) cost += chromaBlockSatd[i*8u+j];
             best = min(best, 8u * uint(cost) + i);
         }
         matches[mb * 5u] = MotionMatch(candidates[shortlist[best & 7u]], best >> 3u, 0u);

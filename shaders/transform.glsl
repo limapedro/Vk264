@@ -4,7 +4,10 @@ const int inverseScale[18] = int[18](10,13,16,11,14,18,13,16,20,
     14,18,23,16,20,25,18,23,29);
 const int chromaMap[22] = int[22](29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39);
 
-int chromaQp(int qp) { return qp < 30 ? qp : chromaMap[qp - 30]; }
+// PPS signals chroma_qp_index_offset = -2 (as x264 does), so the decoder
+// derives qPC from clip(slice_qp - 2) through the chroma QP table; the
+// encoder must quantize chroma with exactly that effective QP.
+int chromaQp(int qp) { int q = clamp(qp - 2, 0, 51); return q < 30 ? q : chromaMap[q - 30]; }
 int category(int index) { return (index & 1) + ((index >> 2) & 1); }
 
 int quantize(int value, int qp, int index, int extraShift, bool intra) {
