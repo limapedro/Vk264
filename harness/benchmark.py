@@ -17,7 +17,8 @@ X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", *PRESETS[:3],
                 "slower", "veryslow", "placebo")
 ENCODERS = (("wx264", "wx264-vulkan", "wx264-vulkan-cavlc") + tuple(f"wx264-{preset}" for preset in PRESETS)
             + tuple(f"x264-{preset}" for preset in X264_PRESETS)
-            + tuple(f"nvenc-p{preset}" for preset in range(1, 8)))
+            + tuple(f"nvenc-p{preset}" for preset in range(1, 8))
+            + tuple(f"amf-{quality}" for quality in ("speed", "balanced", "quality")))
 
 
 def run_logged(command, path):
@@ -103,6 +104,7 @@ def build_command(args, name, stream):
                 command.extend([option, value])
         return command
     codec_args = (["-c:v", "libx264", "-preset", preset, "-sc_threshold", 0] if codec == "x264" else
+                  ["-c:v", "h264_amf", "-quality", preset, "-rc", "cbr"] if codec == "amf" else
                   ["-c:v", "h264_nvenc", "-preset", preset, "-tune", "hq", "-rc", "cbr", "-no-scenecut", 1])
     container = "mp4" if stream.suffix == ".mp4" else "h264"
     return [args.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", *raw_input(args),
