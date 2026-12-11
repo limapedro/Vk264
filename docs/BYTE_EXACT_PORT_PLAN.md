@@ -126,6 +126,44 @@ Wave 3 — decision units (hardest, inherently sequential):
 3. End-to-end: `x264_cabac_raw_decode` stream still FFmpeg-exact; the
    wx264 CAVLC default stream still byte-exact (`shader_reconstruction`).
 
+## Campaign status (2026-12-11)
+
+All 16 units landed and are independently verified; the unified
+`byteexact/` build passes 17/17 CTest tests (16 units + harness
+self-test) under MSVC:
+
+| Unit | Cases | Result |
+|---|---:|---|
+| U01 cabac-arith | 1484 | PASS |
+| U02 pixel-scores | 798 | PASS |
+| U03 predict-lossless | 3702 | PASS |
+| U04 mc-weighted | 2071 (353,912 words) | PASS |
+| U05 mvpred-b | 8000 (1,152,000 words) | PASS |
+| U06 deblock-frame | 28 frames (568,320 px) | PASS |
+| U07 cavlc | 1316 + 57 packet | PASS |
+| U08 cabac-syntax | 1193 (bytes+460 ctx) | PASS |
+| U09 macroblock-lossless | 876 | PASS |
+| U10 me-multiref | 631 | PASS |
+| U11 frame-lowres | 240 (5,700 words) | PASS |
+| U12 set-sei | 723 | PASS |
+| U13 analyse | 1431 (697,824 words) | PASS |
+| U14 rdo-trellis | 3328 blocks | PASS |
+| U15 ratecontrol | 2630 frames integer-exact | PASS (float ≤5.2e-4 QP documented) |
+| U16 slicetype | 392 cases / 8287 frames | PASS |
+
+Open integrator follow-ups (not unit work):
+
+- Graduate shaders into `x264-vulkan/vulkan/` (CMake stage + dispatch
+  case in `dct_parity.cpp`), including the one-line `cavlc_packet`
+  dispatch that closes the "Unknown kernel test" failure, and update
+  `INVENTORY.md` rows.
+- Fix the four `cabac.comp` inter-path defects U08 documented
+  (hardcoded decisions 14/15/16, boolean cbf contexts, capped-median
+  mvd contexts, no B syntax) — either by adopting U08's sequences or
+  by retiring the wx264-native CABAC shader in favour of U01+U08.
+- Performance pass: several units are deliberately sequential
+  (single invocation). Any parallelisation must re-prove parity.
+
 ## Risks
 
 - **Sequential algorithms on GPU**: CABAC, ME walk, trellis and rate

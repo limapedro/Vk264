@@ -23,3 +23,12 @@ target_compile_features(byteexact_selftest PRIVATE cxx_std_17)
 enable_testing()
 add_test(NAME byteexact_harness_selftest
          COMMAND byteexact_selftest "${selftest_spv}")
+
+# All 16 campaign units (each keeps its standalone CMakeLists; nested
+# project() calls are intentional so units also build on their own).
+foreach(unit IN ITEMS cabac-arith pixel-scores predict-lossless mc-weighted
+                      mvpred-b deblock-frame cavlc cabac-syntax
+                      macroblock-lossless me-multiref frame-lowres set-sei
+                      analyse rdo-trellis ratecontrol slicetype)
+    add_subdirectory(${unit})
+endforeach()
