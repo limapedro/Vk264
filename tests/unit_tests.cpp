@@ -1,0 +1,153 @@
+// GPU-free unit tests for the pure host modules (schedule, two-pass
+// planner, frame source). Registered with CTest when BUILD_TESTING is on;
+// they need no Vulkan device, Python, or FFmpeg.
+
+#include "../src/frame_source.hpp"
+#include "../src/schedule.hpp"
+#include "../src/twopass.hpp"
+
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+int failures = 0;
+void check(bool condition, const char* what) {
+    if (!condition) {
+        std::cerr << "FAIL: " << what << "\n";
+        ++failures;
+    }
+}
+
+void testScheduleNoB() {
+    auto order = buildSchedule(5, 2, 4, false);
+    check(order.size() == 5, "no-B schedule length");
+    for (std::uint32_t d = 0; d < 5; ++d) {
+        check(order[d].display == d && !order[d].b, "no-B display order");
+        check(order[d].frameNum == d % 2, "no-B frameNum wraps at GOP");
+    }
+}
+
+void testScheduleB() {
+    // One B between anchors: display I B P P (gop 4); the B waits for its
+    // future anchor (display 2), so encode order is I P B P.
+    auto order = buildSchedule(4, 4, 4, true);
+    check(order.size() == 4, "B schedule length");
+    const std::uint32_t expectDisplay[4] = {0, 2, 1, 3};
+    const bool expectB[4] = {false, false, true, false};
+    for (int i = 0; i < 4; ++i) {
+        check(order[i].display == expectDisplay[i], "B encode order");
+        check(order[i].b == expectB[i], "B flags");
+    }
+    // POC is 2*display for anchors and the B alike.
+    for (const auto& p : order) check(p.poc == 2u * p.display, "B poc = 2*display");
+    // The B (display 1) must reference the future anchor (display 2, just
+    // encoded -> its slot) as list1 and the past anchor as list0.
+    const Pic& b = order[2];
+    check(b.l1 == b.col, "B list1 == col slot");
+    check(b.l0 != b.l1, "B list0 != list1");
+    // Anchors keep monotonic frame_num; the B repeats its next anchor's.
+    check(order[0].frameNum == 0 && order[1].frameNum == 1 && order[3].frameNum == 2,
+          "anchor frame_num monotonic");
+    check(b.frameNum == 1, "B frame_num repeats following anchor");
+}
+
+void testScheduleBPartialGop() {
+    // 6 frames, gop 4: second GOP is display 4(I) 5(P, last -> anchor).
+    auto order = buildSchedule(6, 4, 4, true);
+    check(order.size() == 6, "partial GOP length");
+    const std::uint32_t expectDisplay[6] = {0, 2, 1, 3, 4, 5};
+    for (int i = 0; i < 6; ++i) check(order[i].display == expectDisplay[i], "partial GOP order");
+    check(!order.back().b, "last frame of short GOP is an anchor");
+}
+
+void testPlannerConstant() {
+    // Identical frames at calibration QP: planned QP must hover at the
+    // calibration QP and predicted bits must land near the target.
+    const std::uint32_t frames = 8;
+    std::vector<std::uint32_t> bitsA(frames, 8000), bitsB(frames, 8000);
+    TwoPassParams params;
+    auto luma = [](std::uint32_t) -> const unsigned char* {
+        static const unsigned char flat[64 * 64] = {};
+        return flat;
+    };
+    auto res = planTwoPass(bitsA, bitsB, 34, 34, 8000.0 * frames, 4, 64, 64, params, luma);
+    check(res.plannedQp.size() == frames, "planner output length");
+    for (auto qp : res.plannedQp) check(qp >= 32 && qp <= 36, "planner QP near calibration");
+    check(std::abs(res.predictedFinalBits - 8000.0 * frames) < 0.05 * 8000.0 * frames,
+          "planner predicted total near target");
+}
+
+void testPlannerDuplicatePinning() {
+    // Frame 1 is an exact duplicate of frame 0 (same luma): its planned QP
+    // must equal frame 0's even though its probe bits differ wildly.
+    const std::uint32_t frames = 4;
+    std::vector<std::uint32_t> bitsA = {4000, 16000, 4000, 4000};
+    std::vector<std::uint32_t> bitsB = {4000, 16000, 4000, 4000};
+    static unsigned char luma0[64 * 64];
+    static unsigned char lumaOther[64 * 64];
+    for (auto& v : luma0) v = 100;
+    for (auto& v : lumaOther) v = 200;
+    auto luma = [&](std::uint32_t i) -> const unsigned char* {
+        return (i == 0 || i == 1) ? luma0 : lumaOther; // frames 2,3 also identical to each other
+    };
+    TwoPassParams params;
+    params.dither = 0;
+    auto res = planTwoPass(bitsA, bitsB, 34, 34, 4000.0 * 4 * 2, 4, 64, 64, params, luma);
+    check(res.plannedQp[1] == res.plannedQp[0], "duplicate frame pinned to previous QP");
+    check(res.plannedQp[3] == res.plannedQp[2], "second duplicate pair pinned");
+}
+
+void testPlannerThrowsOnEmpty() {
+    bool threw = false;
+    try {
+        TwoPassParams params;
+        planTwoPass({}, {}, 34, 34, 1000.0, 4, 64, 64, params,
+                    [](std::uint32_t) -> const unsigned char* { return nullptr; });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "planner rejects empty probes");
+}
+
+void testFrameSource() {
+    const char* path = "wx264_unit_frame_source.yuv";
+    const std::uint32_t frameBytes = 24; // 4x4 luma + 2x 2x2 chroma
+    {
+        std::ofstream out(path, std::ios::binary);
+        for (std::uint32_t f = 0; f < 4; ++f)
+            for (std::uint32_t i = 0; i < frameBytes; ++i)
+                out.put(char(f * 40 + i));
+    }
+    FrameSource src(path, frameBytes, 2); // tiny cache forces eviction+re-read
+    check(src.frame(0)[0] == 0 && src.frame(0)[23] == 23, "frame 0 contents");
+    check(src.frame(3)[0] == 120, "frame 3 contents");
+    check(src.frame(1)[5] == 45, "frame 1 after eviction");
+    check(src.frame(0)[1] == 1, "frame 0 re-read after eviction");
+    bool threw = false;
+    try {
+        (void)src.frame(99);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "short read throws");
+    std::remove(path);
+}
+} // namespace
+
+int main() {
+    testScheduleNoB();
+    testScheduleB();
+    testScheduleBPartialGop();
+    testPlannerConstant();
+    testPlannerDuplicatePinning();
+    testPlannerThrowsOnEmpty();
+    testFrameSource();
+    if (failures) {
+        std::cerr << failures << " unit test(s) failed\n";
+        return 1;
+    }
+    std::cout << "all unit tests passed\n";
+    return 0;
+}

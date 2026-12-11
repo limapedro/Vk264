@@ -31,12 +31,13 @@ foreach(pass RANGE 0 2)
 endforeach()
 
 add_custom_target(wx264_shaders DEPENDS ${shaders})
-add_executable(wx264 src/main.cpp src/gpu.cpp)
+add_executable(wx264 src/main.cpp src/gpu.cpp
+    src/encode_loop.hpp src/frame_source.hpp src/schedule.hpp src/twopass.hpp)
 add_dependencies(wx264 wx264_shaders)
 target_link_libraries(wx264 PRIVATE Vulkan::Vulkan)
 target_compile_features(wx264 PRIVATE cxx_std_17)
 target_compile_definitions(wx264 PRIVATE WX_SHADER_DIR="${shader_dir}"
-    WX_BG_PRELOAD WX_RING)
+    WX_RING)
 if(MSVC)
     target_compile_options(wx264 PRIVATE /W4)
 else()
@@ -55,6 +56,13 @@ if(BUILD_TESTING)
     # reconstruction suite (e.g. headless CI). They exit before Vulkan init.
     add_test(NAME cli_help COMMAND $<TARGET_FILE:wx264> --help)
     add_test(NAME cli_list_presets COMMAND $<TARGET_FILE:wx264> --list-presets)
+
+    # GPU-free unit tests for the pure host modules (schedule, two-pass
+    # planner, frame source). They exercise CPU-side logic on any machine.
+    add_executable(wx264_unit_tests tests/unit_tests.cpp)
+    target_compile_features(wx264_unit_tests PRIVATE cxx_std_17)
+    add_test(NAME unit_tests COMMAND $<TARGET_FILE:wx264_unit_tests>
+             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
     find_package(Python3 COMPONENTS Interpreter)
     find_program(FFMPEG ffmpeg)

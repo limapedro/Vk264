@@ -1,7 +1,11 @@
 #include "presets.hpp"
 #include "encoder_backend.hpp"
 #include "cavlc_codes.hpp"
+#include "encode_loop.hpp"
+#include "frame_source.hpp"
 #include "profile.hpp"
+#include "schedule.hpp"
+#include "twopass.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -9,6 +13,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -17,7 +22,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -276,29 +280,12 @@ int main(int argc, char** argv) try {
                   << ",\"max_qp\":" << result.maxQp << ",\"inter_8x8_blocks\":" << result.inter8x8Blocks << "}\n";
         return 0;
     }
-    // Read the whole source once: per-frame ifstream::read of multi-MB frames
-    // shows up as host overhead between GPU submissions at 1080p.
-    std::vector<char> source(static_cast<std::size_t>(frameCount) * frameBytes);
-#ifdef WX_BG_PRELOAD
-    std::exception_ptr loadError;
-    std::thread loader([&] {
-        try {
-            std::ifstream input(inputPath, std::ios::binary);
-            if (!input) throw std::runtime_error("Could not open input");
-            if (!input.read(source.data(), static_cast<std::streamsize>(source.size())))
-                throw std::runtime_error("Could not read source frames");
-        } catch (...) {
-            loadError = std::current_exception();
-        }
-    });
-#else
-    {
-        std::ifstream input(inputPath, std::ios::binary);
-        if (!input) throw std::runtime_error("Could not open input");
-        if (!input.read(source.data(), static_cast<std::streamsize>(source.size())))
-            throw std::runtime_error("Could not read source frames");
-    }
-#endif
+    // Bounded-memory streaming source: frames are read on demand into a
+    // small cache instead of holding the whole clip in RAM (the former
+    // preload cost ~3.1 MB/frame at 1080p for the entire encode). Probe
+    // passes are sequential and the B encode order revisits frames within
+    // a couple of positions, so a small cache serves every access pattern.
+    FrameSource source(inputPath.string(), frameBytes);
     // ---- Offline probe stage -----------------------------------------
     // x264's rate-control notes (doc/ratecontrol.txt) define complexity as
     // frame size at constant QP and predict size at another QP via qscale =
@@ -336,42 +323,25 @@ int main(int argc, char** argv) try {
                 if (!probeOutput.write(frame.annexB, frame.bytes))
                     throw std::runtime_error("Could not write probe H.264 frame");
             };
-#ifdef WX_RING
-            const bool ring = probeGpu.ringEnabled();
-            const auto ringDepth = probeGpu.ringDepth();
-#else
-            const bool ring = false;
-            constexpr std::uint32_t ringDepth = 0u;
-#endif
-            for (probeConfig.frameIndex = 0; probeConfig.frameIndex < frameCount; ++probeConfig.frameIndex) {
+            const auto sequential = buildSchedule(frameCount, probeConfig.gop,
+                                                  probeConfig.references, false);
+            EncodeHooks hooks;
+            hooks.prepare = [&](const Pic& pic) {
+                probeConfig.frameIndex = pic.display;
 #ifdef WX_RING
                 probeGpu.beginFrame(probeConfig.frameIndex);
-#endif
-                std::copy_n(source.data() + static_cast<std::size_t>(probeConfig.frameIndex) * frameBytes,
-                            frameBytes,
-#ifdef WX_RING
-                            probeGpu.input(probeConfig.frameIndex)
+                std::copy_n(source.frame(probeConfig.frameIndex), frameBytes,
+                            probeGpu.input(probeConfig.frameIndex));
 #else
-                            probeGpu.input()
+                std::copy_n(source.frame(probeConfig.frameIndex), frameBytes,
+                            probeGpu.input());
 #endif
-                );
-                auto frame = probeGpu.encode(probeConfig);
-                if (ring) {
-                    if (probeConfig.frameIndex >= ringDepth)
-                        record(frame, probeConfig.frameIndex - ringDepth);
-                } else {
-                    record(frame, probeConfig.frameIndex);
-                }
-            }
-#ifdef WX_RING
-            if (ring) {
-                auto drained = probeGpu.drainAll(frameCount);
-                const auto expected = std::min<std::uint32_t>(ringDepth, frameCount);
-                if (drained.size() != expected) throw std::runtime_error("Unexpected probe ring drain size");
-                for (std::uint32_t k = 0; k < drained.size(); ++k)
-                    record(drained[k], frameCount - std::uint32_t(drained.size()) + k);
-            }
-#endif
+                return probeConfig;
+            };
+            hooks.consume = [&](const EncodedFrame& frame, const Pic& completed) {
+                record(frame, completed.display);
+            };
+            runEncodeLoop(probeGpu, sequential, hooks, frameCount);
             probeOutput.close();
             if (!probeOutput) throw std::runtime_error("Could not finalize probe H.264 output");
             return bytes;
@@ -388,184 +358,21 @@ int main(int argc, char** argv) try {
         else bitsB = bitsA;
         probeSeconds = seconds(probeStart);
 
-        for (std::uint32_t value : bitsB) sumB += double(std::max(value, 1u));
-        fittedSlope = twoPassSlope;
-        if (calibrationQp != baseQp && sumB > 0.0 && sumA > 0.0) {
-            // Parameter sets, AUD and SEI do not scale with QP.  Fit the
-            // slope on the most complex quartile only, where that fixed
-            // overhead is negligible compared with quantizer-dependent bits.
-            // Fitting all frames biases the slope upward and then underpredicts
-            // the bit cost of lowering QP on cheap frames.
-            std::vector<std::uint32_t> order(frameCount);
-            std::iota(order.begin(), order.end(), 0u);
-            std::partial_sort(order.begin(), order.begin() + std::max<std::size_t>(1, frameCount / 4),
-                              order.end(), [&](std::uint32_t a, std::uint32_t b) {
-                                  return bitsA[a] > bitsA[b];
-                              });
-            double signalA = 0.0, signalB = 0.0;
-            for (std::size_t k = 0; k < std::max<std::size_t>(1, frameCount / 4); ++k) {
-                signalA += double(std::max(bitsA[order[k]], 1u));
-                signalB += double(std::max(bitsB[order[k]], 1u));
-            }
-            double ratio = std::log2(signalB / signalA);
-            if (std::abs(ratio) > 0.01) {
-                // A lower QP probe produces MORE bits; both directions gives
-                // the same positive QP-per-doubling slope.
-                double measured = std::abs(double(int(calibrationQp) - int(baseQp))) / std::abs(ratio);
-                if (measured >= 3.0 && measured <= 12.0) fittedSlope = measured;
-            }
-        }
-
-        // ---- Fit the rate model and plan one QP per frame -----------------
-        // Complexity blur was tried here (x264's cplxblur): at alpha=1.0 it
-        // introduces QP variation and overshoots the rate by ~12%, and at
-        // alpha=0.6 by ~17-20%.  Measured and reverted; see the roadmap's
-        // rejected qcomp arms.  Duplicate pinning below is the cheap version
-        // that keeps identical pictures at identical QP without that cost.
-        std::vector<double> weight(frameCount), qp(frameCount);
-        double totalWeight = 0.0;
-        for (std::uint32_t i = 0; i < frameCount; ++i) {
-            // x264 2pass uses complexity^0.6; the pure rate model is ^1.0.
-            // IDR frames get an optional extra share, paid for by P frames
-            // through the global scale.
-            weight[i] = std::pow(bitsB[i], twoPassAlpha) * ((i % config.gop == 0u) ? twoPassIdrBoost : 1.0);
-            totalWeight += weight[i];
-        }
-        if (!(totalWeight > 0.0) || !std::isfinite(totalWeight))
-            throw std::runtime_error("Two-pass probe produced no measurable complexity");
-        const double scale = targetTotal / totalWeight;
-        for (std::uint32_t i = 0; i < frameCount; ++i) {
-            double bits = double(std::max(bitsB[i], 1u));
-            qp[i] = std::clamp(double(calibrationQp) - fittedSlope * std::log2(scale * weight[i] / bits),
-                               0.0, 51.0);
-        }
-        // Duplicate-cadence pinning.  30->60 duplicated capture alternates
-        // between near-identical frames that cost ~4x and ~1/20 of the per
-        // frame budget.  A repeated picture carries no new information, so
-        // assigning it a different QP only makes the plan chase that
-        // alternation.  Compare a 16x16 luma grid; exact duplicates average 0.
-        if (frameCount > 1) {
-            constexpr int grid = 16;
-            for (std::uint32_t i = 1; i < frameCount; ++i) {
-                const char* prev = source.data() + std::size_t(i - 1) * frameBytes;
-                const char* cur = source.data() + std::size_t(i) * frameBytes;
-                double diff = 0.0;
-                for (int gy = 0; gy < grid; ++gy) {
-                    const std::size_t y = std::size_t((2 * gy + 1) * height / (2 * grid));
-                    for (int gx = 0; gx < grid; ++gx) {
-                        const std::size_t x = std::size_t((2 * gx + 1) * width / (2 * grid));
-                        const std::size_t pos = y * width + x;
-                        diff += std::abs(int(static_cast<unsigned char>(prev[pos])) -
-                                         int(static_cast<unsigned char>(cur[pos])));
-                    }
-                }
-                if (diff <= 2.0 * grid * grid) qp[i] = qp[i - 1];
-            }
-        }
-        if (twoPassSmooth) {
-            double step = double(twoPassSmooth);
-            for (std::uint32_t i = 1; i < frameCount; ++i)
-                qp[i] = std::clamp(qp[i], std::max(0.0, qp[i - 1] - step),
-                                            std::min(51.0, qp[i - 1] + step));
-        }
-        // Per-frame bit model from the two fixed-QP probes.  A single global
-        // exponential misses that high QP turns more blocks into P-skip, so
-        // the bit-vs-QP curve is much steeper above the operating point than
-        // below it; interpolating the two measured points per frame fixes the
-        // rate without adding a third encode.  Clamp the extrapolation to a
-        // physically plausible 4..14 QP per factor-of-two range.
-        const double qa = double(std::min(baseQp, calibrationQp));
-        const double qb = double(std::max(baseQp, calibrationQp));
-        auto bitsAt = [&](std::uint32_t i, double q) {
-            const double lowProbe = calibrationQp < baseQp
-                ? std::log2(double(std::max(bitsB[i], 1u)))
-                : std::log2(double(std::max(bitsA[i], 1u)));
-            const double highProbe = calibrationQp < baseQp
-                ? std::log2(double(std::max(bitsA[i], 1u)))
-                : std::log2(double(std::max(bitsB[i], 1u)));
-            double slope = qb > qa && std::abs(highProbe - lowProbe) > 0.02
-                ? (highProbe - lowProbe) / (qb - qa) : -1.0 / fittedSlope;
-            slope = std::clamp(slope, -1.0 / 4.0, -1.0 / 14.0);
-            return std::exp2(lowProbe + slope * (q - qa));
-        };
-        // Clamping and smoothing distort the sum of predicted bits; rebalance
-        // with a uniform QP shift (still no per-frame feedback in pass 2).
-        for (int pass = 0; pass < 2; ++pass) {
-            double predicted = 0.0;
-            for (std::uint32_t i = 0; i < frameCount; ++i) predicted += bitsAt(i, qp[i]);
-            if (!(predicted > 0.0) || !std::isfinite(predicted)) break;
-            double correction = -fittedSlope * std::log2(targetTotal / predicted);
-            for (std::uint32_t i = 0; i < frameCount; ++i)
-                qp[i] = std::clamp(qp[i] + correction, 0.0, 51.0);
-        }
-        predictedFinal = 0.0;
-        for (std::uint32_t i = 0; i < frameCount; ++i) predictedFinal += bitsAt(i, qp[i]);
-        plannedQp.resize(frameCount);
-        if (twoPassDither) {
-            // Integer QPs can leave several percent of rate on the table (a
-            // single step is ~1.4x bits). Spend the fractional part by giving
-            // a lower QP to the frames with the largest bit savings, and
-            // round up the cheap ones until the modelled total matches.
-            std::vector<double> lowBits(frameCount), saving(frameCount), gain(frameCount);
-            std::vector<std::uint32_t> qpFloor(frameCount);
-            double lowTotal = 0.0, totalSaving = 0.0, totalGain = 0.0;
-            for (std::uint32_t i = 0; i < frameCount; ++i) {
-                // A frame clamped to the H.264 QP ceiling must stay there:
-                // flooring it to 50 would spend ~14% more bits than planned.
-                qpFloor[i] = qp[i] >= 51.0 ? 51u
-                          : static_cast<std::uint32_t>(std::clamp(std::floor(qp[i]), 0.0, 50.0));
-                lowBits[i] = bitsAt(i, double(qpFloor[i]));
-                saving[i] = qpFloor[i] >= 51u ? 0.0 : lowBits[i] - bitsAt(i, double(qpFloor[i]) + 1.0);
-                gain[i] = qpFloor[i] <= 0u ? 0.0 : bitsAt(i, double(qpFloor[i]) - 1.0) - lowBits[i];
-                lowTotal += lowBits[i];
-                totalSaving += saving[i];
-                totalGain += gain[i];
-            }
-            std::vector<std::uint32_t> chosen(qpFloor);
-            std::vector<std::uint32_t> order(frameCount);
-            std::iota(order.begin(), order.end(), 0u);
-            if (lowTotal > targetTotal) {
-                // Spend the fractional budget: raise QP on the frames that
-                // save the fewest bits first.
-                double remove = std::clamp(lowTotal - targetTotal, 0.0, totalSaving);
-                std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
-                    return saving[a] < saving[b];
-                });
-                for (std::uint32_t index : order) {
-                    if (remove <= 0.0) break;
-                    if (saving[index] <= 0.0) continue;
-                    chosen[index] += 1u;
-                    remove -= saving[index];
-                }
-            } else if (lowTotal < targetTotal) {
-                // Symmetric case: the floor left us short of the target, so
-                // lower QP on the frames that add the fewest bits first.
-                double add = std::clamp(targetTotal - lowTotal, 0.0, totalGain);
-                std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
-                    return gain[a] < gain[b];
-                });
-                for (std::uint32_t index : order) {
-                    if (add <= 0.0) break;
-                    if (gain[index] <= 0.0) continue;
-                    chosen[index] -= 1u;
-                    add -= gain[index];
-                }
-            }
-            plannedQp.swap(chosen);
-        } else {
-            for (std::uint32_t i = 0; i < frameCount; ++i)
-                plannedQp[i] = static_cast<std::uint32_t>(std::lround(qp[i]));
-        }
+        const TwoPassParams params{twoPassAlpha, twoPassIdrBoost, twoPassSlope,
+                                   twoPassSmooth, twoPassDither};
+        auto plan = planTwoPass(bitsA, bitsB, baseQp, calibrationQp, targetTotal,
+                                config.gop, width, height, params,
+                                [&](std::uint32_t i) { return source.frame(i); });
+        fittedSlope = plan.fittedSlope;
+        sumB = plan.sumBitsB;
+        predictedFinal = plan.predictedFinalBits;
+        plannedQp = std::move(plan.plannedQp);
     }
 
     auto init = Clock::now();
     EncoderGpu gpu(config, !reconPath.empty(), {}, useTimestamps);
     RT("main: gpu constructed");
     double initSeconds = seconds(init);
-#ifdef WX_BG_PRELOAD
-    loader.join();
-    if (loadError) std::rethrow_exception(loadError);
-#endif
     std::ofstream output(outputPath, std::ios::binary);
     if (!output) throw std::runtime_error("Could not open H.264 output");
     std::ofstream recon;
@@ -595,58 +402,16 @@ int main(int argc, char** argv) try {
     std::array<unsigned char, 256> thumbnail{}, previousThumbnail{};
     bool haveThumbnail = false;
     const std::uint32_t baseAq = config.aq;
-    // Encode schedule.  Without B frames this is plain display order and the
-    // existing bitstream is byte-identical.  With one B, each GOP is emitted
-    // I, P, B, P, B ... so the B can predict from its future anchor.
-    struct Pic { std::uint32_t display; bool b; std::uint32_t frameNum, poc, l0, l1, col; };
-    std::vector<Pic> order;
-    if (bFrames != 0u) {
-        const std::uint32_t slotCount = config.references + 1u;
-        std::uint32_t anchorCount = 0;
-        std::uint32_t anchorSlot = 0; // GPU slot of the most recent anchor picture
-        for (std::uint32_t base = 0; base < frameCount; base += config.gop) {
-            const std::uint32_t end = std::min(frameCount, base + config.gop);
-            for (std::uint32_t d = base; d < end; ++d) {
-                const bool last = d + 1u >= end;
-                const bool anchor = ((d - base) % 2u == 0u) || last;
-                if (anchor) {
-                    order.push_back({d, false, anchorCount, 2u * d, 0u, 0u, 0u});
-                    ++anchorCount;
-                    anchorSlot = (anchorSlot + 1u) % slotCount;
-                } else {
-                    // This B is displayed before the next anchor; that anchor
-                    // is its L1 reference and has not been encoded at schedule
-                    // build time, so its slot is the next one in the ring.
-                    // H.264 B list0 is ordered by POC, so the older (past)
-                    // anchor is list0[0] and the just-encoded future anchor
-                    // is list1[0].
-                    const std::uint32_t prevSlot = (anchorSlot + slotCount - 1u) % slotCount;
-                    // A non-reference B repeats the frame_num of the anchor
-                    // just decoded before it (the next anchor in display
-                    // order), which is anchorCount after that anchor's push.
-                    order.push_back({d, true, anchorCount, 2u * d,
-                                     prevSlot, anchorSlot, anchorSlot});
-                }
-            }
-        }
-        // Reorder to encode order: a B displayed before an anchor must wait
-        // for that anchor (its L1 reference) to be encoded first.
-        std::vector<Pic> encodeOrder;
-        for (std::size_t i = 0; i < order.size(); ++i)
-            if (!order[i].b) {
-                encodeOrder.push_back(order[i]);
-                if (i > 0u && order[i - 1u].b) encodeOrder.push_back(order[i - 1u]);
-            }
-        order = std::move(encodeOrder);
-    } else {
-        for (std::uint32_t d = 0; d < frameCount; ++d)
-            order.push_back({d, false, d % config.gop, 0u, 0u, 0u, 0u});
-    }
+    // Encode schedule (see schedule.hpp): plain display order without B
+    // frames, I,P,B,P... in encode order with them.
+    const auto order = buildSchedule(frameCount, config.gop, config.references, bFrames != 0u);
     std::vector<std::vector<char>> reconByDisplay(bFrames ? frameCount : 0u);
     std::uint32_t lastAnchorQp = config.initialQp;
-    for (const auto& pic : order) {
+    std::deque<Clock::time_point> starts;
+    EncodeHooks hooks;
+    hooks.prepare = [&](const Pic& pic) {
         config.frameIndex = pic.display;
-        auto start = Clock::now();
+        starts.push_back(Clock::now());
         FrameConfig frameConfig = config;
         if (twoPass || pic.b) {
             // QP+1 on the wire: 0 means "no plan".  B frames borrow their
@@ -658,58 +423,54 @@ int main(int argc, char** argv) try {
 #ifdef WX_RING
         if (!pic.b) gpu.beginFrame(config.frameIndex);
 #endif
-        const auto* luma = reinterpret_cast<const unsigned char*>(
-            source.data() + static_cast<std::size_t>(config.frameIndex) * frameBytes);
-        sampleThumbnail(luma, config.width, config.width, config.height, thumbnail);
+        const unsigned char* pixels = source.frame(config.frameIndex);
+        sampleThumbnail(pixels, config.width, config.width, config.height, thumbnail);
         const bool duplicate = haveThumbnail && thumbnailDuplicate(previousThumbnail, thumbnail);
         previousThumbnail = thumbnail;
         haveThumbnail = true;
         frameConfig.aq = baseAq | (duplicate ? duplicateFrameFlag : 0u);
         WX_PROF_START(copyIn);
-        std::copy_n(source.data() + static_cast<std::size_t>(config.frameIndex) * frameBytes,
-                    frameBytes,
 #ifdef WX_RING
-                    gpu.input(config.frameIndex)
+        std::copy_n(pixels, frameBytes, gpu.input(config.frameIndex));
 #else
-                    gpu.input()
+        std::copy_n(pixels, frameBytes, gpu.input());
 #endif
-        );
         WX_PROF_ADD(copyIn);
+        return frameConfig;
+    };
+    hooks.pictureInfo = [](const Pic& pic) {
         PictureInfo info{};
         info.b = pic.b; info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
         info.list0Slot = pic.l0; info.list1Slot = pic.l1; info.colSlot = pic.col;
-        auto frame = gpu.encode(frameConfig, info);
+        return info;
+    };
+    hooks.consume = [&](const EncodedFrame& frame, const Pic& completed) {
+        auto start = starts.front();
+        starts.pop_front();
         // Per-frame diagnostics must stay opt-in: harness/check.py treats any
         // stderr output as failure, and at 60 fps this was pure log spam.
-        if (pic.b && envFlag("WX264_DEBUG"))
-            std::cerr << "BFRAME display=" << config.frameIndex << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
+        if (completed.b && envFlag("WX264_DEBUG"))
+            std::cerr << "BFRAME display=" << completed.display << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         WX_PROF_START(h264Write);
         if (frame.bytes && !output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write H.264 frame");
         WX_PROF_ADD(h264Write);
-        if (!pic.b) lastAnchorQp = frame.qp;
+        if (!completed.b) lastAnchorQp = frame.qp;
         WX_PROF_START(reconWrite);
         if (bFrames) {
             if (frame.reconstruction)
-                reconByDisplay[config.frameIndex].assign(frame.reconstruction,
+                reconByDisplay[completed.display].assign(frame.reconstruction,
                                                          frame.reconstruction + reconBytes);
         } else if (frame.reconstruction && !recon.write(frame.reconstruction, reconBytes))
             throw std::runtime_error("Could not write reconstruction frame");
         WX_PROF_ADD(reconWrite);
         account(frame);
         frameMs.push_back(seconds(start) * 1000);
-    }
+    };
+    runEncodeLoop(gpu, order, hooks, frameCount);
     if (bFrames) for (const auto& displayRecon : reconByDisplay)
         if (!displayRecon.empty() && !recon.write(displayRecon.data(), displayRecon.size()))
             throw std::runtime_error("Could not write reconstruction frame");
-#ifdef WX_RING
-    for (const auto& frame : gpu.drainAll(frameCount)) {
-        WX_PROF_START(h264Write);
-        if (!output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write drained H.264 frame");
-        WX_PROF_ADD(h264Write);
-        account(frame);
-    }
-#endif
     output.close();
     if (recon.is_open()) recon.close();
     if (!output || !recon) throw std::runtime_error("Could not finalize output files");
