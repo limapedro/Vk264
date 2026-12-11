@@ -1,0 +1,227 @@
+// me_multiref.comp -- multi-reference ME selection (encoder/me.c +
+// encoder/analyse.c loops) over per-reference results.
+// Byte-exact port campaign unit U10. See README.md for the full contract.
+//
+// Model boundary (documented choice): single-reference DIA/HEX/UMH/ESA/TESA
+// search and subpel interpolation (mc get_ref) are already byte-exact in
+// motion_search.comp / motion_sampling.glsl. This shader consumes, per
+// reference, the motion-compensated samples at the start MV and at the
+// final candidate MV (the `src` that COST_MV_SATD feeds to mbcmp), plus
+// per-plane x264_weight_t parameters, and performs exactly:
+//   * weighted-prediction adjustment (mc.c mc_weight / opscale) applied to
+//     those samples before the SAD, as get_ref/weightfn do in me.c;
+//   * COST_MV_SATD chroma gating (me.c refine_subpel): chroma U is added
+//     only if b_chroma_me && luma_cost < bcost, V only if still < bcost;
+//   * the SATD recompute gate and (bcost*7)>>3 > *p_halfpel_thresh early
+//     termination / threshold tightening of refine_subpel (me.c:925-944),
+//     with the p16x16 caller's i_ref_cost adjustment of the shared
+//     threshold (analyse.c:1270-1310);
+//   * x264_me_refine_qpel's `cost -= i_ref_cost` for i_pixel <= PIXEL_8x8
+//     (me.c:801-810);
+//   * the multi-reference winner loop: cost += i_ref_cost, then
+//     `if (m.cost < best.cost) copy` -- strict <, so ties keep the
+//     earliest reference in i_ref order (analyse.c p16x16/p8x8-mixed/
+//     p16x8/p8x16 loops).
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer BufIn { uint inp[]; };
+layout(std430, binding = 1) writeonly buffer BufOut { uint outp[]; };
+layout(push_constant) uniform Push { uint nCases; } push;
+
+// ---- layout contract (must match me_multiref_parity.cpp) ----
+// Case stride 8640 words:
+//   header 32 words:
+//     [0] nRef (1..5)        [1] i_pixel enum      [2] mode (0=search_ref,1=refine_qpel)
+//     [3] b_chroma_me flag   [4] chroma444         [5] threshEnabled
+//     [6] useSatdDiff        [7] dirCand           [8] odir
+//     [9] threshInit         [10..31] zero
+//   fenc at +32: luma 256 @32, U 256 @288, V 256 @544 (byte per word)
+//   per-ref block r at +800 + r*1568, 1568 words:
+//     header 32: [0]startCost [1]costMvStart [2]costMvCand [3]iRefCost
+//                [4]mvStartX [5]mvStartY [6]mvCandX [7]mvCandY
+//                [8..19] weights luma/U/V: {enabled,scale,denom,offset} x3
+//                [20..31] zero
+//     planes 256 each: lumaStart@32 lumaCand@288 UStart@544 UCand@800
+//                      VStart@1056 VCand@1312
+// Output stride 64 words per case:
+//   [0]bestRef [1]bestMvX [2]bestMvY [3]bestCostInclRef [4]bestCostMv
+//   [5]bestRefCost [6]threshFinal [7]earlyExitMask (bit r)
+//   [8+r] perRefEarlyExit   [13+r] perRefChromaMask (bit0=U added,bit1=V added,
+//                             mask of the evaluation that produced final bcost)
+//   [18+r] perRefCostExclRef [23+r] perRefCostInclRef
+//   [28+r] perRefMvX [33+r] perRefMvY [38+r] perRefCostMv   (r in 0..4)
+const int CASE_STRIDE = 8640;
+const int REF_BASE = 800;
+const int REF_STRIDE = 1568;
+const int OUT_STRIDE = 64;
+const int COST_MAX = 1 << 28;
+const int INT_MAXI = 2147483647;
+
+const ivec2 pixSize[7] = ivec2[7](ivec2(16,16), ivec2(16,8), ivec2(8,16), ivec2(8,8),
+                                 ivec2(8,4), ivec2(4,8), ivec2(4,4));
+
+int inpI(uint idx) { return int(inp[idx]); }
+
+// mc.c mc_weight(): opscale / opscale_noden, x264_clip_pixel (8-bit).
+int weightedPixel(int px, ivec4 w) {
+    if (w.x == 0) return px;                       // weightfn == NULL
+    int scale = w.y, denom = w.z, offset = w.w;
+    int v;
+    if (denom >= 1) v = ((px * scale + (1 << (denom - 1))) >> denom) + offset;
+    else            v = px * scale + offset;
+    return clamp(v, 0, 255);
+}
+
+int sadPlane(uint fencBase, uint refBase, int w, int h, ivec4 weight) {
+    int sum = 0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint o = uint(y * 16 + x); // planes stored 16-wide, used region at origin
+            int f = inpI(fencBase + o) & 255;
+            int r = weightedPixel(inpI(refBase + o) & 255, weight);
+            sum += abs(f - r);
+        }
+    return sum;
+}
+
+// COST_MV_SATD (me.c:826-863) cost assembly + chroma gating. Returns cost;
+// mask receives bit0 if U was added, bit1 if V was added.
+int gatedCost(int bcost, int lumaSad, int mvCost, int uSad, int vSad,
+              bool bChromaMe, out int mask) {
+    int cost = lumaSad + mvCost;
+    mask = 0;
+    if (bChromaMe && cost < bcost) {
+        cost += uSad; mask |= 1;
+        if (cost < bcost) { cost += vSad; mask |= 2; }
+    }
+    return cost;
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= push.nCases) return;
+    uint cb = c * uint(CASE_STRIDE);
+    uint ob = c * uint(OUT_STRIDE);
+
+    int nRef = inpI(cb + 0);
+    int iPixel = inpI(cb + 1);
+    int mode = inpI(cb + 2);              // 0 search_ref, 1 refine_qpel
+    bool bChromaFlag = inpI(cb + 3) != 0;
+    bool chroma444 = inpI(cb + 4) != 0;
+    bool threshOn = inpI(cb + 5) != 0;
+    bool useSatdDiff = inpI(cb + 6) != 0;
+    int dirCand = inpI(cb + 7);
+    int odir = inpI(cb + 8);
+    int thresh = inpI(cb + 9);
+
+    ivec2 sz = pixSize[iPixel];
+    int bw = sz.x, bh = sz.y;
+    // me.c:872: b_chroma_me = b_chroma_me && (i_pixel <= PIXEL_8x8 || CHROMA444)
+    bool bChromaMe = bChromaFlag && (iPixel <= 3 || chroma444);
+    int cw = chroma444 ? bw : bw >> 1;
+    int ch = chroma444 ? bh : bh >> 1;
+
+    uint fencY = cb + 32, fencU = cb + 288, fencV = cb + 544;
+
+    int bestCost = INT_MAXI;
+    int bestRef = -1, bestMvX = 0, bestMvY = 0, bestCostMv = 0, bestRefCost = 0;
+    int earlyMask = 0;
+
+    for (int r = 0; r < nRef; ++r) {
+        uint rb = cb + uint(REF_BASE + r * REF_STRIDE);
+        int startCost = inpI(rb + 0);
+        int costMvStart = inpI(rb + 1);
+        int costMvCand = inpI(rb + 2);
+        int refCost = inpI(rb + 3);
+        int mvSX = inpI(rb + 4), mvSY = inpI(rb + 5);
+        int mvCX = inpI(rb + 6), mvCY = inpI(rb + 7);
+        ivec4 wY = ivec4(inpI(rb+8), inpI(rb+9), inpI(rb+10), inpI(rb+11));
+        ivec4 wU = ivec4(inpI(rb+12), inpI(rb+13), inpI(rb+14), inpI(rb+15));
+        ivec4 wV = ivec4(inpI(rb+16), inpI(rb+17), inpI(rb+18), inpI(rb+19));
+
+        // p16x16 loop: i_halfpel_thresh -= m.i_ref_cost before the search.
+        int threshAdj = threshOn ? thresh - refCost : thresh;
+
+        int bmx = mvSX, bmy = mvSY;
+        int bcost = startCost;
+        int bcostMv = costMvStart;
+        int bmask = 0;
+        bool early = false;
+
+        if (mode == 1) {
+            // x264_me_refine_qpel: if (i_pixel <= PIXEL_8x8) cost -= i_ref_cost.
+            if (iPixel <= 3) bcost -= refCost;
+        } else {
+            // refine_subpel me.c:925-929 SATD recompute gate.
+            if (useSatdDiff || bChromaMe) {
+                bcost = COST_MAX;
+                int luma = sadPlane(fencY, rb + 32, bw, bh, wY);
+                int u = sadPlane(fencU, rb + 544, cw, ch, wU);
+                int v = sadPlane(fencV, rb + 1056, cw, ch, wV);
+                int m = 0;
+                int cost = gatedCost(bcost, luma, costMvStart, u, v, bChromaMe, m);
+                if (cost < bcost) { bcost = cost; bcostMv = costMvStart; bmask = m; }
+            }
+            // refine_subpel me.c:932-944 halfpel threshold early termination.
+            if (threshOn) {
+                if (((bcost * 7) >> 3) > threshAdj) {
+                    early = true;
+                } else if (bcost < threshAdj) {
+                    threshAdj = bcost;
+                }
+            }
+        }
+
+        if (!early) {
+            // COST_MV_SATD outer gate (me.c:827): b_refine_qpel || (dir^1) != odir.
+            bool bRefineQpel = mode == 1;
+            if (bRefineQpel || ((dirCand ^ 1) != odir)) {
+                int luma = sadPlane(fencY, rb + 288, bw, bh, wY);
+                int u = sadPlane(fencU, rb + 800, cw, ch, wU);
+                int v = sadPlane(fencV, rb + 1312, cw, ch, wV);
+                int m = 0;
+                int cost = gatedCost(bcost, luma, costMvCand, u, v, bChromaMe, m);
+                // COPY4_IF_LT
+                if (cost < bcost) {
+                    bcost = cost; bmx = mvCX; bmy = mvCY;
+                    bcostMv = costMvCand; bmask = m;
+                }
+            }
+        }
+        if (early) earlyMask |= (1 << r);
+
+        // p16x16 loop adds the ref cost back to the shared threshold.
+        if (threshOn) thresh = threshAdj + refCost;
+
+        int total = bcost + refCost;   // m.cost += m.i_ref_cost
+        outp[ob + 8 + r] = uint(early ? 1 : 0);
+        outp[ob + 13 + r] = uint(bmask);
+        outp[ob + 18 + r] = uint(bcost);
+        outp[ob + 23 + r] = uint(total);
+        outp[ob + 28 + r] = uint(bmx);
+        outp[ob + 33 + r] = uint(bmy);
+        outp[ob + 38 + r] = uint(bcostMv);
+
+        // analyse.c: if (m.cost < best.cost) memcpy -- strict <, earliest wins ties.
+        if (total < bestCost) {
+            bestCost = total; bestRef = r;
+            bestMvX = bmx; bestMvY = bmy;
+            bestCostMv = bcostMv; bestRefCost = refCost;
+        }
+    }
+
+    outp[ob + 0] = uint(bestRef);
+    outp[ob + 1] = uint(bestMvX);
+    outp[ob + 2] = uint(bestMvY);
+    outp[ob + 3] = uint(bestCost);
+    outp[ob + 4] = uint(bestCostMv);
+    outp[ob + 5] = uint(bestRefCost);
+    outp[ob + 6] = uint(thresh);
+    outp[ob + 7] = uint(earlyMask);
+    for (int r = nRef; r < 5; ++r) {
+        outp[ob + 8 + r] = 0; outp[ob + 13 + r] = 0; outp[ob + 18 + r] = 0;
+        outp[ob + 23 + r] = 0; outp[ob + 28 + r] = 0; outp[ob + 33 + r] = 0;
+        outp[ob + 38 + r] = 0;
+    }
+}
