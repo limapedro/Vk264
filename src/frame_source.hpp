@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -23,11 +24,11 @@
 
 class FrameSource {
 public:
-    FrameSource(const std::string& path, std::uint32_t frameBytes,
+    FrameSource(const std::filesystem::path& path, std::uint32_t frameBytes,
                 std::uint32_t cacheFrames = 16)
         : frameBytes_(frameBytes), cacheFrames_(cacheFrames ? cacheFrames : 1) {
         input_.open(path, std::ios::binary);
-        if (!input_) throw std::runtime_error("Could not open input: " + path);
+        if (!input_) throw std::runtime_error("Could not open input: " + path.string());
     }
 
     FrameSource(const FrameSource&) = delete;
