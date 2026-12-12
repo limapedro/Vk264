@@ -154,3 +154,38 @@ Open decisions to record per wave: version-SEI policy (byte-exact vs x264
 requires identical `param2string` output); chroma_qp_offset (x264 default 0
 vs our −2 — wave 5 decides and adjusts `chromaQp()`); RC row feedback
 exactness vs speed (wave 11).
+
+## Pipeline stage-output diff vs x264 (evals clip, qp30 CAVLC, 30f)
+
+Per-stage outputs extracted with a bench CAVLC parser (tables from
+x264-master/common/tables.c; vk frames 1-3 parse fully, x264 frame 1
+fully, x264 frame 2 MBs 0-1547; deeper frames desync in the bench
+parser at skip_run boundaries -- counts below are from the cleanly
+parsed regions only).
+
+Frame 1 (8160 MBs, both full parse):
+- vk: 8147 P_Skip + 13 P_16x16 coded (nnz total 24)
+- x264: 8160 P_Skip (nnz 0)
+
+Frame 2, first 1548 MBs (top ~22 rows):
+- vk: 1098 P_16x16 coded, 349 I16_3 (flat-intra DC), 101 P_Skip
+- x264: 1546 P_Skip, 2 P_16x16 coded (both cbp=0, mv_d (0,0) and (1,-1))
+- vk frame total: 3143 P_16x16 / 2712 I16_3 / 2198 skip; 41% of coded
+  P MBs have cbp_luma=cbp_chroma=0 (zero-residual coded MBs x264 skips);
+  98.9% of coded MBs have zero first-partition mvd.
+
+Stage verdicts:
+1. Skip/mode decision (residual.comp heuristic skipCost/interCost):
+   dominant divergence. vk refuses to skip static MBs that x264's RD
+   skips; 41% of vk coded P MBs carry no residual at all.
+2. Intra conversion: vk flat-intra converts 2712 MBs in frame 2 alone
+   (I16_3 DC); x264 codes ~0 intra MBs in the same region.
+3. ME/MV: where both code (MB48), mv_d agrees ((0,0)); vk mvd field is
+   predictor-smooth (98.9% zero). No evidence ME search is the primary
+   divergence (absolute-MV compare limited by parser: mvd only, and
+   x264 frame 2 desyncs at MB1548 in the bench parser).
+4. Residual: vk spends ~4x bits at qp30 (stage2: 1.35 MB vs 342 KB /
+   30f) -- consistent with (1)+(2) overcoding, not transform/quant
+   (both byte-exact vs master). Decoded MB-SAD at qp30 is lower for vk
+   (f2: 0.35 vs 1.48) purely from bit spend; the ABR gap measured
+   earlier (-6.7 dB) is the rate-normalized form of the same decisions.
