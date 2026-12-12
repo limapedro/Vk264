@@ -202,3 +202,31 @@ Stage verdicts:
    (both byte-exact vs master). Decoded MB-SAD at qp30 is lower for vk
    (f2: 0.35 vs 1.48) purely from bit spend; the ABR gap measured
    earlier (-6.7 dB) is the rate-normalized form of the same decisions.
+
+## Wave 22: four-agent blocking experiments (60f evals, ABR6000)
+
+Baseline (post-Wave21): size 788608, PSNR-Y 34.28, VMAF 63.4, ratio 1.377.
+Four parallel agents, disjoint files, own worktrees:
+
+- ME predictor bias (spatial.comp): REJECTED (no commit). Predictor
+  candidate + upstream shortlist weighting + forced finalist regressed:
+  PSNR -0.22 dB, ratio 1.400, +3.0% size at qp30. Predictor from motion
+  seeds is itself fractional noise; downstream RD does not convert it.
+- Exact RD syntax costs (residual.comp, +89/-8): exact mb_type/ref/mvd
+  se bits + joint CBP/qp_delta replacing heuristic motionRate for
+  P_L0_16x16. Ratio 1.357, PSNR -0.24, VMAF -1.3, size -2.3% (agent
+  recipe caveat: raw-input fps60 vs container 59.94).
+- Deblock fidelity (deblock_filter.glsl): audit found tables/kernels/
+  strength already upstream-exact (0 diffs vs deblock.c); one latent
+  spec deviation fixed (intra boundary strength gated on flatIntra flag;
+  spec 8.7.2.1 is unconditional). Bit-identical output on tested content.
+- Flat-intra admission pricing (flat_intra.comp): heuristic bitPrice
+  replaced with rd_cost_mb lambda2 pricing; DC pred/quant already
+  upstream-faithful. Conversions -20%, ratio 1.368->1.336 (same-recipe),
+  VMAF +0.6, PSNR -0.06.
+
+Integrated (RD + FI + DB cherry-picked, verified combined): ratio 1.325,
+PSNR-Y 33.98, VMAF 62.3, size 775932 (-1.6%). Harness + recon (both
+entropies) clean. Remaining gap to x264 (1.06) is systemic RD/ME parity
+(spatial search behaviour + residual group decisions), not deblock
+strength -- any stronger filtering would be non-conformant drift.
