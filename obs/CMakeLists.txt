@@ -35,7 +35,7 @@ add_library(obs-vk264 MODULE obs-vk264.cpp ../src/gpu.cpp)
 add_dependencies(obs-vk264 vk264_shaders wx_obs_import)
 target_include_directories(obs-vk264 PRIVATE ../src "${WX_OBS_HEADERS}")
 target_compile_features(obs-vk264 PRIVATE cxx_std_17)
-target_compile_definitions(obs-vk264 PRIVATE WX_SHADER_DIR="${shader_dir}")
+target_compile_definitions(obs-vk264 PRIVATE WX_SHADER_DIR="${shader_dir}" WX_RING)
 target_link_libraries(obs-vk264 PRIVATE "${obs_import}" Vulkan::Vulkan)
 vk264_deploy_vulkan_runtime(obs-vk264)
 

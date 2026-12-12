@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -118,16 +119,27 @@ struct Encoder {
     std::array<unsigned char, 256> thumbnail{}, previousThumbnail{};
     bool haveThumbnail = false;
     std::uint32_t duplicateCount = 0;
+    // Ring pipeline bookkeeping: pts/keyframe of frames submitted but whose
+    // deferred packet has not been emitted yet (front = next to emit).
+    struct Pending { std::int64_t pts; bool keyframe; };
+    std::deque<Pending> pending;
+    std::vector<EncodedFrame> drainPackets;
+    std::size_t drainPos = 0;
+    bool drained = false;
+    std::uint32_t submitted = 0;
 
     Encoder(obs_encoder_t* owner, FrameConfig config, const std::filesystem::path& shaders)
         : owner(owner), config(config), gpu(config, false, shaders) {
         // A black IDR generates the SPS and PPS before the output asks for
         // them. Encoding the first live frame at index zero resets rate state.
         const auto pixels = size_t(config.width) * config.height;
-        std::memset(gpu.input(), 16, pixels);
-        std::memset(gpu.input() + pixels, 128, pixels / 2);
-        const auto preview = gpu.encode(config);
-        removeNalPadding(preview, packetBytes);
+        gpu.beginFrame(0);
+        std::memset(gpu.input(0), 16, pixels);
+        std::memset(gpu.input(0) + pixels, 128, pixels / 2);
+        gpu.encode(config);
+        const auto drainedPreview = gpu.drainAll(1);
+        if (drainedPreview.empty()) throw std::runtime_error("Vk264 could not generate SPS and PPS");
+        removeNalPadding(drainedPreview[0], packetBytes);
         const auto* data = packetBytes.data();
         bool sps = false, pps = false;
         size_t start = 0;
@@ -219,10 +231,33 @@ void* encoder_create(obs_data_t* settings, obs_encoder_t* owner) {
 bool encoder_encode(void* data, struct encoder_frame* frame, struct encoder_packet* packet, bool* received) {
     auto& encoder = *static_cast<Encoder*>(data);
     *received = false;
-    if (!frame) return true;
     try {
+        if (!frame) {
+            // Drain the ring at end of stream: emit remaining packets one
+            // per call until the deferred queue is empty.
+            if (!encoder.drained) {
+                encoder.drainPackets = encoder.gpu.drainAll(encoder.submitted);
+                encoder.drained = true;
+            }
+            if (encoder.drainPos < encoder.drainPackets.size() && !encoder.pending.empty()) {
+                const auto& pending = encoder.pending.front();
+                removeNalPadding(encoder.drainPackets[encoder.drainPos], encoder.packetBytes);
+                packet->data = encoder.packetBytes.data();
+                packet->size = encoder.packetBytes.size();
+                packet->type = OBS_ENCODER_VIDEO;
+                packet->pts = packet->dts = pending.pts;
+                packet->keyframe = pending.keyframe;
+                packet->priority = packet->drop_priority = pending.keyframe ? 3 : 2;
+                encoder.pending.pop_front();
+                ++encoder.drainPos;
+                *received = true;
+            }
+            return true;
+        }
         const auto& config = encoder.config;
-        auto* input = encoder.gpu.input();
+        const std::uint32_t index = config.frameIndex;
+        encoder.gpu.beginFrame(index);
+        auto* input = encoder.gpu.input(index);
         for (unsigned plane = 0; plane < 3; ++plane) {
             const auto width = plane == 0 ? config.width : config.width / 2;
             const auto height = plane == 0 ? config.height : config.height / 2;
@@ -245,19 +280,28 @@ bool encoder_encode(void* data, struct encoder_frame* frame, struct encoder_pack
         FrameConfig frameConfig = config;
         frameConfig.aq |= duplicate ? duplicateFrameFlag : 0u;
         const auto result = encoder.gpu.encode(frameConfig);
+        ++encoder.config.frameIndex;
+        ++encoder.submitted;
         if (encoder.config.frameIndex % 120u == 0u)
             blog(LOG_INFO, "Vk264 RC: frame=%u duplicates=%u current=%s qp=%u",
                  encoder.config.frameIndex, encoder.duplicateCount,
                  (frameConfig.aq & duplicateFrameFlag) ? "still" : "moving", result.qp);
-        removeNalPadding(result, encoder.packetBytes);
-        packet->data = encoder.packetBytes.data();
-        packet->size = encoder.packetBytes.size();
-        packet->type = OBS_ENCODER_VIDEO;
-        packet->pts = packet->dts = frame->pts;
-        packet->keyframe = config.frameIndex % config.gop == 0;
-        packet->priority = packet->drop_priority = packet->keyframe ? 3 : 2;
-        ++encoder.config.frameIndex;
-        *received = true;
+        // Ring lag: encode() returns the packet from ringDepth frames ago
+        // (empty for the first frames). Stamp it with the queued pts of the
+        // frame it belongs to, then queue the current frame's timing.
+        if (result.bytes != 0 && !encoder.pending.empty()) {
+            const auto pending = encoder.pending.front();
+            encoder.pending.pop_front();
+            removeNalPadding(result, encoder.packetBytes);
+            packet->data = encoder.packetBytes.data();
+            packet->size = encoder.packetBytes.size();
+            packet->type = OBS_ENCODER_VIDEO;
+            packet->pts = packet->dts = pending.pts;
+            packet->keyframe = pending.keyframe;
+            packet->priority = packet->drop_priority = pending.keyframe ? 3 : 2;
+            *received = true;
+        }
+        encoder.pending.push_back({frame->pts, index % config.gop == 0});
         return true;
     } catch (const std::exception& error) {
         obs_encoder_set_last_error(encoder.owner, error.what());
