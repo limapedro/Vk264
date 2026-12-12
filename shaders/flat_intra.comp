@@ -69,7 +69,7 @@ void decide(uint mb, uint local, int qp) {
     int variance = yStats.y - 2 * target * yStats.x + 256 * target * target;
     useIntra = false;
     int pred = lumaDc(mb, left, top);
-    bool flatDark = target < 96 && variance <= 256 * 9;
+    bool flatDark = false; // unified per-block DC path (wave16: avoid single-DC plateaus)
     int intraError = 0, bitsCost = 8;
     if (flatDark) {
         int scale = dequantize(1, qp, 0);
