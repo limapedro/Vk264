@@ -98,7 +98,7 @@ void usage() {
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
-              << "             [--cabac 0|1] (native backend CABAC entropy; default on slow/veryslow, I/P, 16x16 only)\n"
+              << "             [--cabac 0|1] (native backend CABAC entropy; default on medium/slow/veryslow, I/P, 16x16 only)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
 }
@@ -252,12 +252,13 @@ int main(int argc, char** argv) try {
     // disproportionate share of the budget on repeated frames.
     if (config.targetBits != 0u && !twoPass && config.fps >= 50u)
         config.initialQp = estimateAbrInitialQp(config);
-    // CABAC is the default entropy for slow/veryslow on the native backend
-    // (measured -18% BD-rate vs CAVLC on Hangover at matched bitrate, still
+    // CABAC is the default entropy for medium/slow/veryslow on the native
+    // backend (x264 enables CABAC for every preset except ultrafast;
+    // measured -18% BD-rate vs CAVLC on Hangover at matched bitrate, still
     // faster than x264-slow wall-clock). Explicit --cabac 0 opts out; when
     // the v1 gates below would fail, silently stay on CAVLC for defaults.
     if (!cabac && !cabacExplicit && !useVulkanPort &&
-        (preset.name == "slow" || preset.name == "veryslow") &&
+        (preset.name == "medium" || preset.name == "slow" || preset.name == "veryslow") &&
         !bFrames && !config.partitions && config.sliceRows >= 2 && config.gop > 1 &&
         !(config.aq & 1u))
         cabac = true;

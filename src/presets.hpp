@@ -36,6 +36,23 @@ inline bool thumbnailDuplicate(const std::array<unsigned char, 256>& previous,
     return diff <= 2 * 256; // matches the offline planner's 16x16 threshold
 }
 
+// Preset mapping vs x264 (common/base.c param_apply_preset + defaults):
+//   vk264 fast     ~ x264 veryfast/faster tier: refs 2 (x264 fast refs=2),
+//                    CAVLC by default (x264 ultrafast-class speed tier;
+//                    x264 fast+ all enable CABAC - vk264 fast is the
+//                    deliberate speed preset, --cabac 1 opts in).
+//   vk264 medium   ~ x264 medium: refs 3, CABAC on (default in main.cpp).
+//   vk264 slow     ~ x264 slow: refs 5, CABAC on.
+//   vk264 veryslow ~ x264 veryslow: refs 16, radius 32 (x264 me_range 24/umh),
+//                    CABAC on. No placebo tier (x264 placebo = tesa/subme11).
+// Not yet mirrored (no config surface): bframes/lookahead/mbtree (x264
+// defaults bframes=3, lookahead=40+), trellis (1 medium+, 2 slow+), AQ
+// variance (x264 aq-mode=1 default; vk264 has on/off AQ, off with CABAC),
+// psy-rd/trellis, weighted pred (smart from medium), mixed refs, chroma ME,
+// direct-pred auto (slow+), scenecut (x264 threshold 40; vk264 fixed GOP),
+// intra I4x4/I8x8 analysis (vk264 intra16 + flat-intra only), inter sub8x8
+// partitions (slower+), deadzone scaling. Byte-exact decision parity with
+// x264 additionally requires x264's RD mode decisions, not SATD heuristics.
 struct Preset {
     std::string_view name;
     std::uint32_t motionRadius, satdCandidates, references;
