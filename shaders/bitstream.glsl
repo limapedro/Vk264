@@ -144,6 +144,7 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
         if (activeRefs > 1u) ue(activeRefs - 1u);
         bits(0u, 2); // default reference order, sliding-window marking
     }
+    if (cabacMode() && !intra) ue(0u); // cabac_init_idc = 0, before slice_qp_delta
     se(frameQp() - 26);
     ue(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
     if (pc.deblock != 0u) { se(0); se(0); }

@@ -113,7 +113,9 @@ void main() {
         best = refineInteger(origin, seed, limit, lane, pitch, shift);
     } else {
         uint coarseWinner = selectLane(lane, lane < 25u ? score(origin, coarse(lane, radius), lane, pitch, shift, true) : 0xffffffffu);
-        best = coarse(coarseWinner & 31u, radius);
+        // Integer-refine around the coarse winner (x264 square refine):
+        // without this, MVs land on the coarse grid ± subpel steps only.
+        best = refineInteger(origin, coarse(coarseWinner & 31u, radius), limit, lane, pitch, shift);
     }
     const ivec2 refine[9] = ivec2[9](ivec2(0,0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
         ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));

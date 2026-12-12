@@ -17,3 +17,7 @@ out/
 /handoff/*.zip
 *.probe*.h264
 slices_dump.bin
+
+# Upstream x264 reference (extracted from x264-master.zip; not part of the build)
+/x264-master/
+/x264-master.zip
