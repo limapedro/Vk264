@@ -49,7 +49,7 @@ void writeMacroblock(uint base, uint pattern, bool intra, bool left, bool top, u
         // Previously the mode was hard-coded to DC (1 + 2 = 3).
         uint mode = intra16Mode(base / mbCoefficients);
         ue(typeOffset + 1u + mode + 4u * chroma + (luma != 0u ? 12u : 0u));
-        ue(0u); // chroma DC prediction
+        ue(chromaPredMode(base / mbCoefficients)); // chroma pred mode (DC=0 default)
     } else {
         ue(interPattern[pattern]);
     }
