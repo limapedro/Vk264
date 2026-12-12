@@ -39,6 +39,14 @@ int dequantize(int value, int qp, int index) {
     return (value * dmf + f) >> (-qbits);
 }
 
+// master: common/tables.c:373-383 decimate tables (JVT-B118).
+const int decimateTable4[16] = int[16](3,2,2,1,1,1,0,0,0,0,0,0,0,0,0,0);
+const int decimateTable8[64] = int[64](
+    3,3,3,3,2,2,2,2,2,2,2,2,1,1,1,1,
+    1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+
 ivec4 forward4(ivec4 v) {
     int a = v.x + v.w, b = v.y + v.z;
     int c = v.y - v.z, d = v.x - v.w;
