@@ -31,6 +31,6 @@ add_test(NAME byteexact_harness_selftest
 foreach(unit IN ITEMS cabac-arith pixel-scores predict-lossless mc-weighted
                       mvpred-b deblock-frame cavlc cabac-syntax
                       macroblock-lossless me-multiref frame-lowres set-sei
-                      analyse rdo-trellis ratecontrol slicetype quant rdo-costs decimate aq chroma-dc-opt)
+                      analyse rdo-trellis ratecontrol slicetype quant rdo-costs decimate aq chroma-dc-opt trellis)
     add_subdirectory(${unit})
 endforeach()

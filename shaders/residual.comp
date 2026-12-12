@@ -3,6 +3,8 @@
 #include "layout.glsl"
 #include "transform.glsl"
 #include "rdcost.glsl"
+#include "cabac_tables.glsl"
+#include "trellis.glsl"
 
 layout(local_size_x=32) in;
 shared int dc[24];
@@ -52,6 +54,20 @@ void chromaDcIdctDequant2x2(int dct[4], int dmf, out int result[4]) {
     result[1] = ((d0 - d1) * dmf >> 5) + 32;
     result[2] = ((d2 + d3) * dmf >> 5) + 32;
     result[3] = ((d2 - d3) * dmf >> 5) + 32;
+}
+
+// Slice-initial CABAC context state (raw 0..127) for trellis DP cost
+// estimation: master common/cabac.c:32-51 clip(((a*qp)>>4)+b,1,126).
+uint trellisInitState(int ctx) {
+    int a, b;
+    if (idr()) {
+        a = cabaccabac_context_init_I[2 * ctx];
+        b = cabaccabac_context_init_I[2 * ctx + 1];
+    } else {
+        a = cabaccabac_context_init_PB[2 * ctx];
+        b = cabaccabac_context_init_PB[2 * ctx + 1];
+    }
+    return uint(clamp(((a * frameQp()) >> 4) + b, 1, 126));
 }
 
 int predictChroma(int mode, int c, int x, int y) {
@@ -105,6 +121,10 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     int lane = int(gl_LocalInvocationID.x);
     uint mbBase = mb * mbCoefficients;
     uint matchBase = 5u * mb;
+    if (trellisMode()) {
+        if (lane == 0) trellisInitUnaryShared();
+        barrier();
+    }
     if (!intra && pictureAq()) {
         // master: encoder/ratecontrol.c:225-302 ac_energy_mb (full-res
         // luma+chroma AC energy), :392-396 mode-1 VARIANCE offset,
@@ -354,13 +374,54 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         dc[lane] = rows[0][0];
         int count = 0, cost = 0;
-        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
-            int k = 4 * y + x;
-            int level = k == 0 && separateDc ? 0 : quantize(rows[y][x], blockQp, k, 0, intra);
-            coefficients[mbBase + uint(lane * 16 + k)] = level;
-            count += int(level != 0);
-            if (level != 0) cost += 3 + 2 * findMSB(uint(abs(level)));
-            rows[y][x] = dequantize(level, blockQp, k);
+        if (trellisMode() && cabacMode()) {
+            // CABAC trellis DP (encoder/rdo.c quant_trellis_cabac scalar path,
+            // verified in byteexact/rdo-trellis) over spec-raster coefficients.
+            // CABAC model states are slice-initial (x264 uses serial state at
+            // MB start; documented approximation — levels remain valid).
+            int R[16];
+            uint mfR[16]; uint bias0R[16]; int unqR[16];
+            for (int k = 0; k < 16; ++k) {
+                int y = k / 4, x = k % 4;
+                int r = x * 4 + y; // stored -> spec raster (transpose)
+                R[r] = rows[y][x];
+                int baseQ = quantScale[3 * (blockQp % 6) + category(r)];
+                int j = quantShift(baseQ, blockQp / 6 - 1);
+                mfR[r] = uint(j);
+                bias0R[r] = uint(32768 / j);
+                unqR[r] = int((1u << uint(blockQp / 6 + 23)) / uint(baseQ));
+            }
+            if (separateDc) R[0] = 0;
+            int cat = plane == 0 ? (intra ? 1 : 2) : 4;
+            int bAc = plane == 0 ? (intra ? 1 : 0) : 1;
+            uint sigSt[16]; uint lastSt[16]; uint absSt[10];
+            int sigBase = cabacsignificant_coeff_flag_offset[cat];
+            int lastBase = cabaclast_coeff_flag_offset[cat];
+            int absBase = cabaccoeff_abs_level_m1_offset[cat];
+            for (int t = 0; t < 16; ++t) {
+                sigSt[t] = trellisInitState(sigBase + t);
+                lastSt[t] = trellisInitState(lastBase + t);
+            }
+            for (int t = 0; t < 10; ++t) absSt[t] = trellisInitState(absBase + t);
+            trellisQuantize44(R, mfR, bias0R, unqR, trellisLambda2(blockQp, intra ? 1 : 0), bAc, sigSt, lastSt, absSt);
+            for (int k = 0; k < 16; ++k) {
+                int y = k / 4, x = k % 4;
+                int level = R[x * 4 + y];
+                if (k == 0 && separateDc) level = 0;
+                coefficients[mbBase + uint(lane * 16 + k)] = level;
+                count += int(level != 0);
+                if (level != 0) cost += 3 + 2 * findMSB(uint(abs(level)));
+                rows[y][x] = dequantize(level, blockQp, k);
+            }
+        } else {
+            for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                int k = 4 * y + x;
+                int level = k == 0 && separateDc ? 0 : quantize(rows[y][x], blockQp, k, 0, intra);
+                coefficients[mbBase + uint(lane * 16 + k)] = level;
+                count += int(level != 0);
+                if (level != 0) cost += 3 + 2 * findMSB(uint(abs(level)));
+                rows[y][x] = dequantize(level, blockQp, k);
+            }
         }
         coefficients[mbBase + 408u + uint(lane)] = count;
         estimatedBits[lane] = cost;

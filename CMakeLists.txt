@@ -8,7 +8,8 @@ set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
     "shaders/transform.glsl" "shaders/bitstream.glsl" "shaders/deblock_tables.glsl"
     "shaders/macroblock_syntax.glsl" "shaders/deblock_filter.glsl"
-    "shaders/cabac.glsl" "shaders/cabac_tables.glsl"
+    "shaders/cabac.glsl" "shaders/cabac_tables.glsl" "shaders/rdcost.glsl"
+    "shaders/trellis.glsl"
     "x264-vulkan/vulkan/cavlc_residual.glsl")
 foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual flat_intra deblock deblock_frame mb_flags mb_entropy entropy cabac slice_offsets slice_bodies scan assemble)
     set(output "${shader_dir}/${shader}.spv")

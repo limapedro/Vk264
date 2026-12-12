@@ -1,0 +1,51 @@
+// Isolation test for production trellisQuantize44 (shaders/trellis.glsl)
+// against the C reference in trellis44_parity.cpp. Same SSBO/push contract
+// as byteexact/rdo-trellis/rdo_trellis.comp, 4x4 AC blocks only.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 1) in;
+
+struct Push { uint nblocks; uint num_coefs; int b_ac; uint b_chroma; uint dc; uint ctx_block_cat; uint b_interlaced; int lambda2; };
+layout(push_constant) uniform Pc { Push p; };
+
+layout(std430, binding = 0) buffer B0 { uint in_dct_b[]; };
+layout(std430, binding = 1) buffer B1 { uint quant_mf_b[]; };
+layout(std430, binding = 2) buffer B2 { uint quant_bias_b[]; };
+layout(std430, binding = 3) buffer B3 { uint unquant_mf_b[]; };
+layout(std430, binding = 4) buffer B4 { uint cabac_b[]; };
+layout(std430, binding = 5) buffer B5 { uint out_dct_b[]; };
+layout(std430, binding = 6) buffer B6 { uint out_nz_b[]; };
+
+#include "../../shaders/rdcost.glsl"
+#include "../../shaders/trellis.glsl"
+
+void main() {
+    uint blk = gl_GlobalInvocationID.x;
+    if (blk >= p.nblocks) return;
+    trellisInitUnaryShared();
+    int dctArr[16];
+    uint mfArr[16];
+    uint biasArr[16];
+    int unqArr[16];
+    uint sigSt[16];
+    uint lastSt[16];
+    uint absSt[10];
+    for (int t = 0; t < 16; t++) {
+        dctArr[t] = int(in_dct_b[blk * 64u + uint(t)]);
+        mfArr[t] = quant_mf_b[blk * 64u + uint(t)];
+        biasArr[t] = quant_bias_b[blk * 64u + uint(t)];
+        unqArr[t] = int(unquant_mf_b[blk * 64u + uint(t)]);
+        sigSt[t] = (cabac_b[blk * 36u + uint(t / 4)] >> (uint(t % 4) * 8u)) & 255u;
+        lastSt[t] = (cabac_b[blk * 36u + 16u + uint(t / 4)] >> (uint(t % 4) * 8u)) & 255u;
+    }
+    for (int t = 0; t < 10; t++)
+        absSt[t] = (cabac_b[blk * 36u + 32u + uint(t / 4)] >> (uint(t % 4) * 8u)) & 255u;
+    trellisQuantize44(dctArr, mfArr, biasArr, unqArr, p.lambda2, p.b_ac, sigSt, lastSt, absSt);
+    uint nz = 0u;
+    for (int t = 0; t < 64; t++) {
+        int v = t < 16 ? dctArr[t] : 0;
+        out_dct_b[blk * 64u + uint(t)] = uint(v);
+        if (v != 0) nz = 1u;
+    }
+    out_nz_b[blk] = nz;
+}
