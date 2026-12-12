@@ -28,7 +28,7 @@ uint bestLane(uint lane, uint score) {
 void main() {
     uint mb = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
     ivec2 origin = mbOrigin(mb, 0);
-    ivec2 latestMv = matches[5u * mb].mv;
+    ivec2 latestMv = matches[MATCH_STRIDE * mb].mv;
     ivec2 xy = origin + 2 * ivec2(lane & 7u, lane >> 3u);
     sampleY[lane] = srcPixel(0, xy);
     // Local check before touching older pictures. Near-perfect matches can
@@ -111,7 +111,7 @@ void main() {
     }
     winner = bestLane(lane, score);
     if (lane == 0u && winner != 9u) {
-        matches[5u * mb].mv = candidates[winner];
-        matches[5u * mb].mode = bestReference << 1u;
+        matches[MATCH_STRIDE * mb].mv = candidates[winner];
+        matches[MATCH_STRIDE * mb].mode = bestReference << 1u;
     }
 }

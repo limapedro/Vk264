@@ -58,7 +58,7 @@ void main() {
             if (activeRefs == 2u) bits(1u - ref, 1);
             else if (activeRefs > 2u) ue(ref);
             ivec2 predictor = pairedPredictor(mb, local, int(ref), false);
-            writeMvd(matches[mb * 5u].mv, predictor);
+            writeMvd(matches[mb * MATCH_STRIDE].mv, predictor);
         }
     }
     writeMacroblock(mb * mbCoefficients, pattern, intra, left, top, wholeIntra ? 0u : 5u, qpDelta);

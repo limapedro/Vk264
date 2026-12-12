@@ -75,7 +75,7 @@ void main() {
             bool left = leftAvailable(mb, i), top = topAvailable(i);
             if (!intra) {
                 if (!left) leftTop = leftBottom = ivec2(0);
-                uint matchBase = 5u * mb;
+                uint matchBase = MATCH_STRIDE * mb;
                 ivec2 mv = matches[matchBase].mv;
                 bool partitioned = matches[matchBase].mode != 0u;
                 ivec2 skipVector;
@@ -87,8 +87,9 @@ void main() {
                 }
                 ue(skipRun);
                 skipRun = 0u;
-                ue(partitioned ? 3u : 0u); // P_8x8 or P_L0_16x16; one implicit reference
-                if (partitioned) {
+                uint shape = partitionShape(mb);
+                ue(shape == 1u ? 3u : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u))); // P_8x8 / P_L0_16x8 / P_L0_8x16 / P_L0_16x16, one implicit reference
+                if (shape == 1u) {
                     for (int p = 0; p < 4; ++p) ue(0u); // P_L0_8x8 sub_mb_type
                     ivec2 p0 = matches[matchBase + 1u].mv, p1 = matches[matchBase + 2u].mv;
                     ivec2 p2 = matches[matchBase + 3u].mv, p3 = matches[matchBase + 4u].mv;
@@ -99,6 +100,26 @@ void main() {
                     writeMvd(p3, medianMv(p2, p1, p0));
                     leftTop = p1;
                     leftBottom = p3;
+                } else if (shape == 2u) {
+                    ivec2 topMv = matches[matchBase + 5u].mv, botMv = matches[matchBase + 6u].mv;
+                    // master mvpred.c:68-86: bottom predictor = A (leftBottom)
+                    // when A matches ref, else count logic (B=topMv here).
+                    ivec2 botPred = left ? leftBottom : topMv;
+                    ivec2 topPred;
+                    {
+                        ivec2 dummy;
+                        topPred = interPredictor(mb, top, left, leftTop, dummy);
+                    }
+                    writeMvd(topMv, topPred);
+                    writeMvd(botMv, botPred);
+                    leftTop = topMv;
+                    leftBottom = botMv;
+                } else if (shape == 3u) {
+                    ivec2 leftMv = matches[matchBase + 7u].mv, rightMv = matches[matchBase + 8u].mv;
+                    writeMvd(leftMv, predictor);
+                    writeMvd(rightMv, leftMv); // only A (left subblock) available
+                    leftTop = rightMv;
+                    leftBottom = rightMv;
                 } else {
                     writeMvd(mv, predictor);
                     leftTop = leftBottom = mv;

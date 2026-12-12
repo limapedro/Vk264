@@ -22,6 +22,7 @@ shared uint codedGroups; // four 8x8 luma groups
 shared int chromaMode; // 0: prediction only, 1: DC, 2: DC and AC
 shared bool skipMb;
 shared bool partitioned;
+shared int partShape; // 0=16x16, 1=8x8, 2=16x8, 3=8x16
 shared uvec2 lumaActivity[16];
 shared uvec2 chromaActivity[8];
 shared int lumaEdgeEnergy[16];
@@ -120,7 +121,7 @@ int predictI16(int mode, int x, int y) {
 void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     int lane = int(gl_LocalInvocationID.x);
     uint mbBase = mb * mbCoefficients;
-    uint matchBase = 5u * mb;
+    uint matchBase = MATCH_STRIDE * mb;
     if (trellisMode()) {
         if (lane == 0) trellisInitUnaryShared();
         barrier();
@@ -180,11 +181,23 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
 
     if (!intra && lane == 0) {
         partitioned = false;
+        partShape = 0;
         if (pc.partitions != 0u && pc.motionRadius != 0u) {
-            uint cost = 0u;
-            for (uint part = 1u; part <= 4u; ++part) cost += matches[matchBase + part].cost;
-            uint modePenalty = uint(16 + max(qp - 24, 0) * 2);
-            partitioned = cost + modePenalty < matches[matchBase].cost;
+            uint c8 = 0u;
+            for (uint part = 1u; part <= 4u; ++part) c8 += matches[matchBase + part].cost;
+            uint c16x8 = matches[matchBase + 5u].cost + matches[matchBase + 6u].cost;
+            uint c8x16 = matches[matchBase + 7u].cost + matches[matchBase + 8u].cost;
+            // Signalling-cost penalty in SAD units: ~40 extra bits (8x8) /
+            // ~12 bits (halves) priced at lambda_tab, stride-2 SAD scale.
+            uint modePenalty = uint(20 * lambdaQp(qp));
+            uint halfPen = uint(6 * lambdaQp(qp));
+            uint bestCost = matches[matchBase].cost;
+            int shape = 0;
+            if (c16x8 + halfPen < bestCost) { bestCost = c16x8 + halfPen; shape = 2; }
+            if (c8x16 + halfPen < bestCost) { bestCost = c8x16 + halfPen; shape = 3; }
+            if (c8 + modePenalty < bestCost) { shape = 1; }
+            partShape = shape;
+            partitioned = shape != 0;
         }
     }
 
@@ -347,8 +360,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     bool separateDc = intra || plane != 0;
     ivec4 rows[4], predicted[4];
     if (lane < 24) {
-        int part = plane == 0 ? (blockX >> 1) + 2 * (blockY >> 1) : block;
-        uint matchIndex = matchBase + (!intra && partitioned ? uint(part + 1) : 0u);
+        uint matchIndex = matchBase + (!intra && partitioned ? partitionSlot(uint(partShape), plane, blockX, blockY) : 0u);
         ivec2 mv = intra ? ivec2(0) : matches[matchIndex].mv;
         uint ref = intra ? 0u : referenceIndex(mb);
         // First B milestone: every B macroblock is B_L0_16x16 with a zero
@@ -519,8 +531,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int motionRate = partitioned ? 16 : 8 + approximateMvBits(matches[matchBase].mv);
         uint ref = referenceIndex(mb);
         if (ref != 0u) motionRate += 1 + 2 * findMSB(ref + 1u);
-        if (partitioned)
+        if (partShape == 1)
             for (uint part = 1u; part <= 4u; ++part) motionRate += 2 + approximateMvBits(matches[matchBase + part].mv);
+        else if (partShape == 2)
+            motionRate += 2 + approximateMvBits(matches[matchBase + 5u].mv) + 2 + approximateMvBits(matches[matchBase + 6u].mv);
+        else if (partShape == 3)
+            motionRate += 2 + approximateMvBits(matches[matchBase + 7u].mv) + 2 + approximateMvBits(matches[matchBase + 8u].mv);
         for (int i = 0; i < 24; ++i) {
             int weight = i < 16 ? 2 : 1;
             skipDistortion += skipDelta[i] * weight;
@@ -574,7 +590,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             skipCost += rdBitCost(qp, 1) * (((edgeEnergy - edgeThreshold) * 8) / 1000);
         skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
         if (skipMb) matches[matchBase].mv = ivec2(0);
-        matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned);
+        matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
     }
     barrier();
 
