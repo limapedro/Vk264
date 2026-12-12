@@ -555,9 +555,9 @@ struct EncoderGpu::Impl {
             dispatch(Deblock, c.deblock ? c.sliceCount : 0);
             return;
         }
-        const auto tilesU = (c.mbWidth + c.mbHeight + 2) / 4;
-        const auto tilesV = (c.mbHeight + 3) / 4;
-        const auto maxDelta = (c.mbWidth + 2) / 4;
+        const auto tilesU = (c.mbWidth + c.mbHeight + 6) / 8;
+        const auto tilesV = (c.mbHeight + 7) / 8;
+        const auto maxDelta = (c.mbWidth + 6) / 8;
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, frameDeblock);
         for (std::uint32_t wave = 0; wave < tilesU + tilesV - 1; ++wave) {
             // A tile covers u=4*tileU+[0,3] and y=4*tileV+[0,3].

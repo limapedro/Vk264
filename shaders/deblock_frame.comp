@@ -7,12 +7,12 @@
 #include "transform.glsl"
 #include "deblock_tables.glsl"
 
-layout(local_size_x=128) in;
+layout(local_size_x=256) in;
 // Each set of 32 invocations owns a separate macroblock tile.
-#define WX_DEBLOCK_TILES 4
+#define WX_DEBLOCK_TILES 8
 #include "deblock_filter.glsl"
 
-shared int segmentStrength[128];
+shared int segmentStrength[256];
 shared uint teamActive[WX_DEBLOCK_TILES];
 
 ivec3 innerWord(int word) {
@@ -42,15 +42,15 @@ void main() {
 
     // In skewed coordinates u=x+y and v=y, a macroblock depends on its
     // left, top and top-right neighbors. Each dependency reduces u or v.
-    // Dispatch 4x4 tiles in u+v order, then wavefront the macroblocks within
+    // Dispatch 8x8 tiles in u+v order, then wavefront the macroblocks within
     // each tile. Other teams on the same wave touch disjoint packed words.
-    int uTiles = int((pc.mbWidth + pc.mbHeight + 2u) / 4u);
+    int uTiles = int((pc.mbWidth + pc.mbHeight + 6u) / 8u);
     int wave = int(pc.deblockWave);
-    int maxDelta = int((pc.mbWidth + 2u) / 4u);
+    int maxDelta = int((pc.mbWidth + 6u) / 8u);
     int firstV = max(max(0, wave - uTiles + 1), (wave - maxDelta + 1) / 2);
     int tileV = firstV + int(gl_WorkGroupID.x);
     int tileU = wave - tileV;
-    int y = tileV * 4 + team;
+    int y = tileV * 8 + team;
     int plane = lane < 16 ? 0 : (lane < 24 ? 1 : 2);
     int along = lane - (plane == 0 ? 0 : 8 * (plane + 1));
     int topColumns = plane == 0 ? 4 : 2;
@@ -58,10 +58,10 @@ void main() {
     int topY = along / topColumns - 4;
     bool intra = idr();
 
-    for (int localWave = 0; localWave < 7; ++localWave) {
+    for (int localWave = 0; localWave < 15; ++localWave) {
         int localU = localWave - team;
-        int x = tileU * 4 + localU - y;
-        bool valid = localU >= 0 && localU < 4 && x >= 0 && x < int(pc.mbWidth) && y < int(pc.mbHeight);
+        int x = tileU * 8 + localU - y;
+        bool valid = localU >= 0 && localU < 8 && x >= 0 && x < int(pc.mbWidth) && y < int(pc.mbHeight);
         bool left = x != 0, top = y != 0;
         uint mb = uint(y * int(pc.mbWidth) + x);
         if (aq && valid && lane < 3) prepareEdgeThreshold(mb, lane, left, top);
