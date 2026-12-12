@@ -170,14 +170,27 @@ Frame 1 (8160 MBs, both full parse):
 Frame 2, first 1548 MBs (top ~22 rows):
 - vk: 1098 P_16x16 coded, 349 I16_3 (flat-intra DC), 101 P_Skip
 - x264: 1546 P_Skip, 2 P_16x16 coded (both cbp=0, mv_d (0,0) and (1,-1))
-- vk frame total: 3143 P_16x16 / 2712 I16_3 / 2198 skip; 41% of coded
-  P MBs have cbp_luma=cbp_chroma=0 (zero-residual coded MBs x264 skips);
+- vk frame total: 3143 P_16x16 / 2712 I16_3 / 2198 skip;
   98.9% of coded MBs have zero first-partition mvd.
+  (Correction Wave21: an earlier "41% cbp=0 coded" figure here was a
+  measurement bug -- it counted P_Skip MBs; only 1 coded P MB in frame 2
+  actually has cbp=0. The divergence is coded-with-residual vs skip,
+  not zero-residual coding.)
 
 Stage verdicts:
 1. Skip/mode decision (residual.comp heuristic skipCost/interCost):
    dominant divergence. vk refuses to skip static MBs that x264's RD
-   skips; 41% of vk coded P MBs carry no residual at all.
+   skips (codes them with residual instead). Wave21: removed the ad-hoc
+   edge-energy penalty on skipCost (no upstream counterpart; up to ~4000x
+   the 1-bit skip cost) and added the upstream 1-bit skip term
+   (rdo.c:178). A median-predictor skip candidate was prototyped and
+   reverted: it interacts with parallel-residual neighbour races and the
+   deblock/skip-signalling trio (harness regressions), measured neutral
+   where clean. Remaining gap is ME overfitting static texture
+   (fractional MV beats median prediction by > syntax cost) vs x264's
+   predictor-biased search -- i.e. spatial-search parity, tracked for
+   later waves. Wave21 eval-clip effect is neutral (PSNR -0.10 dB,
+   VMAF -0.7, ratio 1.377 vs 1.38 at ABR6000/60f).
 2. Intra conversion: vk flat-intra converts 2712 MBs in frame 2 alone
    (I16_3 DC); x264 codes ~0 intra MBs in the same region.
 3. ME/MV: where both code (MB48), mv_d agrees ((0,0)); vk mvd field is

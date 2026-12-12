@@ -630,12 +630,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // and applying both measurably double-drops (-0.26dB matched-size).
         // Intra gates below have no RD counterpart in our pipeline.
         interCost += chromaCost;
-        int edgeEnergy = 0;
-        if (!pictureAq()) for (int i = 0; i < 16; ++i) edgeEnergy += lumaEdgeEnergy[i];
-        int skipCost = skipDistortion;
-        const int edgeThreshold = 16 * 96;
-        if (edgeEnergy > edgeThreshold)
-            skipCost += rdBitCost(qp, 1) * (((edgeEnergy - edgeThreshold) * 8) / 1000);
+        // Wave21 RD: upstream rd_cost_mb skip cost = SSD(skip) + lambda2*1bit
+        // (rdo.c:178). All terms here are deltas vs SSD(coded), which cancels.
+        // The previous edge-energy penalty (up to ~4000x the 1-bit skip cost)
+        // has no upstream counterpart and suppressed skipping of
+        // static-but-textured MBs (stage-diff vs x264, Wave20).
+        int skipCost = skipDistortion + rdBitCost(qp, 1);
         skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
         if (skipMb) matches[matchBase].mv = ivec2(0);
         matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
