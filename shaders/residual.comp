@@ -42,6 +42,18 @@ shared ivec3 chromaPlane[2]; // x=start(i00), y=bslope, z=cslope per plane
 shared int chromaModeCost[4][8];
 shared int chosenChromaMode;
 
+// master: common/quant.c:227-251 optimize_chroma_idct_dequant_2x2 + round.
+void chromaDcIdctDequant2x2(int dct[4], int dmf, out int result[4]) {
+    int d0 = dct[0] + dct[1];
+    int d1 = dct[2] + dct[3];
+    int d2 = dct[0] - dct[1];
+    int d3 = dct[2] - dct[3];
+    result[0] = ((d0 + d1) * dmf >> 5) + 32;
+    result[1] = ((d0 - d1) * dmf >> 5) + 32;
+    result[2] = ((d2 + d3) * dmf >> 5) + 32;
+    result[3] = ((d2 - d3) * dmf >> 5) + 32;
+}
+
 int predictChroma(int mode, int c, int x, int y) {
     if (mode == 0) return chromaDc[c][(y >> 2) * 2 + (x >> 2)];
     if (mode == 1) return chromaLeft[c][y];
@@ -380,6 +392,40 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (v[i] != 0) bits += 3 + 2 * findMSB(uint(abs(v[i])));
         }
         chromaDcBits[(lane - 16) / 4] = bits;
+        // master: common/quant.c:254-292 optimize_chroma_dc_internal (2x2).
+        // Greedily decrement |levels| while the rounded reconstruction is
+        // unchanged; return-0 case (all-zero after rounding) drops DC levels.
+        {
+            int dmf = (inverseScale[3 * (cqp % 6)] * 16) << (cqp / 6);
+            if (dmf <= 2048) {
+                int lv[4] = int[4](v.x, v.y, v.z, v.w);
+                int orig[4];
+                chromaDcIdctDequant2x2(lv, dmf, orig);
+                int sum = 0;
+                for (int i = 0; i < 4; ++i) sum |= orig[i];
+                if ((sum >> 6) == 0) {
+                    lv = int[4](0, 0, 0, 0);
+                } else {
+                    bool nz = false;
+                    for (int coeff = 3; coeff >= 0; --coeff) {
+                        int level = lv[coeff];
+                        int sign = level < 0 ? -1 : 1;
+                        while (level != 0) {
+                            lv[coeff] = level - sign;
+                            int outv[4];
+                            chromaDcIdctDequant2x2(lv, dmf, outv);
+                            int s = 0;
+                            for (int i = 0; i < 4; ++i) s |= orig[i] ^ outv[i];
+                            if ((s >> 6) != 0) { nz = true; lv[coeff] = level; break; }
+                            level -= sign;
+                        }
+                    }
+                    if (!nz) lv = int[4](0, 0, 0, 0);
+                }
+                v = ivec4(lv[0], lv[1], lv[2], lv[3]);
+                for (int i = 0; i < 4; ++i) coefficients[mbBase + 400u + uint(lane - 16 + i)] = v[i];
+            }
+        }
         v = hadamard2x2(v);
         for (int i = 0; i < 4; ++i) dc[lane+i] = dequantize(v[i], cqp, 0) >> 1;
     }
