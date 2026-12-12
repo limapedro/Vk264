@@ -94,6 +94,8 @@ void cabacDecision(int ctx, int b) {
 }
 
 void cabacBypass(int b) {
+    // x264 convention: b is a sign-pattern mask (0 or -1), so b & range
+    // selects the full range for bin 1. Passing plain 1 would add only 1.
     cabacLow <<= 1;
     cabacLow += b & cabacRange;
     ++cabacQueue;
@@ -134,13 +136,21 @@ void cabacResidualBlock(int cat, int base, int count) {
     int ctxLast = cabaclast_coeff_flag_offset[cat];
     int ctxLevel = cabaccoeff_abs_level_m1_offset[cat];
     int countM1 = cabaccount_cat_m1[cat];
+    // Coefficients are stored in raster layout order; CABAC significance
+    // order is zigzag scan order (chroma DC is stored in scan order).
+    int first = (cat == 1 || cat == 4) ? 1 : 0;
     int last = -1;
-    for (int i = 0; i < count; ++i)
-        if (cabacCoeffAt(base + i) != 0) last = i;
+    for (int i = 0; i < count; ++i) {
+        int pos = cat == 3 ? i : zigzag[first + i];
+        if (cabacCoeffAt(base + pos) != 0) last = i;
+    }
     int coeffs[64];
     int coeffIdx = -1, node = 0;
-    for (int i = 0; i <= countM1; ++i) {
-        int value = i < count ? cabacCoeffAt(base + i) : 0;
+    // x264 WRITE_SIGMAP: sig/last bins for i < countM1 only; when the loop
+    // reaches countM1 the final coefficient is implicit (no bins coded).
+    for (int i = 0;; ++i) {
+        int pos = cat == 3 ? i : zigzag[first + i];
+        int value = cabacCoeffAt(base + pos);
         if (value != 0) {
             coeffs[++coeffIdx] = value;
             cabacDecision(ctxSig + i, 1);
@@ -148,6 +158,11 @@ void cabacResidualBlock(int cat, int base, int count) {
             cabacDecision(ctxLast + i, 0);
         } else {
             cabacDecision(ctxSig + i, 0);
+        }
+        if (i + 1 == countM1) {
+            int posM1 = cat == 3 ? countM1 : zigzag[first + countM1];
+            coeffs[++coeffIdx] = cabacCoeffAt(base + posM1);
+            break;
         }
     }
     for (int i = coeffIdx; i >= 0; --i) {
@@ -165,7 +180,7 @@ void cabacResidualBlock(int cat, int base, int count) {
             cabacDecision(ctx, 0);
             node = cabacLevelTransition0[node];
         }
-        cabacBypass(value < 0 ? 1 : 0);
+        cabacBypass(value < 0 ? -1 : 0);
     }
 }
 
@@ -243,7 +258,7 @@ void cabacMvdCpn(int comp, int mvd, int ctxCat) {
         for (int i = 1; i < 9; ++i) cabacDecision(base + ctxes[i - 1], 1);
         cabacUeBypass(3, absMvd - 9);
     }
-    cabacBypass(mvd < 0 ? 1 : 0);
+    cabacBypass(mvd < 0 ? -1 : 0);
 }
 
 // cabac_mvd for P_L0_16x16: context categories from neighbour MVD magnitude
