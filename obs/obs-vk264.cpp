@@ -58,22 +58,18 @@ const char* validateSettings(int bitrate, int qp, int keyint, std::string_view r
 
 const char* statusText(std::string_view rate) {
     if (rate == "CQP")
-        return "Constant QP (CQP): Target bitrate is ignored. QP fixes quality "
-               "(0 = lossless, lower = better); file size varies with content. "
+        return "Constant QP: bitrate is ignored. Lower QP = better quality "
+               "(0 = lossless); file size varies with content. "
                "Restart the output to apply changes.";
     if (rate == "ABR-SMOOTH")
-        return "Smoothed ABR: at 60 fps this uses the same duplicate-aware "
-               "target-tracking controller as ABR (the old EMA is disabled on "
-               "50 fps sources because it overshot the target). Restart the "
-               "output to apply changes.";
-    if (rate == "CBR")
-        return "CBR-like target tracking: holds the long-term average near "
-               "Target bitrate with a QP-normalized complexity model. No "
-               "filler NALs or HRD signalling, so static content may fall "
-               "below target and this is not a broadcast CBR guarantee. "
+        return "Smoothed ABR: same target-tracking controller as ABR at 60 fps. "
                "Restart the output to apply changes.";
-    return "Average bitrate (ABR): targets Target bitrate. QP is not a target; "
-           "ABR starts at QP 14 to protect the first keyframe. "
+    if (rate == "CBR")
+        return "CBR-like: holds the long-term average near target. No padding "
+               "filler - static content may fall below target. "
+               "Restart the output to apply changes.";
+    return "Average bitrate (ABR): targets the bitrate below. QP is not a "
+           "target; ABR starts at QP 14 to protect the first keyframe. "
            "Restart the output to apply changes.";
 }
 
@@ -350,36 +346,34 @@ bool settingsChanged(obs_properties_t* props, obs_property_t*, obs_data_t* setti
 obs_properties_t* encoder_properties(void*) {
     auto* props = obs_properties_create();
     auto* preset = obs_properties_add_list(props, "preset",
-        "Quality preset (Vk264 fixed search settings)",
+        "Preset",
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     for (const auto& item : presets)
         obs_property_list_add_string(preset, item.name.data(), item.name.data());
     auto* rate = obs_properties_add_list(props, "rate_control", "Rate control",
                                          OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-    obs_property_list_add_string(rate, "Average bitrate (ABR)", "ABR");
-    obs_property_list_add_string(rate, "Smoothed average bitrate (ABR-SMOOTH)", "ABR-SMOOTH");
-    obs_property_list_add_string(rate, "CBR-like (target tracking, no padding)", "CBR");
-    obs_property_list_add_string(rate, "Constant QP (CQP)", "CQP");
-    auto* bitrate = obs_properties_add_int(props, "bitrate", "Target bitrate (kbit/s, 64-50000)", 64, 50000, 1);
-    auto* qp = obs_properties_add_int(props, "qp", "Constant QP (0-51; lower = better; 0 = lossless)", 0, 51, 1);
-    auto* keyint = obs_properties_add_int(props, "keyint_sec", "Keyframe interval (seconds, 1-10)", 1, 10, 1);
-    auto* deblock = obs_properties_add_list(props, "deblock", "Deblocking (artifact A/B test)",
+    obs_property_list_add_string(rate, "Average bitrate", "ABR");
+    obs_property_list_add_string(rate, "Smoothed bitrate", "ABR-SMOOTH");
+    obs_property_list_add_string(rate, "CBR-like", "CBR");
+    obs_property_list_add_string(rate, "Constant QP", "CQP");
+    auto* bitrate = obs_properties_add_int(props, "bitrate", "Bitrate (kbit/s)", 64, 50000, 1);
+    auto* qp = obs_properties_add_int(props, "qp", "QP (0-51, lower = better)", 0, 51, 1);
+    auto* keyint = obs_properties_add_int(props, "keyint_sec", "Keyframe interval (seconds)", 1, 10, 1);
+    auto* deblock = obs_properties_add_list(props, "deblock", "Deblocking",
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(deblock, "Full frame (default, filters slice seams)", 2);
-    obs_property_list_add_int(deblock, "Within slices only", 1);
+    obs_property_list_add_int(deblock, "On (full frame)", 2);
+    obs_property_list_add_int(deblock, "On (per-slice)", 1);
     obs_property_list_add_int(deblock, "Off", 0);
     auto* flatIntra = obs_properties_add_bool(props, "flat_intra",
-        "DC-only intra for dark flat blocks (QP 14+)");
+        "Flat-area optimization");
     obs_properties_add_text(props, "status", "", OBS_TEXT_INFO);
     obs_properties_add_text(props, "effective", "", OBS_TEXT_INFO);
     obs_properties_add_text(props, "limits",
-        "Fixed capabilities: High profile, 8-bit I420, BT.709 limited range, "
+        "High profile, 8-bit I420, BT.709 limited range. "
         "CABAC on medium/slow/veryslow presets (CAVLC on fast), no B-frames. "
-        "The four quality presets are Vk264's own fixed "
-        "search settings (motion radius / SATD candidates / references), not "
-        "x264 presets; there are no profile, tune or x264-options fields "
-        "because this encoder does not implement them. Keyframe interval "
-        "defaults to 5 s for quality; use 2 s for services that need shorter GOPs.",
+        "Presets are Vk264's own fixed search settings, not x264 presets - "
+        "there are no profile, tune or x264-options fields. "
+        "Keyframe interval defaults to 5 s; use 2 s for services needing shorter GOPs.",
         OBS_TEXT_INFO);
     for (auto* field : {preset, rate, bitrate, qp, keyint, deblock, flatIntra})
         obs_property_set_modified_callback(field, settingsChanged);

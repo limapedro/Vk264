@@ -16,6 +16,11 @@
 layout(std430, binding = 15) buffer CabacStates { uint cabacStates[]; };
 layout(std430, binding = 16) buffer CabacBytes { uint cabacBytes[]; };
 
+// One thread per workgroup codes a whole slice serially; keeping the 460
+// context states in workgroup shared memory avoids a global-memory round
+// trip on every bin (the CABAC chain is latency-bound).
+shared uint cabacSharedStates[460];
+
 int cabacCoeffAt(int address) { return coefficients[address]; }
 
 #include "cabac.glsl"

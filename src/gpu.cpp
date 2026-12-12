@@ -115,7 +115,7 @@ struct EncoderGpu::Impl {
                     ReadRecon, ResourceCount };
     std::array<Buffer, ResourceCount> buffers{};
 #ifdef WX_RING
-    static constexpr unsigned ringSlots = 3;
+    static constexpr unsigned ringSlots = 6;
     bool ringActive = false;
     std::vector<Buffer> ringUploads, ringSources, ringOutputs;
     std::vector<VkCommandBuffer> ringCommands;

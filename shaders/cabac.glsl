@@ -28,7 +28,7 @@ void cabacInitContexts(int sliceIsI, int qp, int model) {
             b = cabaccabac_context_init_PB[2048 * model + 2 * j + 1];
         }
         int state = clamp(((a * qp) >> 4) + b, 1, 126); // x264: ((a*qp)>>4)+b
-        cabacStates[cabacStateBase + j] = uint(min(state, 127 - state) * 2 + (state >> 6));
+        cabacSharedStates[j] = uint(min(state, 127 - state) * 2 + (state >> 6));
     }
 }
 
@@ -82,14 +82,14 @@ void cabacRenorm() {
 }
 
 void cabacDecision(int ctx, int b) {
-    int state = int(cabacStates[cabacStateBase + ctx]);
+    int state = int(cabacSharedStates[ctx]);
     int lps = cabacRangeLps[(state >> 1) * 4 + ((cabacRange >> 6) - 4)];
     cabacRange -= lps;
     if (b != (state & 1)) {
         cabacLow += cabacRange;
         cabacRange = lps;
     }
-    cabacStates[cabacStateBase + ctx] = uint(cabacTransition[state * 2 + b]);
+    cabacSharedStates[ctx] = uint(cabacTransition[state * 2 + b]);
     cabacRenorm();
 }
 
