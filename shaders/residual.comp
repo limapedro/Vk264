@@ -230,11 +230,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     if (i < 4) t0 += chromaTop[plane - 1][i]; else t1 += chromaTop[plane - 1][i];
                 }
                 int c = plane - 1;
-                // Plane gradients: master common/predict.c:282-296.
+                // Plane gradients: master common/predict.c:282-296. The i=3
+                // terms use the top-left sample (src[-1-FDEC_STRIDE]).
                 int hg = 0, vg = 0;
+                int tl = (top && left) ? reconPixel(plane, origin + ivec2(-1, -1)) : 128;
                 for (int i = 0; i < 4; ++i) {
-                    hg += (i + 1) * (chromaTop[c][4 + i] - chromaTop[c][2 - i]);
-                    vg += (i + 1) * (chromaLeft[c][4 + i] - chromaLeft[c][2 - i]);
+                    hg += (i + 1) * (chromaTop[c][4 + i] - (i < 3 ? chromaTop[c][2 - i] : tl));
+                    vg += (i + 1) * (chromaLeft[c][4 + i] - (i < 3 ? chromaLeft[c][2 - i] : tl));
                 }
                 int pb = (17 * hg + 16) >> 5, pc2 = (17 * vg + 16) >> 5;
                 chromaPlane[c] = ivec3(16 * (chromaLeft[c][7] + chromaTop[c][7]) - 3 * pb - 3 * pc2 + 16, pb, pc2);
@@ -392,40 +394,6 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (v[i] != 0) bits += 3 + 2 * findMSB(uint(abs(v[i])));
         }
         chromaDcBits[(lane - 16) / 4] = bits;
-        // master: common/quant.c:254-292 optimize_chroma_dc_internal (2x2).
-        // Greedily decrement |levels| while the rounded reconstruction is
-        // unchanged; return-0 case (all-zero after rounding) drops DC levels.
-        {
-            int dmf = (inverseScale[3 * (cqp % 6)] * 16) << (cqp / 6);
-            if (dmf <= 2048) {
-                int lv[4] = int[4](v.x, v.y, v.z, v.w);
-                int orig[4];
-                chromaDcIdctDequant2x2(lv, dmf, orig);
-                int sum = 0;
-                for (int i = 0; i < 4; ++i) sum |= orig[i];
-                if ((sum >> 6) == 0) {
-                    lv = int[4](0, 0, 0, 0);
-                } else {
-                    bool nz = false;
-                    for (int coeff = 3; coeff >= 0; --coeff) {
-                        int level = lv[coeff];
-                        int sign = level < 0 ? -1 : 1;
-                        while (level != 0) {
-                            lv[coeff] = level - sign;
-                            int outv[4];
-                            chromaDcIdctDequant2x2(lv, dmf, outv);
-                            int s = 0;
-                            for (int i = 0; i < 4; ++i) s |= orig[i] ^ outv[i];
-                            if ((s >> 6) != 0) { nz = true; lv[coeff] = level; break; }
-                            level -= sign;
-                        }
-                    }
-                    if (!nz) lv = int[4](0, 0, 0, 0);
-                }
-                v = ivec4(lv[0], lv[1], lv[2], lv[3]);
-                for (int i = 0; i < 4; ++i) coefficients[mbBase + 400u + uint(lane - 16 + i)] = v[i];
-            }
-        }
         v = hadamard2x2(v);
         for (int i = 0; i < 4; ++i) dc[lane+i] = dequantize(v[i], cqp, 0) >> 1;
     }
@@ -546,6 +514,55 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
         if (skipMb) matches[matchBase].mv = ivec2(0);
         matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned);
+    }
+    barrier();
+
+    // master: common/quant.c:254-292 optimize_chroma_dc_internal (2x2),
+    // applied only when chroma will be DC-only (upstream call sites
+    // macroblock.c:319,444 are DC-only branches; the rounded-reconstruction
+    // criterion is not valid when AC is present due to IDCT rounding carries).
+    // Levels in coefficients are in spec scan order [DC,H,V,D]; the criterion
+    // assumes x264 raster order [DC,V,H,D] (dct2x2dc, macroblock.c:88-91),
+    // so swap y/z only around the optimisation.
+    if (lane == 16 || lane == 20) {
+        int pl = lane == 16 ? 1 : 2;
+        bool dcOnly = intra ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
+        if (dcOnly) {
+            int off = lane - 16;
+            int lv[4];
+            for (int i = 0; i < 4; ++i) lv[i] = coefficients[mbBase + 400u + uint(off + i)];
+            int tmp = lv[1]; lv[1] = lv[2]; lv[2] = tmp;
+            int dmf = (inverseScale[3 * (cqp % 6)] * 16) << (cqp / 6);
+            if (dmf <= 2048) {
+                int orig[4];
+                chromaDcIdctDequant2x2(lv, dmf, orig);
+                int sum = 0;
+                for (int i = 0; i < 4; ++i) sum |= orig[i];
+                if ((sum >> 6) == 0) {
+                    lv = int[4](0, 0, 0, 0);
+                } else {
+                    bool nz = false;
+                    for (int coeff = 3; coeff >= 0; --coeff) {
+                        int level = lv[coeff];
+                        int sign = level < 0 ? -1 : 1;
+                        while (level != 0) {
+                            lv[coeff] = level - sign;
+                            int outv[4];
+                            chromaDcIdctDequant2x2(lv, dmf, outv);
+                            int s = 0;
+                            for (int i = 0; i < 4; ++i) s |= orig[i] ^ outv[i];
+                            if ((s >> 6) != 0) { nz = true; lv[coeff] = level; break; }
+                            level -= sign;
+                        }
+                    }
+                    if (!nz) lv = int[4](0, 0, 0, 0);
+                }
+            }
+            tmp = lv[1]; lv[1] = lv[2]; lv[2] = tmp;
+            for (int i = 0; i < 4; ++i) coefficients[mbBase + 400u + uint(off + i)] = lv[i];
+            ivec4 v = hadamard2x2(ivec4(lv[0], lv[1], lv[2], lv[3]));
+            for (int i = 0; i < 4; ++i) dc[lane + i] = dequantize(v[i], cqp, 0) >> 1;
+        }
     }
     barrier();
 
