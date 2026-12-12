@@ -84,6 +84,49 @@ int approximateMvBits(ivec2 mv) {
     return 2 * (findMSB(uint(2 * magnitude.x + 1)) + findMSB(uint(2 * magnitude.y + 1)));
 }
 
+// Wave22 RD: exact-syntax motion pricing helpers (residual.comp only).
+// interPredictorRd mirrors pairedPredictor (macroblock_syntax.glsl:95-110,
+// the predictor mb_entropy.comp / cabac.comp actually signal against on the
+// paired-row path): ref-aware median of A/B/C slot-0 MVs. It is a cost
+// ESTIMATE only, never signalling: neighbour workgroups run concurrently
+// and may already have overwritten matches[].mv=0 / mode for their own
+// skip decision (line ~640), and ref bits 1-4 survive that overwrite.
+// Entropy signalling is unchanged and reads final matches[] afterwards;
+// a stale neighbour read only perturbs the skip-vs-coded tradeoff.
+ivec2 neighbourMvRd(uint nmb) {
+    return isIntraMb(nmb) ? ivec2(0) : matches[nmb * MATCH_STRIDE].mv;
+}
+int neighbourRefRd(uint nmb) {
+    return isIntraMb(nmb) ? -1 : int(referenceIndex(nmb));
+}
+ivec2 interPredictorRd(uint mb, int ref) {
+    uint local = offsetInPair(mb);
+    bool left = leftAvailable(mb, local);
+    bool top = topAvailable(local);
+    if (!top) return left ? neighbourMvRd(mb - 1u) : ivec2(0);
+    uint above = mb - pc.mbWidth;
+    ivec2 a = left ? neighbourMvRd(mb - 1u) : ivec2(0);
+    int aRef = left ? neighbourRefRd(mb - 1u) : -1;
+    ivec2 b = neighbourMvRd(above);
+    int bRef = neighbourRefRd(above);
+    bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
+    ivec2 c;
+    int cRef;
+    if (topRight) { c = neighbourMvRd(above + 1u); cRef = neighbourRefRd(above + 1u); }
+    else if (left) { c = neighbourMvRd(above - 1u); cRef = neighbourRefRd(above - 1u); }
+    else { c = ivec2(0); cRef = -1; }
+    if (int(aRef == ref) + int(bRef == ref) + int(cRef == ref) == 1)
+        return aRef == ref ? a : (bRef == ref ? b : c);
+    return medianMv(a, b, c);
+}
+
+// Wave22 RD: mirror of interPattern[] (macroblock_syntax.glsl:2) for exact
+// CAVLC cbp ue() sizing of the decided pattern. CABAC signals cbp as
+// context bins instead; the ue count is then only an estimate (documented).
+const uint interPatternRd[48] = uint[48](0,2,3,7,4,8,17,13,5,18,9,14,10,15,16,11,
+    1,32,33,36,34,37,44,40,35,45,38,41,39,42,43,19,6,24,25,20,26,21,46,28,
+    27,47,22,29,23,30,31,12);
+
 int residualGroup(int block) {
     return block < 16 ? ((block >> 3) * 2 + ((block >> 1) & 1)) : 4;
 }
@@ -576,15 +619,32 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int skipDistortion = 0;
         int predictionError[5] = int[5](0, 0, 0, 0, 0);
         int residualBits[5] = int[5](0, 0, 0, 0, 0);
-        int motionRate = partitioned ? 16 : 8 + approximateMvBits(matches[matchBase].mv);
         uint ref = referenceIndex(mb);
-        if (ref != 0u) motionRate += 1 + 2 * findMSB(ref + 1u);
-        if (partShape == 1)
-            for (uint part = 1u; part <= 4u; ++part) motionRate += 2 + approximateMvBits(matches[matchBase + part].mv);
-        else if (partShape == 2)
-            motionRate += 2 + approximateMvBits(matches[matchBase + 5u].mv) + 2 + approximateMvBits(matches[matchBase + 6u].mv);
-        else if (partShape == 3)
-            motionRate += 2 + approximateMvBits(matches[matchBase + 7u].mv) + 2 + approximateMvBits(matches[matchBase + 8u].mv);
+        // Wave22 RD: exact syntax bits for the common P_L0_16x16 case
+        // (upstream rd_cost_mb counts actual encoded syntax, scale 1.0):
+        // mb_type ue(0)=bsSizeUe(0) + ref syntax + mvd se() vs the paired
+        // predictor (see interPredictorRd race note). This replaces the
+        // heuristic 8+approximateMvBits(|mv|), which priced a zero-MVD
+        // MV at 8 bits regardless of neighbours and ignored the predictor
+        // entirely. Partitioned and B cases keep the previous heuristic;
+        // CABAC signals these elements as context bins, so the ue/se
+        // counts are a CAVLC-exact / CABAC-approximate rate estimate.
+        int motionRate;
+        if (!partitioned && !bFrame()) {
+            ivec2 mvd = matches[matchBase].mv - interPredictorRd(mb, int(ref));
+            motionRate = bsSizeUe(0) + bsSizeSe(mvd.x) + bsSizeSe(mvd.y);
+            if (ref != 0u)
+                motionRate += availableReferences() == 2u ? 1 : bsSizeUe(int(ref));
+        } else {
+            motionRate = partitioned ? 16 : 8 + approximateMvBits(matches[matchBase].mv);
+            if (ref != 0u) motionRate += 1 + 2 * findMSB(ref + 1u);
+            if (partShape == 1)
+                for (uint part = 1u; part <= 4u; ++part) motionRate += 2 + approximateMvBits(matches[matchBase + part].mv);
+            else if (partShape == 2)
+                motionRate += 2 + approximateMvBits(matches[matchBase + 5u].mv) + 2 + approximateMvBits(matches[matchBase + 6u].mv);
+            else if (partShape == 3)
+                motionRate += 2 + approximateMvBits(matches[matchBase + 7u].mv) + 2 + approximateMvBits(matches[matchBase + 8u].mv);
+        }
         for (int i = 0; i < 24; ++i) {
             int weight = i < 16 ? 2 : 1;
             skipDistortion += skipDelta[i] * weight;
@@ -630,6 +690,27 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // and applying both measurably double-drops (-0.26dB matched-size).
         // Intra gates below have no RD counterpart in our pipeline.
         interCost += chromaCost;
+        // Wave22 RD: replace the +2-bits-per-coded-group/chroma proxies
+        // already inside interCost with the exact joint syntax: cbp
+        // ue(interPattern[pattern]) for the decided pattern (luma =
+        // codedGroups, chroma bit from chromaMode/acBits/dcBits mirroring
+        // patterns()) plus qp_delta se() when pattern!=0. The sequential
+        // qp_delta vs the previous coded MB is not race-free knowable
+        // here; estimate its argument as qp-frameQp() under AQ (mb_syntax
+        // .y), else 0. Adjustment delta is cost(exact)-cost(accounted),
+        // so per-group keep decisions above keep their +2 proxy (joint
+        // cbp is not separable per group) and only the skip-vs-coded
+        // comparison sees the exact total. Non-partitioned non-B only.
+        if (!partitioned && !bFrame()) {
+            uint pat = codedGroups;
+            if (chromaMode == 2 && acBits != 0) pat |= 32u;
+            else if (chromaMode == 1 && dcBits != 0) pat |= 16u;
+            int exactBits = bsSizeUe(int(interPatternRd[pat]));
+            if (pat != 0u) exactBits += bsSizeSe(pictureAq() ? clamp(qp - frameQp(), -6, 6) : 0);
+            int accounted = chromaMode != 0 ? 2 : 0;
+            for (int g = 0; g < 4; ++g) accounted += int((codedGroups >> g) & 1u) * 2;
+            interCost += rdBitCost(qp, exactBits) - rdBitCost(qp, accounted);
+        }
         // Wave21 RD: upstream rd_cost_mb skip cost = SSD(skip) + lambda2*1bit
         // (rdo.c:178). All terms here are deltas vs SSD(coded), which cancels.
         // The previous edge-energy penalty (up to ~4000x the 1-bit skip cost)

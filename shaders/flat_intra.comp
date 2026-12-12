@@ -4,6 +4,7 @@
 #define WX_MOTION_ACCESS coherent
 #include "layout.glsl"
 #include "transform.glsl"
+#include "rdcost.glsl"
 
 layout(local_size_x=32) in;
 shared uint work[maxPairedSliceMbs];
@@ -135,10 +136,15 @@ void decide(uint mb, uint local, int qp) {
         }
         interError += 2 * stats.z;
     }
-    // Charge the intra escape for its estimated syntax even when it would
-    // replace a coded inter MB. Favor blocks with a clear reconstruction gain.
-    float bitPrice = flatDark ? float(qp + 16) : max(float(qp + 16), 0.55 * exp2(float(qp - 12) / 3.0));
-    useIntra = float(intraError) + bitPrice * float(bitsCost) < float(interError);
+    // Wave22-FI (c): price the intra escape with upstream RD instead of the
+    // heuristic bitPrice. x264 rd_cost_mb (encoder/rdo.c) scores
+    // SSD + lambda2*bits with lambda2 from x264_lambda2_tab[qP]
+    // (common/tables.c); rdcost.glsl rdBitCost is that term in the same
+    // >>8 scaling residual.comp uses. The old max(qp+16, 0.55*2^((qp-12)/3))
+    // misprices both ways (too dear at low QP, too cheap at high QP) vs the
+    // lambda2 table. bitsCost keeps its levelCost estimate; interError
+    // stays unpriced (residual bits unknown at this stage), as before.
+    useIntra = intraError + rdBitCost(qp, bitsCost) < interError;
     // Neighbour-continuity gate (wave17): a flat block whose DC level steps
     // away from its already-reconstructed neighbours shows a visible edge
     // even when its own error improves. Require DC continuity with the
