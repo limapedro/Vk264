@@ -81,12 +81,12 @@ void prefix(bool intra) {
     nal(0x67u);
     bits(100u, 8); bits(0u, 8); bits(pc.levelIdc, 8);
     ue(0u); ue(1u); ue(0u); ue(0u); bits(0u, 2); // 4:2:0 8-bit, default scaling
-    uint l2 = pc.gop > 256u ? 12u : 4u;
     if (bEnabled()) {
-        // B pictures require explicit POC: type 0, 16-bit LSB, num_ref >= 2.
-        ue(l2); ue(0u); ue(l2); ue(max(pc.references, 2u)); bits(0u, 1);
+        // B pictures require explicit POC type 0 (set.c:173-180).
+        ue(uint(log2MaxFrameNum() - 4)); ue(0u); ue(uint(log2MaxPocLsb() - 4));
+        ue(numRefFramesSps()); bits(0u, 1);
     } else {
-        ue(l2); ue(2u); ue(pc.references); bits(0u, 1); // frame_num, POC type 2
+        ue(uint(log2MaxFrameNum() - 4)); ue(2u); ue(numRefFramesSps()); bits(0u, 1);
     }
     ue(pc.mbWidth - 1u); ue(pc.mbHeight - 1u);
     bits(1u, 1); bits(1u, 1); // progressive, direct_8x8_inference
@@ -118,8 +118,8 @@ void prefix(bool intra) {
 
     nal(0x68u);
     ue(0u); ue(0u); bits(cabacMode() ? 2u : 0u, 2); // PPS/SPS IDs, entropy_coding_mode, no bottom field order
-    ue(0u); ue(0u); ue(0u); bits(0u, 3); // one slice group, one reference, no weighting
-    se(0); se(0); se(-2); // pic_init_qp/qs, chroma_qp_index_offset = -2 (x264 default)
+    ue(0u); ue(bEnabled() ? 0u : max(pc.references, 1u) - 1u); ue(0u); bits(0u, 3); // slice groups, ref L0 default = param refs (set.c:488; B-mode keeps 1, B slice signalling predates override support), L1 = 1, no weighting
+    se(picInitQp() - 26); se(0); se(-2); // pic_init_qp/qs, chroma_qp_index_offset = -2 (ours, documented divergence)
     bits(1u, 1); bits(pc.flatIntra, 1); bits(0u, 1); // deblock control, constrained intra, no redundancy
     finishRbsp();
 }
@@ -128,10 +128,9 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
     bool isB = bFrame();
     nal(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
     ue(first); ue(isB ? 6u : (intra ? 7u : 5u)); ue(0u);
-    int numBits = pc.gop > 256u ? 16 : 8;
-    bits(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    bits(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), log2MaxFrameNum());
     if (intra) ue((pc.frameIndex / pc.gop) & 1u);
-    if (bEnabled()) bits(bPocLsb(), numBits); // POC type 0, after idr_pic_id
+    if (bEnabled()) bits(bPocLsb(), log2MaxPocLsb()); // POC type 0, after idr_pic_id
     if (intra) {
         bits(0u, 2); // keep prior output, short-term reference
     } else if (isB) {
@@ -140,12 +139,13 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
         bits(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
         // No dec_ref_pic_marking(): nal_ref_idc == 0.
     } else {
-        bits(uint(activeRefs > 1u), 1);
-        if (activeRefs > 1u) ue(activeRefs - 1u);
+        bool ovr = activeRefs != (bEnabled() ? 1u : pc.references);
+        bits(uint(ovr), 1);
+        if (ovr) ue(activeRefs - 1u);
         bits(0u, 2); // default reference order, sliding-window marking
     }
     if (cabacMode() && !intra) ue(0u); // cabac_init_idc = 0, before slice_qp_delta
-    se(frameQp() - 26);
+    se(frameQp() - picInitQp());
     ue(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
     if (pc.deblock != 0u) { se(0); se(0); }
 }

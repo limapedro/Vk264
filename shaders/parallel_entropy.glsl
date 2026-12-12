@@ -69,10 +69,9 @@ void rawSe(int x) { rawUe(uint(x <= 0 ? -2 * x : 2 * x - 1)); }
 void rawSliceHeader(uint first, bool intra, uint activeRefs) {
     bool isB = bFrame();
     rawUe(first); rawUe(isB ? 6u : (intra ? 7u : 5u)); rawUe(0u);
-    int numBits = pc.gop > 256u ? 16 : 8;
-    rawEmit(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), numBits);
+    rawEmit(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), log2MaxFrameNum());
     if (intra) rawUe((pc.frameIndex / pc.gop) & 1u);
-    if (bEnabled()) rawEmit(bPocLsb(), numBits);
+    if (bEnabled()) rawEmit(bPocLsb(), log2MaxPocLsb());
     if (intra) {
         rawEmit(0u, 2);
     } else if (isB) {
@@ -80,12 +79,13 @@ void rawSliceHeader(uint first, bool intra, uint activeRefs) {
         rawEmit(0u, 1); // num_ref_idx_active_override_flag
         rawEmit(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
     } else {
-        rawEmit(uint(activeRefs > 1u), 1);
-        if (activeRefs > 1u) rawUe(activeRefs - 1u);
+        bool ovr = activeRefs != (bEnabled() ? 1u : pc.references);
+        rawEmit(uint(ovr), 1);
+        if (ovr) rawUe(activeRefs - 1u);
         rawEmit(0u, 2);
     }
     if (cabacMode() && !intra) rawUe(0u); // cabac_init_idc = 0, before slice_qp_delta
-    rawSe(frameQp() - 26);
+    rawSe(frameQp() - picInitQp());
     rawUe(pc.deblock == 2u ? 0u : (pc.deblock == 1u ? 2u : 1u));
     if (pc.deblock != 0u) { rawSe(0); rawSe(0); }
 }

@@ -104,6 +104,27 @@ bool pictureAq() { return (pc.aq & 1u) != 0u && pairedRows(); }
 bool duplicateFrame() { return (pc.aq & (1u << 16)) != 0u; }
 int mbQp(uint mb) { return int(mbSyntax[mb].x >> 14u); }
 int mbQpDelta(uint flags) { return bitfieldExtract(int(flags), 7, 7); }
+// master: encoder/set.c:147-180 SPS derivations (no pyramid in ours:
+// reorder = bframe?1:0, pyramid factors are 1).
+uint numRefFramesSps() {
+    uint reorder = bEnabled() ? 1u : 0u;
+    return min(16u, max(pc.references, 1u + reorder));
+}
+int log2MaxFrameNum() {
+    int maxFrameNum = int(numRefFramesSps()) + 1;
+    int l = 4;
+    while ((1 << l) <= maxFrameNum) l++;
+    return l;
+}
+int log2MaxPocLsb() { // bframe=1 in ours: max_delta_poc=(1+2)*1*2=6
+    int maxDeltaPoc = 6;
+    int l = 4;
+    while ((1 << l) <= maxDeltaPoc * 2) l++;
+    return l;
+}
+// master: encoder/set.c:494 pic_init_qp (CQP: qp_constant; ABR: 0 -> 26 here,
+// x264 uses avg-qp heuristics we do not port yet).
+int picInitQp() { return pc.targetBits == 0u ? int(pc.initialQp) : 26; }
 uint firstMb(uint slice) {
     if (idrWholeFrame()) return 0u;
     if (pairedRows()) return slice * pc.sliceRows * pc.mbWidth;
