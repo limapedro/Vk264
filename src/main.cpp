@@ -265,13 +265,12 @@ int main(int argc, char** argv) try {
     if (cabac && !sliceRowsExplicit)
         config.sliceRows = 2; // more slices = more parallel CABAC workgroups
     if (cabac) {
-        // Native CABAC v1 scope: I/P slices, 16x16 only, constant per-slice QP.
+        // Native CABAC scope: I/P slices, 16x16 only (AQ via cabac_qp_delta).
         if (bFrames) throw std::runtime_error("--cabac does not support --bframes yet");
         if (config.partitions) throw std::runtime_error("--cabac requires --partitions 0");
         if (config.sliceRows < 2) throw std::runtime_error("--cabac requires --p-slice-rows >= 2");
         if (config.gop == 1) throw std::runtime_error("--cabac requires --gop > 1");
-        if (config.aq & 1u) throw std::runtime_error("--cabac does not support --aq yet");
-        config.aq |= 1u << 20; // cabacMode() in layout.glsl
+        config.aq |= 1u << 20; // cabacMode() in layout.glsl (AQ allowed: cabac_qp_delta implements per-MB QP)
     }
     finalizeFrameConfig(config);
     fs::path inputPath = argv[1], outputPath = argv[2];

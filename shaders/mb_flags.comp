@@ -21,6 +21,10 @@ void main() {
         bool isSkip = !bFrame() && !intra && ref == 0u && pattern == 0u &&
             all(equal(matches[mb * 5u].mv, pairedPredictor(mb, local, 0, true)));
         mbSyntax[mb].x = pattern | (isSkip ? mbSkipFlag : 0u);
+        // Intra MBs reaching this pass are flat-intra conversions in P/B
+        // slices: residual ran the inter AQ branch for them and wrote the
+        // adaptive QP to .y, and flat_intra quantized at that same QP.
+        // (MbFlags is not dispatched for IDR frames at all — see cabac.comp.)
         if (aq) qpAt[local] = intra || pattern != 0u ? int(mbSyntax[mb].y) : -1;
         stats.x = max(stats.x, ref + 1u);
         stats.y += uint(ref > 0u);
