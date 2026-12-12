@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "layout.glsl"
 #include "transform.glsl"
+#include "rdcost.glsl"
 
 layout(local_size_x=32) in;
 shared int dc[24];
@@ -187,16 +188,17 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         barrier();
         if (lane == 0u) {
-            float lambda = 0.55 * exp2(float(qp - 12) / 3.0);
+            // master: encoder/analyse.c:700-714 — SATD (per-4x4 sum>>1,
+            // common/pixel.c:287) + lambda_tab[qp] * bs_size_ue(mode).
+            // Mode enum order V,H,DC,Plane matches fix table identity.
+            int lambda = lambdaQp(qp);
             int bestCost = 0x7fffffff, best = 2; // DC is always available
             for (int mode = 0; mode < 4; ++mode) {
                 bool available = mode == 2 || (mode == 0 && top) || (mode == 1 && left) || (mode == 3 && top && left);
                 if (!available) continue;
                 int total = 0;
-                for (int i = 0; i < 16; ++i) total += modeCost[mode][i];
-                // bs_size_ue(0)=1, bs_size_ue(1/2)=3, bs_size_ue(3)=5.
-                int bits = mode == 0 ? 1 : (mode == 3 ? 5 : 3);
-                int cost = total + int(lambda * float(bits));
+                for (int i = 0; i < 16; ++i) total += modeCost[mode][i] >> 1;
+                int cost = total + lambda * bsSizeUe(mode);
                 if (cost < bestCost) { bestCost = cost; best = mode; }
             }
             chosenMode = best;
@@ -334,12 +336,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // The decoder can signal the four luma CBP groups independently. Compare
         // each group against motion-only prediction, then compare the combined
         // inter candidate against the zero-motion alternative.
-        float lambda = 0.55 * exp2(float(qp - 12) / 3.0);
-        float interCost = lambda * float(motionRate);
+        // Integer RD terms (Wave 3): bits priced at lambda2_tab
+        // ((bits*lambda2)+128)>>8 as in rdo.c rd_cost_mb; distortion terms
+        // are the existing weighted SSD deltas (luma x2 / chroma x1 kept).
+        int interCost = rdBitCost(qp, motionRate);
         codedGroups = 0u;
         for (int group = 0; group < 4; ++group) {
-            float coded = lambda * float(residualBits[group] + 2);
-            float predicted = 0.5 * float(predictionError[group]);
+            int coded = rdBitCost(qp, residualBits[group] + 2);
+            int predicted = predictionError[group];
             bool keep = qp == 0 || (residualBits[group] != 0 && coded < predicted);
             codedGroups |= uint(keep) << group;
             interCost += keep ? coded : predicted;
@@ -348,9 +352,9 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int acBits = residualBits[4];
         int dcDistortion = 0;
         for (int i = 0; i < 8; ++i) dcDistortion += chromaDcDelta[i];
-        float chromaCost = 0.5 * float(predictionError[4]);
-        float dcCost = 0.5 * float(dcDistortion) + lambda * float(dcBits + 2);
-        float fullCost = lambda * float(dcBits + acBits + 2);
+        int chromaCost = predictionError[4];
+        int dcCost = dcDistortion + rdBitCost(qp, dcBits + 2);
+        int fullCost = rdBitCost(qp, dcBits + acBits + 2);
         chromaMode = 0;
         if (dcBits != 0 && dcCost < chromaCost) {
             chromaMode = 1;
@@ -363,10 +367,10 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         interCost += chromaCost;
         int edgeEnergy = 0;
         if (!pictureAq()) for (int i = 0; i < 16; ++i) edgeEnergy += lumaEdgeEnergy[i];
-        float skipCost = 0.5 * float(skipDistortion);
+        int skipCost = skipDistortion;
         const int edgeThreshold = 16 * 96;
         if (edgeEnergy > edgeThreshold)
-            skipCost += lambda * float(edgeEnergy - edgeThreshold) * 0.004;
+            skipCost += rdBitCost(qp, 1) * (((edgeEnergy - edgeThreshold) * 8) / 1000);
         skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
         if (skipMb) matches[matchBase].mv = ivec2(0);
         matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned);

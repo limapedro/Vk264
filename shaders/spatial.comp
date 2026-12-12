@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #include "layout.glsl"
 #include "transform.glsl"
+#include "rdcost.glsl"
 
 layout(local_size_x=64) in;
 const uint candidateCount = 23u;
@@ -172,7 +173,9 @@ void main() {
     if (lane == 0u) {
         uint best = 0xffffffffu;
         for (uint i = 0u; i < finalists; ++i) {
-            int cost = motionCost(candidates[shortlist[i]], predictor, 2 * weight);
+            // master: COST_MV_SATD (me.c) — SATD + cost_mv[mvd.x] + cost_mv[mvd.y]
+            ivec2 mvd = candidates[shortlist[i]] - predictor;
+            int cost = costMv(frameQp(), mvd.x) + costMv(frameQp(), mvd.y);
             for (uint j = 0u; j < 16u; ++j) cost += blockSatd[i*16u+j];
             for (uint j = 0u; j < 8u; ++j) cost += chromaBlockSatd[i*8u+j];
             best = min(best, 8u * uint(cost) + i);
