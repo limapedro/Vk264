@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
@@ -86,8 +87,131 @@ bool samePath(const fs::path& a, const fs::path& b) {
     return fs::exists(a) && fs::exists(b) && fs::equivalent(a, b);
 }
 
+// ---- Container (mp4/mov/...) input via ffmpeg/ffprobe -------------------
+// Raw .yuv input stays the fast path. Container inputs are probed with
+// ffprobe and decoded by ffmpeg to a temporary raw file that feeds the
+// existing FrameSource unchanged; the temp file is removed on exit.
+bool isContainerInput(const fs::path& path) {
+    std::string ext = path.extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" ||
+           ext == ".webm" || ext == ".avi" || ext == ".ts" || ext == ".m2ts" ||
+           ext == ".flv" || ext == ".wmv";
+}
+
+struct ContainerInfo {
+    std::uint32_t width = 0, height = 0, fpsNum = 0, fpsDen = 1;
+    std::uint64_t frames = 0; // 0 = unknown (resolved from decoded file size)
+};
+
+struct TempFileGuard {
+    fs::path path;
+    ~TempFileGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    }
+};
+
+std::string quotedArg(const fs::path& path) {
+    std::string out = "\"";
+    for (char c : path.string()) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    return out + "\"";
+}
+
+std::string runCapture(const std::string& command, const char* tool) {
+#ifdef _WIN32
+    FILE* pipe = _popen(command.c_str(), "r");
+#else
+    FILE* pipe = popen(command.c_str(), "r");
+#endif
+    if (!pipe) throw std::runtime_error(std::string(tool) + " not found or could not be started; install ffmpeg or pass a raw .yuv file");
+    std::string output;
+    char buffer[4096];
+    std::size_t n = 0;
+    while ((n = std::fread(buffer, 1, sizeof(buffer), pipe)) > 0) output.append(buffer, n);
+#ifdef _WIN32
+    const int status = _pclose(pipe);
+#else
+    const int status = pclose(pipe);
+#endif
+    if (status != 0) throw std::runtime_error(std::string(tool) + " failed (exit " + std::to_string(status) + "): " + command);
+    return output;
+}
+
+std::uint32_t jsonUintField(const std::string& json, const char* key) {
+    const std::string needle = std::string("\"") + key + "\"";
+    const auto at = json.find(needle);
+    if (at == std::string::npos) return 0;
+    const auto colon = json.find(':', at + needle.size());
+    if (colon == std::string::npos) return 0;
+    std::size_t begin = colon + 1;
+    while (begin < json.size() && json[begin] == ' ') ++begin;
+    std::uint32_t value = 0;
+    auto parsed = std::from_chars(json.data() + begin, json.data() + json.size(), value);
+    return parsed.ec == std::errc{} ? value : 0;
+}
+
+ContainerInfo probeContainer(const fs::path& path) {
+    const std::string cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,r_frame_rate,nb_frames -of json " + quotedArg(path)
+#ifdef _WIN32
+        + " 2>nul";
+#else
+        + " 2>/dev/null";
+#endif
+    const std::string json = runCapture(cmd, "ffprobe");
+    ContainerInfo info;
+    info.width = jsonUintField(json, "width");
+    info.height = jsonUintField(json, "height");
+    info.frames = jsonUintField(json, "nb_frames");
+    auto parseRate = [&](const char* key) {
+        const std::string needle = std::string("\"") + key + "\"";
+        const auto at = json.find(needle);
+        if (at == std::string::npos) return false;
+        const auto quote = json.find('"', json.find(':', at));
+        if (quote == std::string::npos) return false;
+        const auto end = json.find('"', quote + 1);
+        const std::string text = json.substr(quote + 1, end - quote - 1);
+        const auto slash = text.find('/');
+        try {
+            info.fpsNum = static_cast<std::uint32_t>(std::stoul(text.substr(0, slash)));
+            info.fpsDen = slash == std::string::npos ? 1u : static_cast<std::uint32_t>(std::stoul(text.substr(slash + 1)));
+        } catch (...) {
+            return false;
+        }
+        return info.fpsNum > 0 && info.fpsDen > 0;
+    };
+    if (!parseRate("avg_frame_rate")) parseRate("r_frame_rate");
+    if (!info.width || !info.height)
+        throw std::runtime_error("ffprobe found no video stream in: " + path.string());
+    if (info.width % 2 || info.height % 2)
+        throw std::runtime_error("Container video has odd dimensions (yuv420p requires even): " +
+                                 std::to_string(info.width) + "x" + std::to_string(info.height));
+    return info;
+}
+
+fs::path decodeContainerToRaw(const fs::path& input, std::uint32_t wantedFrames) {
+    const auto stamp = static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
+    fs::path temp = fs::temp_directory_path() / ("vk264-decode-" + std::to_string(stamp) + ".yuv");
+    for (int attempt = 0; fs::exists(temp) && attempt < 100; ++attempt)
+        temp = fs::temp_directory_path() / ("vk264-decode-" + std::to_string(stamp) + "-" + std::to_string(attempt) + ".yuv");
+    std::string cmd = "ffmpeg -v error -i " + quotedArg(input) + " -map 0:v:0 -pix_fmt yuv420p -f rawvideo";
+    if (wantedFrames > 0) cmd += " -frames:v " + std::to_string(wantedFrames);
+    cmd += " " + quotedArg(temp) + " -y";
+    const int status = std::system(cmd.c_str());
+    std::error_code ec;
+    if (status != 0 || !fs::exists(temp) || fs::file_size(temp, ec) == 0)
+        throw std::runtime_error("ffmpeg decode failed for: " + input.string() + " (install ffmpeg or pass a raw .yuv file)");
+    return temp;
+}
+
 void usage() {
     std::cerr << "Usage: vk264 input.yuv output.h264 width height frames fps [--preset fast|medium|slow|veryslow]\n"
+              << "             (container inputs mp4/mov/mkv/webm/avi/ts: width/height/frames/fps may be 0 = auto-detect via ffprobe; decoded with ffmpeg to a temp raw file)\n"
               << "             [--qp N] [--bitrate KBPS] [--satd-candidates N] [--ref N]\n"
               << "             [--gop N] [--search N] [--subpel 0|1] [--partitions 0|1] [--deblock 0|1|2]\n"
               << "             [--smooth-abr 0|1] (opt-in smoothed rate controller)\n"
@@ -104,7 +228,19 @@ void usage() {
 }
 }
 
-int main(int argc, char** argv) try {
+namespace {
+// Wide argv (Windows wmain) so non-ANSI file paths survive process launch;
+// narrow argv is only used for ASCII option parsing.
+std::vector<std::wstring> g_wideArgv;
+fs::path argvPath(int index, char** argv) {
+#ifdef _WIN32
+    if (index >= 0 && index < static_cast<int>(g_wideArgv.size())) return fs::path(g_wideArgv[index]);
+#endif
+    return fs::path(argv[index]);
+}
+} // namespace
+
+static int runMain(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") { usage(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--list-presets") { listPresets(); return 0; }
     bool useTimestamps = false;
@@ -147,14 +283,51 @@ int main(int argc, char** argv) try {
             useVulkanPort = backend == "vulkan";
         }
     }
-    auto width = number(argv[3], 2, maxFrameDimension, "width");
-    auto height = number(argv[4], 2, maxFrameDimension, "height");
-    auto frameCount = number(argv[5], 1, 1000000, "frame count");
+    // Container input: probe first; positional 0 means auto-detect.
+    // Copy to an ASCII temp name first: std::system/_popen go through the
+    // ANSI codepage on Windows and mangle non-ANSI filenames (e.g. CJK +
+    // '#' + spaces), while std::filesystem handles wide paths natively.
+    const bool container = isContainerInput(argvPath(1, argv));
+    ContainerInfo cinfo;
+    TempFileGuard tempGuard;
+    TempFileGuard inputCopyGuard;
+    fs::path containerPath = argvPath(1, argv);
+    if (container) {
+        const auto stamp = static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
+        inputCopyGuard.path = fs::temp_directory_path() /
+            ("vk264-input-" + std::to_string(stamp) + containerPath.extension().string());
+        std::error_code ec;
+        fs::copy_file(containerPath, inputCopyGuard.path, fs::copy_options::none, ec);
+        if (ec) throw std::runtime_error("Could not copy container input to temp file: " + containerPath.string());
+        containerPath = inputCopyGuard.path;
+        cinfo = probeContainer(containerPath);
+    }
+    auto dimOrProbed = [&](const char* token, std::uint32_t probed, const char* name) {
+        if (std::string_view(token) == "0") return probed;
+        const auto value = number(token, 2, maxFrameDimension, name);
+        if (container && value != probed)
+            throw std::runtime_error(std::string(name) + " does not match container stream (" +
+                                     std::to_string(probed) + "); pass 0 to auto-detect");
+        return value;
+    };
+    auto width = dimOrProbed(argv[3], cinfo.width, "width");
+    auto height = dimOrProbed(argv[4], cinfo.height, "height");
+    std::uint32_t frameCount = 0;
+    const bool frameCountAuto = container && std::string_view(argv[5]) == "0";
+    if (!frameCountAuto) frameCount = number(argv[5], 1, 1000000, "frame count");
+    else frameCount = static_cast<std::uint32_t>(std::min<std::uint64_t>(cinfo.frames, 1000000));
     std::string_view frameRate = argv[6];
-    auto slash = frameRate.find('/');
-    auto numerator = number(frameRate.substr(0, slash), 1, 0xffffffffu, "frame-rate numerator");
-    auto denominator = slash == std::string_view::npos ? 1u :
-        number(frameRate.substr(slash + 1), 1, 0xffffffffu, "frame-rate denominator");
+    std::uint32_t numerator = 0, denominator = 1;
+    if (container && frameRate == "0") {
+        if (!cinfo.fpsNum) throw std::runtime_error("Could not determine container frame rate; pass fps explicitly");
+        numerator = cinfo.fpsNum;
+        denominator = cinfo.fpsDen;
+    } else {
+        auto slash = frameRate.find('/');
+        numerator = number(frameRate.substr(0, slash), 1, 0xffffffffu, "frame-rate numerator");
+        denominator = slash == std::string_view::npos ? 1u :
+            number(frameRate.substr(slash + 1), 1, 0xffffffffu, "frame-rate denominator");
+    }
     auto config = makeFrameConfig(width, height, numerator, denominator, preset);
     fs::path reconPath;
     for (int i = 7; i < argc; i += 2) {
@@ -212,7 +385,7 @@ int main(int argc, char** argv) try {
             if (!config.videoSignal) config.videoSignal = colorSignal(2, 2, 2);
             config.videoSignal = (config.videoSignal & ~1u) | std::uint32_t(value == "full");
         }
-        else if (option == "--recon") reconPath = argv[i + 1];
+        else if (option == "--recon") reconPath = argvPath(i + 1, argv);
         else throw std::runtime_error("Unknown option " + std::string(option));
     }
     if (bFrames) config.aq |= 1u << 19; // stream uses B pictures; also disables the async ring
@@ -273,7 +446,7 @@ int main(int argc, char** argv) try {
         config.aq |= 1u << 20; // cabacMode() in layout.glsl (AQ allowed: cabac_qp_delta implements per-MB QP)
     }
     finalizeFrameConfig(config);
-    fs::path inputPath = argv[1], outputPath = argv[2];
+    fs::path inputPath = argvPath(1, argv), outputPath = argvPath(2, argv);
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};
     if (samePath(inputPath, outputPath) || (!reconPath.empty() &&
         (samePath(inputPath, reconPath) || samePath(outputPath, reconPath))) ||
@@ -283,12 +456,21 @@ int main(int argc, char** argv) try {
 
     std::uint32_t frameBytes = config.width * config.height * 3 / 2;
     const std::uint32_t reconBytes = config.mbWidth * config.mbHeight * 384;
+    if (container) {
+        tempGuard.path = decodeContainerToRaw(containerPath, frameCountAuto ? 0u : frameCount);
+        inputPath = tempGuard.path;
+        if (frameCountAuto) {
+            const auto decoded = fs::file_size(inputPath) / frameBytes;
+            if (decoded == 0 || decoded > 1000000) throw std::runtime_error("Decoded container has no usable frames");
+            frameCount = static_cast<std::uint32_t>(decoded);
+        }
+    }
     if (fs::file_size(inputPath) < std::uint64_t(frameCount) * frameBytes)
         throw std::runtime_error("Input is shorter than the requested frame count");
     if (useVulkanPort) {
         const auto recon = reconPath.string();
         const auto result = x264_vulkan::encode({
-            argv[1], argv[2], recon.empty() ? nullptr : recon.c_str(), int(width), int(height), int(frameCount),
+            inputPath.string().c_str(), argv[2], recon.empty() ? nullptr : recon.c_str(), int(width), int(height), int(frameCount),
             int(config.fpsNumerator), int(config.fpsDenominator), int(config.gop), int(config.initialQp),
             int(config.targetBits), config.videoSignal, int(config.levelIdc), useCavlc ? cavlcCodes : nullptr,
         });
@@ -309,7 +491,7 @@ int main(int argc, char** argv) try {
     // preload cost ~3.1 MB/frame at 1080p for the entire encode). Probe
     // passes are sequential and the B encode order revisits frames within
     // a couple of positions, so a small cache serves every access pattern.
-    FrameSource source(inputPath.string(), frameBytes);
+    FrameSource source(inputPath, frameBytes);
     // ---- Offline probe stage -----------------------------------------
     // x264's rate-control notes (doc/ratecontrol.txt) define complexity as
     // frame size at constant QP and predict size at another QP via qscale =
@@ -551,3 +733,32 @@ int main(int argc, char** argv) try {
     std::cerr << "vk264: " << error.what() << '\n';
     return 1;
 }
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+namespace {
+std::string wideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    g_wideArgv.assign(argv, argv + argc);
+    static std::vector<std::string> storage;
+    static std::vector<char*> args;
+    storage.reserve(argc);
+    args.reserve(argc);
+    for (int i = 0; i < argc; ++i) {
+        storage.push_back(wideToUtf8(g_wideArgv[i]));
+        args.push_back(storage.back().data());
+    }
+    return runMain(argc, args.data());
+}
+#else
+int main(int argc, char** argv) { return runMain(argc, argv); }
+#endif
