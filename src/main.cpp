@@ -218,7 +218,7 @@ void usage() {
               << "             [--twopass 1] (opt-in offline two-pass ABR; requires --bitrate)\n"
               << "             [--twopass-alpha X (0.3-1.0, default 1.0; lower varies QP but overshoots rate)]\n"
               << "             [--twopass-slope X] [--twopass-smooth N] [--twopass-idr-boost X] [--twopass-dither 0|1]\n"
-              << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--bframes 0|1] [--recon padded.yuv]\n"
+              << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--trellis 0|1|2] [--bframes 0|1] [--recon padded.yuv]\n"
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
@@ -244,6 +244,7 @@ static int runMain(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") { usage(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--list-presets") { listPresets(); return 0; }
     bool useTimestamps = false;
+    std::uint32_t trellis = 0;
     // Filter --timestamps into a private argv copy instead of rewriting the
     // caller's argv in place (which corrupts it for any embedding caller and
     // silently drops the flag's slot). Pointers stay valid: they reference
@@ -368,6 +369,7 @@ static int runMain(int argc, char** argv) try {
         else if (option == "--twopass-dither") twoPassDither = number(argv[i + 1], 0, 1, "two-pass QP dither flag");
         else if (option == "--twopass-idr-boost") twoPassIdrBoost = decimal(argv[i + 1], 1.0, 2.0, "two-pass IDR boost");
         else if (option == "--p-slice-rows") { config.sliceRows = number(argv[i + 1], 1, 4, "P-slice row count"); sliceRowsExplicit = true; }
+        else if (option == "--trellis") trellis = number(argv[i + 1], 0, 2, "trellis quantization");
         else if (option == "--bitrate") config.targetBits = bitsPerFrame(config, number(argv[i + 1], 1, 50000, "bitrate"));
         else if (option == "--colorimetry") {
             std::string_view value = argv[i + 1];
@@ -444,7 +446,9 @@ static int runMain(int argc, char** argv) try {
         if (config.sliceRows < 2) throw std::runtime_error("--cabac requires --p-slice-rows >= 2");
         if (config.gop == 1) throw std::runtime_error("--cabac requires --gop > 1");
         config.aq |= 1u << 20; // cabacMode() in layout.glsl (AQ allowed: cabac_qp_delta implements per-MB QP)
+        if (trellis) config.aq |= 1u << 21; // trellisMode(): CABAC trellis DP in residual
     }
+    if (trellis && !cabac) throw std::runtime_error("--trellis requires CABAC entropy (CAVLC trellis not ported)");
     finalizeFrameConfig(config);
     fs::path inputPath = argvPath(1, argv), outputPath = argvPath(2, argv);
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};
@@ -698,7 +702,7 @@ static int runMain(int argc, char** argv) try {
               << ",\"requested_reference_frames\":" << requestedReferences
               << ",\"reference_frames\":" << config.references << ",\"level_idc\":" << config.levelIdc
               << ",\"b_frames\":" << bFrames << ",\"lookahead_frames\":" << (bFrames ? 1u : 0u)
-              << ",\"entropy\":\"" << (cabac ? "cabac" : "cavlc") << "\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":0,\"vbv\":0"
+              << ",\"entropy\":\"" << (cabac ? "cabac" : "cavlc") << "\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":" << trellis << ",\"vbv\":0"
               << ",\"gop\":" << config.gop << ",\"initial_qp\":" << config.initialQp
               << ",\"rate_control\":\"" << (twoPass ? "two-pass offline"
                                                     : config.targetBits ? "average-rate" : "fixed-qp") << "\"}"

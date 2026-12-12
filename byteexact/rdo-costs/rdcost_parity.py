@@ -18,7 +18,8 @@ GLSL = ROOT / "shaders" / "rdcost.glsl"
 def parse_c(path, name):
     text = Path(path).read_text()
     m = re.search(name + r"\s*(?:\[[^\]]*\])*\s*=\s*\{(.*?)\};", text, re.S)
-    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S).replace(",", " ")
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body).replace(",", " ").replace("{", " ").replace("}", " ")
     return [int(x, 0) for x in body.split()]
 
 def parse_glsl(name):
@@ -44,10 +45,16 @@ pairs = [
     ("mbB16x8CostTable", MASTER / "encoder/analyse.c", "i_mb_b16x8_cost_table"),
     ("subMbBCostTable", MASTER / "encoder/analyse.c", "i_sub_mb_b_cost_table"),
     ("subMbPCostTable", MASTER / "encoder/analyse.c", "i_sub_mb_p_cost_table"),
+    ("trellisLambda2Tab", MASTER / "common/tables.c", "x264_trellis_lambda2_tab"),
 ]
 tabs = {}
 for gname, path, cname in pairs:
     up = parse_c(path, cname); gl = parse_glsl(gname); tabs[gname] = up
+    if gname == "trellisLambda2Tab":
+        # per-row zero-fill to 82 (C semantics for nested initializers)
+        up = up[:76] + [0] * 6 + up[76:158]
+    elif len(gl) > len(up):
+        up = up + [0] * (len(gl) - len(up))  # C zero-fill of short initializers
     check(up == gl, f"{gname}: generated != master ({len(up)} vs {len(gl)})")
 print("array checks done")
 

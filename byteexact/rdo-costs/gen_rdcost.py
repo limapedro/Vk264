@@ -24,7 +24,8 @@ def parse_int_array(path, name):
     if not m:
         raise SystemExit(f"not found: {name} in {path}")
     body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
-    body = body.replace(",", " ")
+    body = re.sub(r"//[^\n]*", "", body)
+    body = body.replace(",", " ").replace("{", " ").replace("}", " ")
     return [int(x, 0) for x in body.split()]
 
 def parse_float_array(path, name):
@@ -34,6 +35,19 @@ def parse_float_array(path, name):
         raise SystemExit(f"not found: {name} in {path}")
     body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
     return body.replace(",", " ").split()
+
+def parse_trellis_lambda2(path):
+    # 2D initializer: pad EACH row to 82 (C zero-fill semantics), not the flat list.
+    text = path.read_text()
+    m = re.search(r"x264_trellis_lambda2_tab\s*(?:\[[^\]]*\])*\s*=\s*\{(.*?)\};", text, re.S)
+    rows = re.findall(r"\{(.*?)\}", m.group(1), re.S)
+    out = []
+    for row in rows:
+        body = re.sub(r"//[^\n]*", "", row).replace(",", " ")
+        vals = [int(x, 0) for x in body.split()]
+        vals += [0] * (82 - len(vals))
+        out.extend(vals[:82])
+    return out
 
 def fmt_float(name, vals, per=4):
     lines = []
@@ -60,6 +74,8 @@ def main():
     bs_h = MASTER / "common" / "bitstream.h"
     ana_c = MASTER / "encoder" / "analyse.c"
     lam = parse_int_array(tables_c, "x264_lambda_tab")
+    trellis_lam2 = parse_trellis_lambda2(tables_c)
+    assert len(trellis_lam2) == 164, len(trellis_lam2)
     log2lut = parse_float_array(tables_c, "x264_log2_lut")
     log2lz = parse_int_array(tables_c, "x264_log2_lz_lut")
     lam2 = parse_int_array(tables_c, "x264_lambda2_tab")
@@ -82,6 +98,7 @@ def main():
     out.append(fmt("lambdaTab", "int", lam))
     out.append(fmt("lambda2Tab", "int", lam2))
     out.append(fmt("chromaLambda2OffsetTab", "int", chro))
+    out.append(fmt("trellisLambda2Tab", "int", trellis_lam2))
     out.append(fmt("ueSizeTab", "int", ue))
     out.append(fmt("mbBCostTable", "int", mbb))
     out.append(fmt("mbB16x8CostTable", "int", mbb16))
@@ -118,6 +135,8 @@ int costRef(int qp, int i, int j) {
     return i == 0 ? 0 : min(lambdaQp(qp) * bsSizeTe(i, j), 65535);
 }
 int costI4x4Mode(int qp, int i) { return 3 * lambdaQp(qp) * int(i != 8); }
+// master: common/tables.c:131-166 x264_trellis_lambda2_tab[inter|intra][qp]
+int trellisLambda2(int qp, int intra) { return trellisLambda2Tab[(intra != 0 ? 82 : 0) + clamp(qp, 0, 81)]; }
 // master: common/base.h:226-230 x264_log2 (LUT integer log2, tables.c:66-90)
 float x264Log2(uint x) {
     int lz = 31 - findMSB(x);
