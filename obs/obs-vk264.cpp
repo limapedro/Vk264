@@ -163,8 +163,9 @@ void* encoder_create(obs_data_t* settings, obs_encoder_t* owner) {
         if (const char* error = validateSettings(bitrate, qp, keyint, rate))
             throw std::runtime_error(error);
 
+        const std::string_view presetName = obs_data_get_string(settings, "preset");
         auto config = makeFrameConfig(width, height, vi->fps_num, vi->fps_den,
-                                      findPreset(obs_data_get_string(settings, "preset")));
+                                      findPreset(presetName));
         config.initialQp = static_cast<uint32_t>(qp);
         config.gop = framesForSeconds(config, static_cast<uint32_t>(keyint));
         config.targetBits = rate != "CQP" ? bitsPerFrame(config, static_cast<uint32_t>(bitrate)) : 0;
@@ -198,6 +199,12 @@ void* encoder_create(obs_data_t* settings, obs_encoder_t* owner) {
              obs_data_get_string(settings, "preset"), config.initialQp, config.gop,
              config.targetBits);
         finalizeFrameConfig(config);
+        // Match the CLI defaults: CABAC entropy for medium/slow/veryslow
+        // (aq bit 20, two-row slices for parallel CABAC workgroups).
+        if (presetName == "medium" || presetName == "slow" || presetName == "veryslow") {
+            config.aq |= 1u << 20;
+            config.sliceRows = 2;
+        }
         const auto* data_path = obs_get_module_data_path(obs_current_module());
         if (!data_path || !*data_path)
             throw std::runtime_error("Vk264 module data path is missing");
@@ -323,7 +330,8 @@ obs_properties_t* encoder_properties(void*) {
     obs_properties_add_text(props, "effective", "", OBS_TEXT_INFO);
     obs_properties_add_text(props, "limits",
         "Fixed capabilities: High profile, 8-bit I420, BT.709 limited range, "
-        "CAVLC, no B-frames. The four quality presets are Vk264's own fixed "
+        "CABAC on medium/slow/veryslow presets (CAVLC on fast), no B-frames. "
+        "The four quality presets are Vk264's own fixed "
         "search settings (motion radius / SATD candidates / references), not "
         "x264 presets; there are no profile, tune or x264-options fields "
         "because this encoder does not implement them. Keyframe interval "
