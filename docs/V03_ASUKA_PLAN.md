@@ -58,6 +58,61 @@ tree (verified by hash); where they disagree, `x264-master/` wins.
 
 - [x] Reference tree extracted + mapped (`docs/X264_SOURCE_MAP.md`)
 - [x] Branch `v0.3-asuka` created from `main` (808736d + F2 motion refine fix)
-- [ ] 8 subsystem mappings (agents running)
+- [x] 8 subsystem mappings (S1 slicetype/lookahead, S2 ME/MC/mvpred, S3 mode/RD,
+      S4 transform/quant/trellis, S5 intra, S6 deblock, S7 entropy/bitstream,
+      S8 RC/headers — load-bearing claims re-verified against `x264-master/`)
 - [ ] x264 CLI golden-build infrastructure
 - [ ] Implementation waves in priority order (from mappings)
+
+## Workflow (PR-per-wave)
+
+Work lands **one wave per PR**: branch `asuka/<wave>` off `v0.3-asuka` →
+parity driver / stream verification → PR into `v0.3-asuka` → merge → delete
+branch → next wave off the updated `v0.3-asuka`. No direct commits to
+`v0.3-asuka`; each PR body records the verification evidence (commands +
+results) for the wave.
+
+## Verified false positives (agent findings checked and rejected)
+
+- **Zigzag table (S4 claim)**: upstream frame scan (raster indices)
+  `0,4,1,2,5,8,12,9,6,3,7,10,13,14,11,15` (`common/dct.c:817-821,840`).
+  Ours (`bitstream.glsl:153`) is `0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15` —
+  exactly the transpose, which is correct because our coefficients are
+  stored transposed. **No change.**
+- **`flat_intra` neighbour predicate (S5 claim)**: our `isIntraMb()` gate
+  matches decoder behaviour because PPS signals
+  `constrained_intra_pred = flatIntra` (`bitstream.glsl:123`). Divergence
+  from x264 *default* (0) only. **No change in isolation.**
+- **I16 Plane gating (S5 claim)**: unreachable in current slice layouts
+  (top ∧ left ⇒ topleft in-slice). Revisit when slice layouts change.
+- **F1 (older-ref ME units, pre-Asuka review)**: `olderCandidate`
+  qpel→pixel conversion + clamp is correct.
+
+## Migration waves (synthesis of S1–S8)
+
+Already byte-identical, no work: deblock pixel kernels + α/β/tc tables (S6),
+CABAC arithmetic core + 4×4/420 residual/CBP/MVD-cpn (S7), CAVLC level encode
+incl. escape paths (S7), MC sample kernels (6-tap, qpel avg, chroma bilinear)
+(S2), I16/DC intra prediction (S5), verified trellis DP in
+`byteexact/rdo-trellis/` (S4, port exists — integration only).
+
+| Wave | Contents | Key sources | Pri |
+|---|---|---|---|
+| 0 | This synthesis (docs only) | S1–S8 | — |
+| 1 | CABAC spurious trailing `0x80` after flush (`cabac.comp:279`) — verified vs `common/cabac.c:165-183`, `encoder.c:3080-3084` (upstream ends at flush; decode-tolerated here, byte-divergent) | S7 | P1, tiny |
+| 2 | Quantizer tables: host/shader-exact `quant4_mf/bias/bias0/dequant4_mf` generation replacing `transform.glsl` divisor approximation; QUANT_ONE uint32-wrap; DC variants (`mf>>1, bias<<1`; `dequant_4x4_dc`) | `common/set.c:81-83,130-205`, `common/quant.c:50-57,112-165` | P0 |
+| 3 | λ tables + SATD-stage costs: `lambda_tab/lambda2_tab/chroma_lambda2_offset`, `cost_mv/cost_ref/i4x4_mode`, mb/sub-mb type cost tables, chroma mode search; replace float-λ heuristics | S3 | P0 |
+| 4 | `rd_cost_mb`/`ssd_mb` (CAVLC bits first, CABAC f8 second), decimation gates (score15/16/64, chroma <7), restructure `residual.comp` SATD→RD; trellis integration (verified U14 port) | S3/S4 | P0 |
+| 5 | Headers host-side: SPS/PPS byte blobs ported from `set.c`, slice-header struct (frame_num log2 derivation, ref defaults, cabac_init_idc plumbing into both header writers *and* CABAC ctx init, deblock-idc rule, first-MB QP), 3-byte startcodes, version SEI decision | S7/S8 | P0/P1 |
+| 6 | qp_delta end-to-end (CABAC ctx60 chase + unary + empty-I16 suppression; CAVLC wrap mod 53 + suppression) + AQ (`ac_energy_*`, `adaptive_quant_frame`, per-MB QP in deblock frame path) | S7/S8 | P1 |
+| 7 | MVP/ME exactness: three-state `predict_mv*`, `predictor_clip/roundclip`, per-MB MV limits (reject-not-clamp), DIA/HEX/UMH search + two-stage subpel refine, full-sample SAD | S2 | P0/P1 |
+| 8 | Intra I4×4/I8×8 + chroma H/V/Plane search (MPM, x9, shortcuts) | S5/S3 | P1 |
+| 9 | Partitions 16×8/8×16/sub-8×8, mixed-ref 8×8, transform-8×8 decision + 8×8 DCT/quant/CABAC offsets/CAVLC interleave | S3/S4/S7 | P1 |
+| 10 | Slicetype/lookahead: lowres init/ME/costs, scenecut+flash, keyint rules, adaptive B (fast→trellis), BREF/pyramid, mbtree propagation | S1 | P0 (types) / P1 (mbtree) |
+| 11 | RC host port: qp↔qscale, predictors, cplxr/ABR, CRF constant, VBV (row feedback decision: exact host readback vs shader predictor), 2pass `init_pass2` over rce records | S8 | P1/P2 |
+| 12 | B-frame RD tree (direct/bi-pred/`me_refine_bidir`), weighted pred, PCM, lossless, psy-RD/trellis, tunes, interlace/422/444 (feature-gated tails) | S2/S3/S6/S7 | P2/P3 |
+
+Open decisions to record per wave: version-SEI policy (byte-exact vs x264
+requires identical `param2string` output); chroma_qp_offset (x264 default 0
+vs our −2 — wave 5 decides and adjusts `chromaQp()`); RC row feedback
+exactness vs speed (wave 11).
