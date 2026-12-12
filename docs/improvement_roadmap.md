@@ -52,19 +52,35 @@ RD mode decisions with reconstruction for finalists. The x264-vulkan
 backend (`--backend vulkan`) is not a shortcut: its CAVLC path measured
 VMAF 88.2 and its CABAC path is nondeterministic/corrupt at 1080p.
 
-**CABAC integration status (2026-12-11, experimental `--cabac 1`):**
-wired into the native pipeline (PPS entropy flag, `cabac_init_idc`,
-per-slice sequential `cabac.comp` with neighbour-correct cbp/ref/mvd/
-cbf contexts, EPB meta contract). The arithmetic core is byte-identical
-to x264's C coder for identical bin sequences (verified against
-`tools/cabac_ref` patterns, incl. a `findMSB` vs `clz` bugfix in
-`cabacUeBypass`). Remaining known failure: FFmpeg rejects streams when
-an intra MB0 uses ue_bypass-range DC levels followed by chroma/second
-MBs — one context derivation in the MB0 DC/AC/chroma section still
-differs from FFmpeg's (all derivations re-checked against FFmpeg
-`h264_cabac.c`/`h264_mvpred.h` source; luma-only and chroma-only
-streams decode). Default CAVLC path is unaffected and remains the
-shipping path; `--cabac` is opt-in until this is resolved.
+**CABAC integration status (resolved 2026-12-12, default on slow/veryslow):**
+streams now decode clean in FFmpeg and are pixel-identical to the CAVLC
+path (same decisions/coefficients, entropy only). The divergence was a
+stack of derivation bugs, found by bisecting with a faithful Python
+transliteration of FFmpeg's CABAC decoder plus constructive wrap tests:
+(1) `cabacBypass` sign mask - passing plain `1` added 1 instead of
+`range` (x264 convention is 0/-1); (2) AC neighbour nnz used raster
+block order instead of scan8 2x2-grouped stream order, and coefficient
+reads ignored `lumaOrder[]`; (3) chroma AC neighbours treated Cb+Cr as
+one 2x4 plane instead of per-plane; (4) sig/last bins were coded for
+the implicit final coefficient (x264 WRITE_SIGMAP codes none);
+(5) coefficients must be read in zigzag scan order; (6) inter 4x4 loop
+tested cbp bit `b` instead of `b>>2` and used raw nnz counts as ctx
+offsets; (7) mb_skip ctx inverted (neighbour *not* skipped increments);
+(8) packed neighbour CBP bit8 must be 0 for inter neighbours;
+(9) ref-index bins must gate on per-slice activeRefs
+(`slices[slot].y & 31`, mb_flags max-ref+1), not frame-level
+availableReferences() - mismatch desynced every multi-ref P slice;
+(10) `cabacBypassLut` entries >=8 were mistranscribed decimals
+(129920 vs x264 0x1fd00=130304, etc.) - only magnitudes >=256 (ue_bypass
+k>=8, low QP) were affected; (11) pairedPredictor diagonal fallback:
+intra top-right neighbour must fall back to top-left MV.
+Hangover 600f @~5.6 Mb/s matched-bitrate: CABAC (p-slice-rows 2,
+default for slow) VMAF 95.45 / PSNR-Y 49.76 @5558 kb/s vs CAVLC
+94.77 / 49.81 @5657 and x264-slow 96.19 / 53.27 @5655 - CABAC halves
+the VMAF gap (~-18% BD-rate vs CAVLC) at ~1.7x x264-slow wall-clock
+(6.6 s vs 11.2 s per 600 frames). Remaining gap to x264-slow is
+luma mode/subpel decisions (PSNR-Y), the next lever below. `--cabac 0`
+opts out; OBS plugin path still uses CAVLC.
 
 ## Reference artifact — user-reported quality failure (2026-11-28)
 

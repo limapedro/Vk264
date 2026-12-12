@@ -109,8 +109,8 @@ void cabacTerminal() {
 
 // x264's Exp-Golomb bypass encoder for MVD and coefficient levels.
 const int cabacBypassLut[16] = int[16](
-    -1, 2, 20, 104, 464, 1952, 8000, 32384,
-    129920, 522240, 2093056, 8386560, 33554432, 134152192, 536854528, 2145386496);
+    -1, 0x2, 0x14, 0x68, 0x1d0, 0x7a0, 0x1f40, 0x7e80,
+    0x1fd00, 0x7fa00, 0x1ff400, 0x7fe800, 0x1ffd000, 0x7ffa000, 0x1fff4000, 0x7ffe8000);
 
 void cabacUeBypass(int expBits, int value) {
     uint v = uint(value + (1 << expBits));
@@ -118,12 +118,14 @@ void cabacUeBypass(int expBits, int value) {
     uint x = uint(cabacBypassLut[k - expBits] << expBits) + v;
     k = 2 * k + 1 - expBits;
     int i = ((k - 1) & 7) + 1;
+    int it = 0;
     while (k > 0) {
         k -= i;
         cabacLow <<= i;
         cabacLow += int((x >> uint(k)) & 255u) * cabacRange;
         cabacQueue += i;
         cabacPutByte();
+        ++it;
         i = 8;
     }
 }

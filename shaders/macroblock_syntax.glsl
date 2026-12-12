@@ -103,7 +103,11 @@ ivec2 pairedPredictor(uint mb, uint local, int ref, bool skip) {
     if (skip && ((a.ref == 0 && all(equal(a.mv, ivec2(0)))) ||
                  (b.ref == 0 && all(equal(b.mv, ivec2(0)))))) return ivec2(0);
     bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
-    Neighbor c = topRight ? neighborAt(above + 1u) : (left ? neighborAt(above - 1u) : absent);
+    // FFmpeg fetch_diagonal_mv: when the top-right neighbour does not use
+    // list 0 (intra/unavailable), the diagonal predictor falls back to the
+    // top-left neighbour's MV instead of a zero MV.
+    Neighbor c = (topRight && !isIntraMb(above + 1u)) ? neighborAt(above + 1u) :
+                 (left ? neighborAt(above - 1u) : absent);
     bool matchA = a.ref == ref, matchB = b.ref == ref, matchC = c.ref == ref;
     if (int(matchA) + int(matchB) + int(matchC) == 1) return matchA ? a.mv : (matchB ? b.mv : c.mv);
     return medianMv(a.mv, b.mv, c.mv);

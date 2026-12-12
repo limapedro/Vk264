@@ -98,7 +98,7 @@ void usage() {
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
-              << "             [--cabac 0|1] (native backend CABAC entropy; I/P, 16x16 only)\n"
+              << "             [--cabac 0|1] (native backend CABAC entropy; default on slow/veryslow, I/P, 16x16 only)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
 }
@@ -124,6 +124,7 @@ int main(int argc, char** argv) try {
     Preset preset = defaultPreset;
     std::uint32_t bFrames = 0;
     bool cabac = false; // native-backend CABAC entropy (aq bit 20)
+    bool cabacExplicit = false, sliceRowsExplicit = false;
     bool useVulkanPort = false;
     bool useCavlc = false;
     bool smoothAbr = false;
@@ -185,7 +186,7 @@ int main(int argc, char** argv) try {
         else if (option == "--bframes") bFrames = number(argv[i + 1], 0, 1, "B frames between anchors");
         else if (option == "--flat-intra") config.flatIntra = number(argv[i + 1], 0, 1, "flat intra flag");
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
-        else if (option == "--cabac") cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u;
+        else if (option == "--cabac") { cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u; cabacExplicit = true; }
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
         else if (option == "--twopass") twoPass = number(argv[i + 1], 0, 1, "two-pass flag") != 0u;
         else if (option == "--twopass-alpha") twoPassAlpha = decimal(argv[i + 1], 0.3, 1.0, "two-pass qcomp exponent");
@@ -193,7 +194,7 @@ int main(int argc, char** argv) try {
         else if (option == "--twopass-smooth") twoPassSmooth = number(argv[i + 1], 0, 12, "two-pass QP smoothing step");
         else if (option == "--twopass-dither") twoPassDither = number(argv[i + 1], 0, 1, "two-pass QP dither flag");
         else if (option == "--twopass-idr-boost") twoPassIdrBoost = decimal(argv[i + 1], 1.0, 2.0, "two-pass IDR boost");
-        else if (option == "--p-slice-rows") config.sliceRows = number(argv[i + 1], 1, 4, "P-slice row count");
+        else if (option == "--p-slice-rows") { config.sliceRows = number(argv[i + 1], 1, 4, "P-slice row count"); sliceRowsExplicit = true; }
         else if (option == "--bitrate") config.targetBits = bitsPerFrame(config, number(argv[i + 1], 1, 50000, "bitrate"));
         else if (option == "--colorimetry") {
             std::string_view value = argv[i + 1];
@@ -251,6 +252,17 @@ int main(int argc, char** argv) try {
     // disproportionate share of the budget on repeated frames.
     if (config.targetBits != 0u && !twoPass && config.fps >= 50u)
         config.initialQp = estimateAbrInitialQp(config);
+    // CABAC is the default entropy for slow/veryslow on the native backend
+    // (measured -18% BD-rate vs CAVLC on Hangover at matched bitrate, still
+    // faster than x264-slow wall-clock). Explicit --cabac 0 opts out; when
+    // the v1 gates below would fail, silently stay on CAVLC for defaults.
+    if (!cabac && !cabacExplicit && !useVulkanPort &&
+        (preset.name == "slow" || preset.name == "veryslow") &&
+        !bFrames && !config.partitions && config.sliceRows >= 2 && config.gop > 1 &&
+        !(config.aq & 1u))
+        cabac = true;
+    if (cabac && !sliceRowsExplicit)
+        config.sliceRows = 2; // more slices = more parallel CABAC workgroups
     if (cabac) {
         // Native CABAC v1 scope: I/P slices, 16x16 only, constant per-slice QP.
         if (bFrames) throw std::runtime_error("--cabac does not support --bframes yet");
@@ -504,7 +516,7 @@ int main(int argc, char** argv) try {
               << ",\"requested_reference_frames\":" << requestedReferences
               << ",\"reference_frames\":" << config.references << ",\"level_idc\":" << config.levelIdc
               << ",\"b_frames\":" << bFrames << ",\"lookahead_frames\":" << (bFrames ? 1u : 0u)
-              << ",\"entropy\":\"cavlc\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":0,\"vbv\":0"
+              << ",\"entropy\":\"" << (cabac ? "cabac" : "cavlc") << "\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":0,\"vbv\":0"
               << ",\"gop\":" << config.gop << ",\"initial_qp\":" << config.initialQp
               << ",\"rate_control\":\"" << (twoPass ? "two-pass offline"
                                                     : config.targetBits ? "average-rate" : "fixed-qp") << "\"}"
