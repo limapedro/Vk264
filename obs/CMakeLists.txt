@@ -16,6 +16,7 @@ target_include_directories(obs-wx264 PRIVATE ../src "${WX_OBS_HEADERS}")
 target_compile_features(obs-wx264 PRIVATE cxx_std_17)
 target_compile_definitions(obs-wx264 PRIVATE WX_SHADER_DIR="${shader_dir}")
 target_link_libraries(obs-wx264 PRIVATE "${obs_import}" Vulkan::Vulkan)
+vk264_deploy_vulkan_runtime(obs-wx264)
 
 install(TARGETS obs-wx264 RUNTIME DESTINATION obs-wx264/bin/64bit
                          LIBRARY DESTINATION obs-wx264/bin/64bit)
@@ -36,6 +37,7 @@ target_include_directories(obs-vk264 PRIVATE ../src "${WX_OBS_HEADERS}")
 target_compile_features(obs-vk264 PRIVATE cxx_std_17)
 target_compile_definitions(obs-vk264 PRIVATE WX_SHADER_DIR="${shader_dir}")
 target_link_libraries(obs-vk264 PRIVATE "${obs_import}" Vulkan::Vulkan)
+vk264_deploy_vulkan_runtime(obs-vk264)
 
 # Portable OBS scans plugins/<name>/*.dll directly (system installs use
 # bin/64bit).  Put the DLL at the plugin root so a portable build needs no
