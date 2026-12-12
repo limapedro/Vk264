@@ -21,6 +21,7 @@ shared int chromaMode; // 0: prediction only, 1: DC, 2: DC and AC
 shared bool skipMb;
 shared bool partitioned;
 shared uvec2 lumaActivity[16];
+shared uvec2 chromaActivity[8];
 shared int lumaEdgeEnergy[16];
 shared int adaptiveQp;
 shared int decScore15[24];
@@ -81,22 +82,37 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     uint mbBase = mb * mbCoefficients;
     uint matchBase = 5u * mb;
     if (!intra && pictureAq()) {
-        if (lane < 16) {
-            ivec2 origin = mbOrigin(mb, 0) + ivec2(lane % 4, lane / 4) * 4;
+        // master: encoder/ratecontrol.c:225-302 ac_energy_mb (full-res
+        // luma+chroma AC energy), :392-396 mode-1 VARIANCE offset,
+        // common/base.h:226-230 x264_log2 LUT. aq_strength=1 (not exposed).
+        if (lane < 24) {
+            int plane = lane < 16 ? 0 : 1 + (lane - 16) / 4;
+            int block = plane == 0 ? lane : (lane - 16) & 3;
+            int wide = plane == 0 ? 4 : 2;
+            ivec2 origin = mbOrigin(mb, plane) + ivec2(block % wide, block / wide) * 4;
             uvec2 stats = uvec2(0);
-            for (int y = 0; y < 4; y += 2) for (int x = 0; x < 4; x += 2) {
-                uint sampleValue = uint(srcPixel(0, origin + ivec2(x, y)));
+            for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                uint sampleValue = uint(srcPixel(plane, origin + ivec2(x, y)));
                 stats += uvec2(sampleValue, sampleValue * sampleValue);
             }
-            lumaActivity[lane] = stats;
+            if (lane < 16) lumaActivity[lane] = stats; else chromaActivity[lane - 16] = stats;
         }
         barrier();
         if (lane == 0) {
-            uvec2 stats = uvec2(0);
-            for (int i = 0; i < 16; ++i) stats += lumaActivity[i];
-            float variance = float(64u * stats.y - stats.x * stats.x) / 4096.0;
-            int offset = clamp(int(round(1.25 * (log2(max(1.0, variance)) - 6.0))), -6, 5);
-            adaptiveQp = clamp(qp + offset, 0, 51);
+            uvec2 ls = uvec2(0);
+            for (int i = 0; i < 16; ++i) ls += lumaActivity[i];
+            // energy = ssd - (sum*sum >> 8), computed in 32-bit via
+            // sum = 256*a + b to avoid 64-bit product overflow.
+            uint a = ls.x >> 8, b = ls.x & 255u;
+            uint lumaE = ls.y - (a * a * 256u + 2u * a * b + ((b * b) >> 8));
+            uint energy = lumaE;
+            for (int p = 0; p < 2; ++p) {
+                uvec2 cs = uvec2(0);
+                for (int i = 0; i < 4; ++i) cs += chromaActivity[p * 4 + i];
+                energy += cs.y - ((cs.x * cs.x) >> 6); // chroma shift 7-VSHIFT=6 (420)
+            }
+            float offset = 1.0397f * (x264Log2(max(energy, 1u)) - 14.427f);
+            adaptiveQp = clamp(int(float(qp) + offset + 0.5f), 0, 51);
             mbSyntax[mb].y = uint(adaptiveQp);
         }
         barrier();

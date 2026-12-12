@@ -51,6 +51,21 @@ for gname, path, cname in pairs:
     check(up == gl, f"{gname}: generated != master ({len(up)} vs {len(gl)})")
 print("array checks done")
 
+# log2 LUTs (float, compare numerically exact as parsed decimals)
+def parse_glsl_floats(name):
+    text = GLSL.read_text()
+    m = re.search(name + r"\[\d+\]\s*=\s*\w+\[\d+\]\((.*?)\);", text, re.S)
+    return [float(x) for x in m.group(1).replace(",", " ").split()]
+for gname, cname in [("log2Lut", "x264_log2_lut")]:
+    up = [float(x) for x in parse_c(MASTER / "common/tables.c", cname)] if False else None
+    # parse_c returns ints; do a float parse here
+    text = (MASTER / "common/tables.c").read_text()
+    m = re.search(cname + r"\s*(?:\[[^\]]*\])*\s*=\s*\{(.*?)\};", text, re.S)
+    upv = [float(x) for x in re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S).replace(",", " ").split()]
+    check(upv == parse_glsl_floats(gname), f"{gname}: generated != master")
+check(parse_c(MASTER / "common/tables.c", "x264_log2_lz_lut") == parse_glsl("log2LzLut"), "log2LzLut mismatch")
+print("log2 lut checks done")
+
 ue = tabs["ueSizeTab"]; lam = tabs["lambdaTab"]
 def bs_ue(v): return ue[v+1]  # val < 255 only (bitstream.h:280)
 def bs_ue_big(v): return ue[v+1] if v < 255 else ue[(v+1) >> 8] + 16

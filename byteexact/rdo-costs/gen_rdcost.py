@@ -27,6 +27,24 @@ def parse_int_array(path, name):
     body = body.replace(",", " ")
     return [int(x, 0) for x in body.split()]
 
+def parse_float_array(path, name):
+    text = path.read_text()
+    m = re.search(name + r"\s*(?:\[[^\]]*\])*\s*=\s*\{(.*?)\};", text, re.S)
+    if not m:
+        raise SystemExit(f"not found: {name} in {path}")
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    return body.replace(",", " ").split()
+
+def fmt_float(name, vals, per=4):
+    lines = []
+    for i in range(0, len(vals), per):
+        chunk = "    " + ", ".join(vals[i:i+per])
+        if i + per < len(vals):
+            chunk += ","
+        lines.append(chunk)
+    body = "\n".join(lines)
+    return f"const float {name}[{len(vals)}] = float[{len(vals)}](\n{body}\n);\n"
+
 def fmt(name, typ, vals, per=8):
     lines = []
     for i in range(0, len(vals), per):
@@ -42,6 +60,8 @@ def main():
     bs_h = MASTER / "common" / "bitstream.h"
     ana_c = MASTER / "encoder" / "analyse.c"
     lam = parse_int_array(tables_c, "x264_lambda_tab")
+    log2lut = parse_float_array(tables_c, "x264_log2_lut")
+    log2lz = parse_int_array(tables_c, "x264_log2_lz_lut")
     lam2 = parse_int_array(tables_c, "x264_lambda2_tab")
     chro = parse_int_array(tables_c, "x264_chroma_lambda2_offset_tab")
     ue = parse_int_array(bs_h, "x264_ue_size_tab")
@@ -50,6 +70,7 @@ def main():
     subb = parse_int_array(ana_c, "i_sub_mb_b_cost_table")
     subp = parse_int_array(ana_c, "i_sub_mb_p_cost_table")
     assert len(lam) == 82 and len(lam2) == 82 and len(chro) == 37
+    assert len(log2lut) == 128 and len(log2lz) == 32
     assert len(ue) == 256 and len(mbb) == 19 and len(mbb16) == 17
     assert len(subb) == 13 and len(subp) == 4
 
@@ -66,6 +87,8 @@ def main():
     out.append(fmt("mbB16x8CostTable", "int", mbb16))
     out.append(fmt("subMbBCostTable", "int", subb))
     out.append(fmt("subMbPCostTable", "int", subp))
+    out.append(fmt_float("log2Lut", log2lut))
+    out.append(fmt("log2LzLut", "int", log2lz))
     out.append(r'''
 int lambdaQp(int qp) { return lambdaTab[clamp(qp, 0, 81)]; }
 int lambda2Qp(int qp) { return lambda2Tab[clamp(qp, 0, 81)]; }
@@ -95,6 +118,12 @@ int costRef(int qp, int i, int j) {
     return i == 0 ? 0 : min(lambdaQp(qp) * bsSizeTe(i, j), 65535);
 }
 int costI4x4Mode(int qp, int i) { return 3 * lambdaQp(qp) * int(i != 8); }
+// master: common/base.h:226-230 x264_log2 (LUT integer log2, tables.c:66-90)
+float x264Log2(uint x) {
+    int lz = 31 - findMSB(x);
+    uint idx = (x << uint(lz) >> 24u) & 0x7fu;
+    return log2Lut[idx] + float(log2LzLut[lz]);
+}
 ''')
     OUT.write_text("\n".join(out))
     print(f"wrote {OUT}  lambda={len(lam)} lambda2={len(lam2)} chroma={len(chro)} ue={len(ue)}")
