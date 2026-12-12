@@ -466,6 +466,21 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             coefficients[mbBase + 400u + uint(lane - 16 + i)] = v[i];
             if (v[i] != 0) bits += 3 + 2 * findMSB(uint(abs(v[i])));
         }
+        if (!cabacMode()) {
+            int s4[16];
+            s4[0] = v.x; s4[1] = v.y; s4[2] = v.z; s4[3] = v.w;
+            bits = cavlcBlockBits(s4, 0, 4, true);
+        } else {
+            int s4[16];
+            s4[0] = v.x; s4[1] = v.y; s4[2] = v.z; s4[3] = v.w;
+            uint sigSt[16]; uint lastSt[16]; uint absSt[10];
+            for (int t = 0; t < 16; ++t) {
+                sigSt[t] = trellisInitState(cabacsignificant_coeff_flag_offset[3] + t);
+                lastSt[t] = trellisInitState(cabaclast_coeff_flag_offset[3] + t);
+            }
+            for (int t = 0; t < 10; ++t) absSt[t] = trellisInitState(cabaccoeff_abs_level_m1_offset[3] + t);
+            bits = cabacBlockBitsF8(s4, 3, 0, sigSt, lastSt, absSt) >> 8;
+        }
         chromaDcBits[(lane - 16) / 4] = bits;
         v = hadamard2x2(v);
         for (int i = 0; i < 4; ++i) dc[lane+i] = dequantize(v[i], cqp, 0) >> 1;
@@ -473,6 +488,39 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     barrier();
 
     if (lane < 24) {
+        // Exact block sizes for RD decisions (master cavlc.c:121-196 counting
+        // via codes[] lengths for CAVLC; f8 simulation for CABAC).
+        // After barrier: neighbour nnz counts (408+) are all written.
+        int seq[16];
+        for (int i = 0; i < 16; ++i) {
+            int k = coeffScan4[i];
+            seq[i] = (k == 0 && separateDc) ? 0 : coefficients[mbBase + uint(lane * 16 + k)];
+        }
+        if (!cabacMode()) {
+            int wide = lane < 16 ? 4 : 2;
+            int bx = lane < 16 ? lane % 4 : (lane - 16) % 2;
+            int by = lane < 16 ? lane / 4 : (lane - 16) / 2;
+            int leftN = 0, topN = 0, cntA = 0;
+            if (bx != 0) { leftN = coefficients[mbBase + 408u + uint(lane - 1)]; ++cntA; }
+            else if (haveLeft) { leftN = coefficients[mbBase - mbCoefficients + 408u + uint(lane + wide - 1)]; ++cntA; }
+            if (by != 0) { topN = coefficients[mbBase + 408u + uint(lane - wide)]; ++cntA; }
+            else if (mb >= pc.mbWidth) { topN = coefficients[mbBase - pc.mbWidth * mbCoefficients + 408u + uint(lane + wide * (wide - 1))]; ++cntA; }
+            int ncVal = cntA == 2 ? (leftN + topN + 1) >> 1 : leftN + topN;
+            estimatedBits[lane] = cavlcBlockBits(seq, ncVal, 16, false);
+        } else {
+            int cat = plane == 0 ? (intra ? 1 : 2) : 4;
+            int first = (cat == 1 || cat == 4) ? 1 : 0;
+            uint sigSt[16]; uint lastSt[16]; uint absSt[10];
+            int sigBase = cabacsignificant_coeff_flag_offset[cat];
+            int lastBase = cabaclast_coeff_flag_offset[cat];
+            int absBase = cabaccoeff_abs_level_m1_offset[cat];
+            for (int t = 0; t < 16; ++t) {
+                sigSt[t] = trellisInitState(sigBase + t);
+                lastSt[t] = trellisInitState(lastBase + t);
+            }
+            for (int t = 0; t < 10; ++t) absSt[t] = trellisInitState(absBase + t);
+            estimatedBits[lane] = cabacBlockBitsF8(seq, cat, first, sigSt, lastSt, absSt) >> 8;
+        }
         decScore15[lane] = decimateScore(mbBase + uint(lane * 16), true);
         decScore16[lane] = decimateScore(mbBase + uint(lane * 16), false);
     }
