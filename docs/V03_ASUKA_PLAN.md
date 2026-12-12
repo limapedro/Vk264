@@ -80,6 +80,28 @@ tree (verified by hash); where they disagree, `x264-master/` wins.
   (≈ −2.8 dB vs x264-slow), ≈1.7× faster wall-clock. Remaining quality
   gap is dominated by missing trellis/partitions/B-RD/lookahead.
 
+## Blocking-artifact ablation (evals clip, 60f, medium, ABR6000)
+
+Boundary-discontinuity ratio (MB-boundary gradient / interior gradient;
+x264 medium = 1.06). Baseline vk264 = 1.38.
+
+| Variant | Ratio | PSNR-Y | VMAF |
+|---|---|---|---|
+| baseline (gate6 + exact sizing) | 1.38 | 34.38 | 64.1 |
+| flat-intra off | 1.22 | 32.80 | 60.7 |
+| skip + group-drop off | 1.13 | 29.54 | 42.9 |
+| flat-intra bitPrice ×4 | 1.24 | 33.81 | 65.4 |
+
+Root causes, ranked: (1) heuristic skip/coded-group dropping in
+`residual.comp` (skip rate far above x264's ~16% — the code's own edge
+penalty comment records 56% vs 16%); (2) flat-intra DC-only conversions;
+(3) residual RD/deblock tuning gap vs x264 (1.13–1.22 vs 1.06 plateau
+once both heuristics are disabled). None of these is a correctness bug
+(recon == decoder everywhere); they are decision-quality divergences
+from upstream RD. The fix is the RD wave (`rd_cost_mb` with
+deblock-aware scoring + trellis-in-cost), not gate tuning: every gate
+experiment traded ≥1 dB PSNR per 0.1 ratio.
+
 ## Workflow (PR-per-wave)
 
 Work lands **one wave per PR**: branch `asuka/<wave>` off `v0.3-asuka` →
