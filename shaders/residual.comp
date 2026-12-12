@@ -23,6 +23,11 @@ shared bool partitioned;
 shared uvec2 lumaActivity[16];
 shared int lumaEdgeEnergy[16];
 shared int adaptiveQp;
+shared int decScore15[24];
+shared int decScore16[24];
+shared uint dropLumaGroups; // inter: 8x8 groups failing decimation (<4 / MB<6)
+shared bool dropLumaAc;     // intra: I16 AC decimated (MB score15 < 6)
+shared bool dropChromaAc[2];
 
 // SHADER: source-aligned I16x16 prediction (x264 common/predict.c:67-159,
 // mirrored by x264-vulkan/vulkan/predict_intra_math.glsl:9-52).
@@ -39,6 +44,26 @@ int approximateMvBits(ivec2 mv) {
 
 int residualGroup(int block) {
     return block < 16 ? ((block >> 3) * 2 + ((block >> 1) & 1)) : 4;
+}
+
+// master: common/quant.c:326-364 decimate_score_internal/15/16.
+// Input coefficients are the stored (transposed) levels; coeffScan4 is the
+// same fetch list as bitstream.glsl zigzag, yielding upstream scan order.
+const int coeffScan4[16] = int[16](0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15);
+int decimateScore(uint blockBase, bool skipDc) {
+    int offset = skipDc ? 1 : 0;
+    int maxv = skipDc ? 15 : 16;
+    int idx = maxv - 1;
+    while (idx >= 0 && coefficients[blockBase + uint(coeffScan4[offset + idx])] == 0) idx--;
+    int score = 0;
+    while (idx >= 0) {
+        if (abs(coefficients[blockBase + uint(coeffScan4[offset + idx])]) > 1) return 9;
+        idx--;
+        int run = 0;
+        while (idx >= 0 && coefficients[blockBase + uint(coeffScan4[offset + idx])] == 0) { idx--; run++; }
+        score += decimateTable4[run];
+    }
+    return score;
 }
 
 // SHADER: V/H/DC/Plane sample for a 16x16 luma block.  x264
@@ -288,6 +313,30 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     barrier();
 
+    if (lane < 24) {
+        decScore15[lane] = decimateScore(mbBase + uint(lane * 16), true);
+        decScore16[lane] = decimateScore(mbBase + uint(lane * 16), false);
+    }
+    barrier();
+    if (lane == 0) {
+        // master: macroblock.c:207-211 (I16 MB score15<6), :900-911 (inter
+        // 8x8 score16<4, MB<6), :431 (chroma plane score15<7).
+        int luma15 = 0;
+        for (int i = 0; i < 16; ++i) luma15 += decScore15[i];
+        dropLumaAc = intra && luma15 < 6;
+        for (int p = 0; p < 2; ++p) {
+            int s = 0;
+            for (int i = 0; i < 4; ++i) s += decScore15[16 + p * 4 + i];
+            dropChromaAc[p] = s < 7;
+        }
+        int groupScore[4] = int[4](0, 0, 0, 0);
+        for (int i = 0; i < 16; ++i) groupScore[residualGroup(i)] += decScore16[i];
+        int decMb = groupScore[0] + groupScore[1] + groupScore[2] + groupScore[3];
+        dropLumaGroups = 0u;
+        for (int g = 0; g < 4; ++g) if (decMb < 6 || groupScore[g] < 4) dropLumaGroups |= 1u << g;
+    }
+    barrier();
+
     ivec4 zeroMotion[4];
     if (lane < 24) {
         if (separateDc) rows[0][0] = dc[lane];
@@ -364,6 +413,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             chromaMode = 2;
             chromaCost = fullCost;
         }
+        // NOTE: inter decimation gates (macroblock.c:900-911 luma, :431 chroma)
+        // are intentionally NOT applied here: upstream RD scores include the
+        // decimation effect (rd_cost_mb encodes the candidate), ours does not,
+        // and applying both measurably double-drops (-0.26dB matched-size).
+        // Intra gates below have no RD counterpart in our pipeline.
         interCost += chromaCost;
         int edgeEnergy = 0;
         if (!pictureAq()) for (int i = 0; i < 16; ++i) edgeEnergy += lumaEdgeEnergy[i];
@@ -379,16 +433,21 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
 
     if (lane < 24) {
         bool skip = !intra && skipMb;
-        bool keepAc = intra || (!skip && (plane == 0
+        bool keepAc;
+        if (intra) keepAc = plane == 0 ? !dropLumaAc : !dropChromaAc[plane - 1];
+        else keepAc = !skip && (plane == 0
             ? (codedGroups & (1u << residualGroup(lane))) != 0u
-            : chromaMode == 2));
-        bool keepDc = plane != 0 && (keepAc || (!skip && chromaMode == 1));
-        if (!keepAc) coefficients[mbBase + 408u + uint(lane)] = 0;
+            : chromaMode == 2);
+        bool keepDc = plane != 0 && (keepAc || (intra ? true : (!skip && chromaMode == 1)));
+        if (!keepAc) {
+            coefficients[mbBase + 408u + uint(lane)] = 0;
+            for (int k = 0; k < 16; ++k) coefficients[mbBase + uint(lane * 16 + k)] = 0;
+        }
         if (plane != 0 && !keepDc) coefficients[mbBase + 400u + uint(lane - 16)] = 0;
         ivec2 size = ivec2(pc.mbWidth, pc.mbHeight) << (plane == 0 ? 4 : 3);
         for (int y = 0; y < 4; ++y) {
             ivec4 pixels = keepAc ? rows[y] : skip ? zeroMotion[y] : predicted[y];
-            if (!keepAc && keepDc) pixels = clamp(pixels + ((dc[lane] + 32) >> 6), 0, 255);
+            if (!keepAc && (keepDc || (intra && plane == 0))) pixels = clamp(pixels + ((dc[lane] + 32) >> 6), 0, 255);
             uvec4 p = uvec4(pixels);
             int offset = (planeOffset(plane, size) + (origin.y + y) * size.x + origin.x) >> 2;
             reconstructed[offset] = p.x | (p.y << 8) | (p.z << 16) | (p.w << 24);
