@@ -150,6 +150,8 @@ bool isIntraMb(uint mb) { return (matches[5u * mb].mode & mbIntraMode) != 0u; }
 // prediction mode additively into mb_type; carry it out of the residual stage.
 uint intra16Mode(uint mb) { return (matches[5u * mb].mode >> mbIntraModeBits) & 3u; }
 uint intraModeBits(uint mode) { return mbIntraMode | (mode << mbIntraModeBits); }
+// Chroma pred mode (joint U+V, DC=0/H=1/V=2/Plane=3) in matches.mode bits 10-11.
+uint chromaPredMode(uint mb) { return (matches[5u * mb].mode >> 10u) & 3u; }
 uint availableReferences() { return min(pc.references, pc.frameIndex % pc.gop); }
 
 uint referenceOffset(uint index) {

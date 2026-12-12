@@ -216,7 +216,8 @@ void cabacCbpChroma(int cbp, int cbpL, int cbpT) {
 // caller supplies them. predMode is the H.264 I16 pred mode (V=0,H=1,DC=2,
 // Plane=3; x264's fix table is the identity on these).
 void cabacMbTypeIntraI16(int c0, int c1, int c2, int c3, int c4, int c5,
-                         int predMode, int cbpLuma, int cbpChroma) {
+                         int predMode, int cbpLuma, int cbpChroma,
+                         int chromaMode, int chromaCtx) {
     cabacDecision(c0, 1);
     cabacTerminal();
     cabacDecision(c1, cbpLuma != 0 ? 1 : 0);
@@ -228,9 +229,13 @@ void cabacMbTypeIntraI16(int c0, int c1, int c2, int c3, int c4, int c5,
     }
     cabacDecision(c4, predMode >> 1);
     cabacDecision(c5, predMode & 1);
-    // cabac_intra_chroma_pred_mode: our chroma prediction is always DC (0),
-    // and neighbours are always DC too, so ctx = 64 and the bin is 0.
-    cabacDecision(64, 0);
+    // master: encoder/cabac.c:98-116 cabac_intra_chroma_pred_mode
+    // (decision_noup is an alias of decision on the write path).
+    cabacDecision(chromaCtx, chromaMode > 0 ? 1 : 0);
+    if (chromaMode > 0) {
+        cabacDecision(67, chromaMode > 1 ? 1 : 0);
+        if (chromaMode > 1) cabacDecision(67, chromaMode > 2 ? 1 : 0);
+    }
 }
 
 // cabac_ref_internal for list 0 (x264 encoder/cabac.c): neighbour refs are

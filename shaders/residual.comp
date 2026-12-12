@@ -37,6 +37,18 @@ shared int i16TopLeft; // above-left sample, used by the Plane gradient at i=7
 shared int i16Dc, i16Start, i16SlopeX, i16SlopeY;
 shared int modeCost[4][16];
 shared int chosenMode;
+shared int chromaLeft[2][8];
+shared ivec3 chromaPlane[2]; // x=start(i00), y=bslope, z=cslope per plane
+shared int chromaModeCost[4][8];
+shared int chosenChromaMode;
+
+int predictChroma(int mode, int c, int x, int y) {
+    if (mode == 0) return chromaDc[c][(y >> 2) * 2 + (x >> 2)];
+    if (mode == 1) return chromaLeft[c][y];
+    if (mode == 2) return chromaTop[c][x];
+    ivec3 g = chromaPlane[c];
+    return clamp((g.x + x * g.y + y * g.z) >> 5, 0, 255);
+}
 
 int approximateMvBits(ivec2 mv) {
     ivec2 magnitude = abs(mv);
@@ -197,14 +209,23 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (int plane = 1; plane <= 2; ++plane) {
                 ivec2 origin = mbOrigin(mb, plane);
                 int l0 = 0, l1 = 0, t0 = 0, t1 = 0;
-                if (left) for (int i = 0; i < 8; ++i) {
-                    int value = reconPixel(plane, origin + ivec2(-1, i));
+                for (int i = 0; i < 8; ++i) {
+                    int value = left ? reconPixel(plane, origin + ivec2(-1, i)) : 128;
+                    chromaLeft[plane - 1][i] = value;
                     if (i < 4) l0 += value; else l1 += value;
                 }
                 if (top) for (int i = 0; i < 8; ++i) {
                     if (i < 4) t0 += chromaTop[plane - 1][i]; else t1 += chromaTop[plane - 1][i];
                 }
                 int c = plane - 1;
+                // Plane gradients: master common/predict.c:282-296.
+                int hg = 0, vg = 0;
+                for (int i = 0; i < 4; ++i) {
+                    hg += (i + 1) * (chromaTop[c][4 + i] - chromaTop[c][2 - i]);
+                    vg += (i + 1) * (chromaLeft[c][4 + i] - chromaLeft[c][2 - i]);
+                }
+                int pb = (17 * hg + 16) >> 5, pc2 = (17 * vg + 16) >> 5;
+                chromaPlane[c] = ivec3(16 * (chromaLeft[c][7] + chromaTop[c][7]) - 3 * pb - 3 * pc2 + 16, pb, pc2);
                 if (!top && !left) chromaDc[c] = ivec4(128);
                 else if (!top) chromaDc[c] = ivec4((l0 + 2) >> 2, (l0 + 2) >> 2, (l1 + 2) >> 2, (l1 + 2) >> 2);
                 else if (!left) chromaDc[c] = ivec4((t0 + 2) >> 2, (t1 + 2) >> 2, (t0 + 2) >> 2, (t1 + 2) >> 2);
@@ -227,6 +248,23 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 modeCost[mode][lane] = satd4x4(block); // x264 encoder/analyse.c:700
             }
         }
+        if (lane >= 16u && lane < 24u) {
+            int pl = 1 + (lane - 16) / 4;
+            int blk = (lane - 16) & 3;
+            int bx = blk % 2, by = blk / 2;
+            ivec2 org = mbOrigin(mb, pl) + ivec2(bx, by) * 4;
+            ivec4 source[4];
+            for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x)
+                source[y][x] = srcPixel(pl, org + ivec2(x, y));
+            for (int mode = 0; mode < 4; ++mode) {
+                ivec4 block[4], prediction[4];
+                for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                    prediction[y][x] = predictChroma(mode, pl - 1, bx * 4 + x, by * 4 + y);
+                    block[y][x] = source[y][x] - prediction[y][x];
+                }
+                chromaModeCost[mode][lane - 16] = satd4x4(block);
+            }
+        }
         barrier();
         if (lane == 0u) {
             // master: encoder/analyse.c:700-714 — SATD (per-4x4 sum>>1,
@@ -243,7 +281,25 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 if (cost < bestCost) { bestCost = cost; best = mode; }
             }
             chosenMode = best;
-            matches[matchBase].mode = intraModeBits(uint(best));
+            // Chroma mode pick: master encoder/analyse.c:485-492 candidate
+            // lists + :629-636 SATD(U+V) + lambda*bs_size_ue(fix[mode]),
+            // strict '<' in list order. Enum DC=0,H=1,V=2,P=3.
+            int cand[4];
+            int ncand = 0;
+            if (!top && !left) { cand[ncand++] = 0; }
+            else if (!top) { cand[ncand++] = 0; cand[ncand++] = 1; }
+            else if (!left) { cand[ncand++] = 0; cand[ncand++] = 2; }
+            else { cand[ncand++] = 2; cand[ncand++] = 1; cand[ncand++] = 0; cand[ncand++] = 3; }
+            int bestChromaCost = 0x7fffffff, bestChroma = 0;
+            for (int ci = 0; ci < ncand; ++ci) {
+                int mode = cand[ci];
+                int total = 0;
+                for (int i = 0; i < 8; ++i) total += chromaModeCost[mode][i] >> 1;
+                int cost = total + lambda * bsSizeUe(mode);
+                if (cost < bestChromaCost) { bestChromaCost = cost; bestChroma = mode; }
+            }
+            chosenChromaMode = bestChroma;
+            matches[matchBase].mode = intraModeBits(uint(best)) | (uint(bestChroma) << 10u);
         }
         barrier();
     }
@@ -271,7 +327,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (int x = 0; x < 4; ++x) {
                 ivec2 xy = origin + ivec2(x, y);
                 int p = intra ? (plane == 0 ? predictI16(chosenMode, blockX * 4 + x, blockY * 4 + y)
-                                           : chromaDc[plane - 1][block])
+                                           : predictChroma(chosenChromaMode, plane - 1, blockX * 4 + x, blockY * 4 + y))
                               : prediction(plane, xy, mv, address);
                 predicted[y][x] = p;
                 residual[x] = srcPixel(plane, xy) - p;

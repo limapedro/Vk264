@@ -169,16 +169,19 @@ void main() {
 
         if (mbIntra) {
             int predMode = int(intra16Mode(mb));
+            int chromaMode = int(chromaPredMode(mb));
+            int chromaCtx = 64 + (left && chromaPredMode(mb - 1u) != 0u ? 1 : 0) +
+                             (top && chromaPredMode(mb - pc.mbWidth) != 0u ? 1 : 0);
             if (intraSlice) {
                 // FFmpeg/x264 decode_cabac_intra_mb_type: the first bin's
                 // ctx counts intra16x16 neighbours; following mb_type ctxs
                 // are fixed (state += 2 is from ctx_base, not ctx_base+ctx).
                 int ctxOff = (left && isIntraMb(mb - 1u) ? 1 : 0) +
                              (top && isIntraMb(mb - pc.mbWidth) ? 1 : 0);
-                cabacMbTypeIntraI16(3 + ctxOff, 6, 7, 8, 9, 10, predMode, cbpLuma, cbpChroma);
+                cabacMbTypeIntraI16(3 + ctxOff, 6, 7, 8, 9, 10, predMode, cbpLuma, cbpChroma, chromaMode, chromaCtx);
             } else {
                 cabacDecision(14, 1);
-                cabacMbTypeIntraI16(17, 18, 19, 19, 20, 20, predMode, cbpLuma, cbpChroma);
+                cabacMbTypeIntraI16(17, 18, 19, 19, 20, 20, predMode, cbpLuma, cbpChroma, chromaMode, chromaCtx);
             }
         } else {
             uint ref = referenceIndex(mb);
