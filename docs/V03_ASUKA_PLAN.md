@@ -62,7 +62,23 @@ tree (verified by hash); where they disagree, `x264-master/` wins.
       S4 transform/quant/trellis, S5 intra, S6 deblock, S7 entropy/bitstream,
       S8 RC/headers — load-bearing claims re-verified against `x264-master/`)
 - [ ] x264 CLI golden-build infrastructure
-- [ ] Implementation waves in priority order (from mappings)
+- [x] Waves 0–10 merged via PRs #544–#554 (docs synthesis; CABAC trailing
+      byte; exact quantizer tables; λ/RD tables + I16/RD wiring; intra
+      decimation; CABAC qp_delta + AQ enablement; centred mode-1 AQ;
+      SPS/PPS/slice-header derivations; chroma mode search; chroma-DC
+      optimisation; Plane/scan correctness fixes)
+- [ ] Remaining: trellis integration, 16x8/8x8 partitions, I4x4/I8x8
+      intra, B-frame RD, slicetype/lookahead/mbtree, host RC, startcode
+      lengths, speed work (CABAC serial latency, deblock)
+
+## Measured standing vs x264-slow (Hangover 600f, 2026-12-12)
+
+- vk264 slow ABR6000: PSNR-Y 49.66 @5,696,572 B, 4.2 s wall
+- vk264 slow qp24: PSNR-Y 48.51 @4,206,836 B
+- x264 slow ABR6000 (ffmpeg libx264): PSNR-Y 53.24 @7,013,366 B, 7.1 s
+- Log-rate interpolation: at matched 7.01 MB vk264 ≈ 50.5 dB
+  (≈ −2.8 dB vs x264-slow), ≈1.7× faster wall-clock. Remaining quality
+  gap is dominated by missing trellis/partitions/B-RD/lookahead.
 
 ## Workflow (PR-per-wave)
 
