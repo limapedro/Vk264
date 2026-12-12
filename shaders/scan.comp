@@ -12,7 +12,10 @@ void main() {
     bool overflow = false;
     for (uint i = 0u; i <= pc.sliceCount; ++i) {
         uint words = slices[i].x;
-        if (pairedRows() && i > 0u) {
+        // MbFlags (writer of slices[].y stats) is not dispatched for IDR
+        // frames; slices[].y then holds the previous frame's scan prefix
+        // sums. Only read stats on non-IDR frames.
+        if (pairedRows() && i > 0u && !idr()) {
             olderBlocks += (slices[i].y >> 5u) & 1023u;
             intraBlocks += slices[i].y >> 15u;
             selectedDepth = max(selectedDepth, slices[i].y & 31u);
