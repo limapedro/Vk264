@@ -82,7 +82,10 @@ bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) 
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:
 // i_neighbour_intra is only set for samples in the same slice.
-bool idrWholeFrame() { return idr() && pc.gop > 1u; }
+// Exception: CABAC mode slices IDR pictures into paired rows (like P
+// slices) so the serial CABAC chains run in parallel; prediction/context
+// neighbours then follow the same slice boundaries as a decoder sees.
+bool idrWholeFrame() { return idr() && pc.gop > 1u && !cabacMode(); }
 bool separateIdrBudget() { return idr() && pc.gop > 1u; }
 int frameQp() {
     // SHADER-ABI: the offline planner pushes every frame's QP up front, so no
@@ -94,7 +97,7 @@ int frameQp() {
     return clamp(int(pc.initialQp) + offset, 0, 51);
 }
 uint residualWave() { return pc.idrWave; }
-bool pairedRows() { return pc.sliceRows >= 2u && !idr() && pc.partitions == 0u; }
+bool pairedRows() { return pc.sliceRows >= 2u && (!idr() || cabacMode()) && pc.partitions == 0u; }
 // SHADER-ABI: bit 0 is the AQ toggle; bit 16 carries the host's causal
 // duplicate-frame signal (see presets.hpp).  No new push-constant field.
 bool pictureAq() { return (pc.aq & 1u) != 0u && pairedRows(); }

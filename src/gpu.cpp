@@ -655,11 +655,12 @@ struct EncoderGpu::Impl {
         bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
         // keeps intra prediction within the slice boundary (H.264 8.3.1).
-        if (intra && c.gop > 1u) {
+        const bool cabacSlices = (c.aq & (1u << 20)) != 0u && c.sliceRows >= 2u && c.partitions == 0u;
+        if (intra && c.gop > 1u && !cabacSlices) {
             c.sliceCount = 1u;
             c.slotWords = idrSlotWords(c);
         }
-        if (paired) {
+        if (paired || (intra && cabacSlices)) {
             c.slotWords = pairedSlotWords(c);
             c.sliceCount = (c.mbHeight + c.sliceRows - 1) / c.sliceRows;
         }
@@ -729,7 +730,7 @@ struct EncoderGpu::Impl {
         bool olderReferences = paired && !isB && c.references > 1 && c.frameIndex % c.gop > 1;
         dispatch(OlderReferences, olderReferences ? mbCount : 0);
         if (olderReferences) barrier(compute, write, compute, read | write);
-        if (intra && c.gop > 1u) dispatchIdrWaves(c);
+        if (intra && c.gop > 1u && !cabacSlices) dispatchIdrWaves(c);
         else dispatch(Residual, intra ? c.sliceCount : mbCount);
         barrier(compute, write, compute, read | write);
         bool flatIntra = paired && c.flatIntra;

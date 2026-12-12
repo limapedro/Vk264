@@ -107,7 +107,10 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // V/H/DC/Plane with h->pixf.mbcmp (SATD) plus lambda*bs_size_ue(mode),
     // and uses strict '<' (COPY2_IF_LT) so ties keep the earlier mode.
     if (intra) {
-        bool top = idrWholeFrame() && mb >= pc.mbWidth;
+        // CABAC IDR slices are paired rows: top is available only inside
+        // the slice. Other IDR (whole-frame) keeps the frame-wide rule.
+        bool top = (idr() && cabacMode()) ? (offsetInPair(mb) >= pc.mbWidth)
+                                          : (idrWholeFrame() && mb >= pc.mbWidth);
         bool left = haveLeft;
         if (lane < 16u) {
             ivec2 origin = mbOrigin(mb, 0);
