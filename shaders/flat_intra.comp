@@ -139,6 +139,26 @@ void decide(uint mb, uint local, int qp) {
     // replace a coded inter MB. Favor blocks with a clear reconstruction gain.
     float bitPrice = flatDark ? float(qp + 16) : max(float(qp + 16), 0.55 * exp2(float(qp - 12) / 3.0));
     useIntra = float(intraError) + bitPrice * float(bitsCost) < float(interError);
+    // Neighbour-continuity gate (wave17): a flat block whose DC level steps
+    // away from its already-reconstructed neighbours shows a visible edge
+    // even when its own error improves. Require DC continuity with the
+    // left/top neighbour edges that the decoder will deblock against.
+    if (useIntra) {
+        int mean = 0;
+        for (int i = 0; i < 16; ++i) mean += reconstructedDc[i];
+        mean /= 16;
+        ivec2 org = mbOrigin(mb, 0);
+        if (leftAvailable(mb, local)) {
+            int s = 0;
+            for (int y = 0; y < 16; ++y) s += reconPixel(0, org + ivec2(-1, y));
+            if (abs(mean - s / 16) > 6) useIntra = false;
+        }
+        if (useIntra && topAvailable(local)) {
+            int s = 0;
+            for (int x = 0; x < 16; ++x) s += reconPixel(0, org + ivec2(x, -1));
+            if (abs(mean - s / 16) > 6) useIntra = false;
+        }
+    }
     // SHADER: flat-intra keeps its DC-only reconstruction, so signal I16x16
     // DC (mode 2) explicitly now that macroblock_syntax.glsl reads the mode.
     if (useIntra) matches[MATCH_STRIDE * mb] = MotionMatch(ivec2(0), 0u, intraModeBits(2u));
