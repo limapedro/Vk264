@@ -132,6 +132,12 @@ void main() {
     // the slice header (mb_flags max-ref+1, slices[slot].y), matching the
     // CAVLC mb_entropy path -- not the frame-level availableReferences().
     uint activeRefs = intraSlice ? 1u : (slices[slot].y & 31u);
+    // cabac_qp_delta slice state (master: encoder/cabac.c:150-186,
+    // common/macroblock.c:1753-1757, encoder/encoder.c:2804-2805).
+    int lastQp = frameQp();
+    int lastDqp = 0;
+    bool prevIntra = false;
+    uint prevPattern = 0u;
     for (uint i = 0u; i < count; ++i) {
         if (i > 0u) cabacTerminal();
         uint mb = first + i;
@@ -154,7 +160,11 @@ void main() {
                           (top && !isSkipMb(mb - pc.mbWidth) ? 1 : 0);
             bool skip = isSkipMb(mb);
             cabacDecision(skipCtx, skip ? 1 : 0);
-            if (skip) continue;
+            if (skip) {
+                // cache-save semantics: skip MBs force dqp=0 for the next MB's ctx.
+                prevIntra = false; prevPattern = 0u; lastDqp = 0;
+                continue;
+            }
         }
 
         if (mbIntra) {
@@ -189,7 +199,33 @@ void main() {
         }
 
         if (cbpLuma != 0 || cbpChroma != 0 || mbIntra) {
-            cabacDecision(60, 0); // qp_delta = 0 (no AQ in CABAC v1)
+            // master: encoder/cabac.c:150-186 cabac_qp_delta.
+            // MbFlags (which packs per-MB QP) is not dispatched for IDR
+            // slices, so the pack is stale there and intra quantizes at
+            // frame QP — use frameQp for IDR slices. In P slices use the
+            // pack (flat-intra conversions quantize at the packed QP).
+            int mbQpVal = (pictureAq() && !intraSlice) ? mbQp(mb) : frameQp();
+            int dqp = mbQpVal - lastQp;
+            // master: cabac.c:158 uses cbp[] incl. DC-nnz bits 8/9/10
+            // (macroblock.c:947-951) — suppress only when truly empty.
+            bool suppressed = mbIntra && pattern == 0u && !dcNz
+                && !chromaDcNz(base, 0) && !chromaDcNz(base, 1) && mbQpVal > lastQp;
+            if (suppressed) dqp = 0;
+            int ctx = (lastDqp != 0 && (prevIntra || (prevPattern & 63u) != 0u)) ? 1 : 0;
+            if (dqp != 0) {
+                int v = dqp * 2;
+                int val = 1 - v;
+                if (val < 0) val = v;
+                val--;
+                if (val >= 51 && val != 52) val = 103 - val; // modulo QP_MAX_SPEC+1
+                do {
+                    cabacDecision(60 + ctx, 1);
+                    ctx = 2 + (ctx >> 1);
+                } while (--val != 0);
+            }
+            cabacDecision(60 + ctx, 0);
+            lastDqp = dqp;
+            if (!suppressed) lastQp = mbQpVal;
             if (mbIntra) {
                 int dcCtx = 85 + 2 * ((cbpTop >> 8) & 1) + ((cbpLft >> 8) & 1);
                 cabacDecision(dcCtx, dcNz ? 1 : 0);
@@ -273,7 +309,12 @@ void main() {
                     }
                 }
             }
+        } else {
+            // Non-I16 empty MB: cache-save forces qp=last_qp, dqp=0 (macroblock.c:1753).
+            lastDqp = 0;
         }
+        prevIntra = mbIntra;
+        prevPattern = pattern;
     }
     cabacFlush(int(pc.frameIndex));
     // master: common/cabac.c:165-183 + encoder/encoder.c:3080-3084 — a CABAC slice

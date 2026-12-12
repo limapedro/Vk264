@@ -47,7 +47,9 @@ inline bool thumbnailDuplicate(const std::array<unsigned char, 256>& previous,
 //                    CABAC on. No placebo tier (x264 placebo = tesa/subme11).
 // Not yet mirrored (no config surface): bframes/lookahead/mbtree (x264
 // defaults bframes=3, lookahead=40+), trellis (1 medium+, 2 slow+), AQ
-// variance (x264 aq-mode=1 default; vk264 has on/off AQ, off with CABAC),
+// variance (x264 aq-mode=1 default; vk264 has on/off AQ); AQ+CABAC is
+// supported via cabac_qp_delta but the AQ formula itself is not yet
+// x264-centred (measured harmful at matched size — keep opt-in),
 // psy-rd/trellis, weighted pred (smart from medium), mixed refs, chroma ME,
 // direct-pred auto (slow+), scenecut (x264 threshold 40; vk264 fixed GOP),
 // intra I4x4/I8x8 analysis (vk264 intra16 + flat-intra only), inter sub8x8
