@@ -13,6 +13,8 @@ add_custom_command(OUTPUT "${mc_weighted_spv}"
 
 add_executable(mc_weighted_parity mc_weighted_parity.cpp "${mc_weighted_spv}")
 target_link_libraries(mc_weighted_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(mc_weighted_parity)
 target_compile_features(mc_weighted_parity PRIVATE cxx_std_17)
 
 enable_testing()

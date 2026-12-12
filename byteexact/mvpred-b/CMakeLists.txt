@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${mvpred_b_spv}"
 
 add_executable(mvpred_b_parity mvpred_b_parity.cpp "${mvpred_b_spv}")
 target_link_libraries(mvpred_b_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(mvpred_b_parity)
 target_compile_features(mvpred_b_parity PRIVATE cxx_std_17)
 
 enable_testing()

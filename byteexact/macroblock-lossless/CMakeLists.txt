@@ -8,6 +8,8 @@ add_custom_command(OUTPUT "${spv}"
     DEPENDS macroblock_lossless.comp VERBATIM)
 add_executable(macroblock_lossless_parity macroblock_lossless_parity.cpp "${spv}")
 target_link_libraries(macroblock_lossless_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(macroblock_lossless_parity)
 target_compile_features(macroblock_lossless_parity PRIVATE cxx_std_17)
 enable_testing()
 add_test(NAME macroblock_lossless_parity

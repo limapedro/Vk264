@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${pixel_scores_spv}"
 
 add_executable(pixel_scores_parity pixel_scores_parity.cpp "${pixel_scores_spv}")
 target_link_libraries(pixel_scores_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(pixel_scores_parity)
 target_compile_features(pixel_scores_parity PRIVATE cxx_std_17)
 
 enable_testing()

@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${shader_spv}"
 
 add_executable(deblock_frame_sched_parity deblock_frame_sched_parity.cpp "${shader_spv}")
 target_link_libraries(deblock_frame_sched_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(deblock_frame_sched_parity)
 target_compile_features(deblock_frame_sched_parity PRIVATE cxx_std_17)
 
 enable_testing()

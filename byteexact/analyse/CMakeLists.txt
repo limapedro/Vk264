@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${spv}"
 
 add_executable(analyse_parity analyse_parity.cpp "${spv}")
 target_link_libraries(analyse_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(analyse_parity)
 target_compile_features(analyse_parity PRIVATE cxx_std_17)
 
 enable_testing()

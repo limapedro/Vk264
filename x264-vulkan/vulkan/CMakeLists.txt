@@ -199,6 +199,8 @@ target_include_directories(x264_vulkan_backend
 target_link_libraries(x264_vulkan_backend PRIVATE Vulkan::Vulkan)
 add_executable(dct_parity parity_main.cpp)
 target_link_libraries(dct_parity PRIVATE x264_vulkan_backend)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(dct_parity)
 include(CTest)
 foreach(stage IN LISTS stages)
     add_test(NAME x264_${stage}_parity

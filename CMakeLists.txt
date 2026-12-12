@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(Vk264 LANGUAGES CXX)
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Vk264VulkanRuntime.cmake")
 
 set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
@@ -35,6 +36,7 @@ add_executable(vk264 src/main.cpp src/gpu.cpp
     src/encode_loop.hpp src/frame_source.hpp src/schedule.hpp src/twopass.hpp)
 add_dependencies(vk264 vk264_shaders)
 target_link_libraries(vk264 PRIVATE Vulkan::Vulkan)
+vk264_deploy_vulkan_runtime(vk264)
 target_compile_features(vk264 PRIVATE cxx_std_17)
 target_compile_definitions(vk264 PRIVATE WX_SHADER_DIR="${shader_dir}"
     WX_RING)

@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${shader_spv}"
 
 add_executable(predict_lossless_parity predict_lossless_parity.cpp "${shader_spv}")
 target_link_libraries(predict_lossless_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(predict_lossless_parity)
 target_compile_features(predict_lossless_parity PRIVATE cxx_std_17)
 
 enable_testing()

@@ -18,6 +18,8 @@ add_custom_command(OUTPUT "${selftest_spv}"
 
 add_executable(byteexact_selftest harness/selftest.cpp "${selftest_spv}")
 target_link_libraries(byteexact_selftest PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(byteexact_selftest)
 target_compile_features(byteexact_selftest PRIVATE cxx_std_17)
 
 enable_testing()

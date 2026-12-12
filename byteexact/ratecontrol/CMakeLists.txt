@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${spv}"
 
 add_executable(ratecontrol_parity ratecontrol_parity.cpp "${spv}")
 target_link_libraries(ratecontrol_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(ratecontrol_parity)
 target_compile_features(ratecontrol_parity PRIVATE cxx_std_17)
 
 enable_testing()

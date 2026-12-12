@@ -12,6 +12,8 @@ add_custom_command(OUTPUT "${set_sei_spv}"
 
 add_executable(set_sei_parity set_sei_parity.cpp "${set_sei_spv}")
 target_link_libraries(set_sei_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(set_sei_parity)
 target_compile_features(set_sei_parity PRIVATE cxx_std_17)
 
 enable_testing()

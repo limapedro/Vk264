@@ -11,6 +11,8 @@ add_custom_command(OUTPUT "${frame_lowres_spv}"
 
 add_executable(frame_lowres_parity frame_lowres_parity.cpp "${frame_lowres_spv}")
 target_link_libraries(frame_lowres_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(frame_lowres_parity)
 target_compile_features(frame_lowres_parity PRIVATE cxx_std_17)
 
 enable_testing()

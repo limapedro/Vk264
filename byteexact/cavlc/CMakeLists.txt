@@ -17,6 +17,8 @@ endforeach()
 
 add_executable(cavlc_parity cavlc_parity.cpp ${SPVS})
 target_link_libraries(cavlc_parity PRIVATE Vulkan::Vulkan)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Vk264VulkanRuntime.cmake")
+vk264_deploy_vulkan_runtime(cavlc_parity)
 target_compile_features(cavlc_parity PRIVATE cxx_std_17)
 
 add_test(NAME cavlc_parity
