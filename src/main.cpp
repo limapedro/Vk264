@@ -186,6 +186,29 @@ ContainerInfo probeContainer(const fs::path& path) {
         return info.fpsNum > 0 && info.fpsDen > 0;
     };
     if (!parseRate("avg_frame_rate")) parseRate("r_frame_rate");
+    // ffprobe avg_frame_rate is often an unreduced frames/duration rational
+    // (e.g. 107550000/1794293 for 59.94) that players reject in SPS VUI.
+    // Snap to the best rational approximation with denominator <= 1001
+    // (60000/1001 for 59.94) via continued fractions.
+    if (info.fpsDen > 1001) {
+        const double target = double(info.fpsNum) / double(info.fpsDen);
+        std::uint64_t p0 = 0, p1 = 1, q0 = 1, q1 = 0;
+        double x = target;
+        for (int iter = 0; iter < 64; ++iter) {
+            const auto a = static_cast<std::uint64_t>(x);
+            const std::uint64_t p2 = a * p1 + p0;
+            const std::uint64_t q2 = a * q1 + q0;
+            if (q2 > 1001) break;
+            p0 = p1; p1 = p2; q0 = q1; q1 = q2;
+            const double frac = x - double(a);
+            if (frac < 1e-12) break;
+            x = 1.0 / frac;
+        }
+        if (q1 > 0 && p1 > 0) {
+            info.fpsNum = static_cast<std::uint32_t>(p1);
+            info.fpsDen = static_cast<std::uint32_t>(q1);
+        }
+    }
     if (!info.width || !info.height)
         throw std::runtime_error("ffprobe found no video stream in: " + path.string());
     if (info.width % 2 || info.height % 2)
