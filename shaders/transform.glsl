@@ -10,22 +10,33 @@ const int chromaMap[22] = int[22](29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,3
 int chromaQp(int qp) { int q = clamp(qp - 2, 0, 51); return q < 30 ? q : chromaMap[q - 30]; }
 int category(int index) { return (index & 1) + ((index >> 2) & 1); }
 
+// master: common/set.c:28-29 SHIFT/DIV macros; :81-83 deadzone factors;
+// :130-152 flat-list quant/dequant bases; :170-180 per-QP mf/bias generation;
+// common/quant.c:50-57 QUANT_ONE; :112-128 dequant_4x4.
+// Flat CQM (scaling list = 16 everywhere): quant base = quant4_scale[qp%6][cat],
+// dequant base = dequant4_scale[qp%6][cat] * 16. Deadzone factor by list:
+// intra lists (4IY/4IC) = 32-11 = 21, inter lists (4PY/4PC) = 32-21 = 11
+// (i_luma_deadzone = {21 inter, 11 intra}, common/base.c:456-457). Luma and
+// chroma deadzone factors coincide per intra/inter flag, so one formula
+// serves both planes.
+int quantShift(int x, int s) { return s <= 0 ? x << -s : (x + (1 << (s - 1))) >> s; }
+
 int quantize(int value, int qp, int index, int extraShift, bool intra) {
-    int shift = 15 + qp / 6 + extraShift;
-    // SHADER: x264 uses a smaller luma dead zone for intra than for inter
-    // (x264.h:431 i_luma_deadzone[2] = {inter, intra}; common/base.c:456-457
-    // defaults 21/11; common/set.c:81-82 maps them to quant multipliers
-    // 32-21 (inter) and 32-11 (intra)).  Use the narrow divisor for intra so
-    // I16 residuals retain detail instead of being quantised away.
-    // Inter AC keeps its wider dead zone to limit residual bitrate.
-    int divisor = intra ? 2 : (index == 0 ? 2 : 3);
-    int rounding = (1 << shift) / divisor;
-    int magnitude = (abs(value) * quantScale[3 * (qp % 6) + category(index)] + rounding) >> shift;
-    return value < 0 ? -magnitude : magnitude;
+    int base = quantScale[3 * (qp % 6) + category(index)];
+    int mf = quantShift(base, qp / 6 - 1);
+    int dz = intra ? 21 : 11;
+    int bias = min(((dz << 10) + (mf >> 1)) / mf, 32768 / mf);
+    if (extraShift != 0) { mf >>= 1; bias <<= 1; } // DC callers: mf>>1, bias<<1 (macroblock.c:219,313,425)
+    uint magnitude = (uint(bias + abs(value)) * uint(mf)) >> 16;
+    return value < 0 ? -int(magnitude) : int(magnitude);
 }
 
 int dequantize(int value, int qp, int index) {
-    return value * inverseScale[3 * (qp % 6) + category(index)] * (1 << (qp / 6));
+    int dmf = inverseScale[3 * (qp % 6) + category(index)] * 16;
+    int qbits = qp / 6 - 4;
+    if (qbits >= 0) return value * dmf * (1 << qbits);
+    int f = 1 << (-qbits - 1);
+    return (value * dmf + f) >> (-qbits);
 }
 
 ivec4 forward4(ivec4 v) {
