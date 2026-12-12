@@ -50,7 +50,13 @@ int strength(uint mb, int along, int edge, bool vertical, bool intra) {
         if (nonzero(mb, q) != 0 || nonzero(neighbor, p) != 0) return 2;
         return 0;
     }
-    if (pc.flatIntra != 0u && (isIntraMb(mb) || isIntraMb(neighbor))) return edge == 0 ? 4 : 3;
+    // Spec 8.7.2.1: bS=4 (MB edge) / 3 (internal) whenever either MB is
+    // intra-coded, unconditionally -- x264 macroblock.c:1441-1447 sets
+    // bs=3 for intra internal edges and deblock.c:517-533,584-593 uses the
+    // intra filter at MB edges when either side is intra. The previous
+    // pc.flatIntra gate conflated this with PPS constrained_intra_pred_flag
+    // (bitstream.glsl) and under-filtered intra MB edges when it was 0.
+    if (isIntraMb(mb) || isIntraMb(neighbor)) return edge == 0 ? 4 : 3;
     if (nonzero(mb, q) != 0 || nonzero(neighbor, p) != 0) return 2;
     if (referenceIndex(mb) != referenceIndex(neighbor)) return 1;
     ivec2 delta = abs(blockVector(mb, q) - blockVector(neighbor, p));
