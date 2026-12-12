@@ -234,6 +234,69 @@ void trellisQuantize44(inout int dctR[16], uint mfR[16], uint bias0R[16], int un
 }
 
 void trellisInitUnaryShared() { init_unary(); }
+
+// Forward CABAC residual bit-cost simulation (f8 units), mirroring
+// cabacResidualBlock bin order (master encoder/cabac.c:665-748) with
+// slice-initial context states supplied by the caller. Used only as an
+// RD decision estimate in residual.comp (not bitstream-exact CABAC).
+int cabacBlockBitsF8(int seq[16], int cat, int first, uint sigSt[16], uint lastSt[16], uint lvlSt[10]) {
+    const int lvl1Ctx[8] = int[8](1,2,3,4,0,0,0,0);
+    const int gt1Ctx[8] = int[8](5,5,5,5,6,7,8,9);
+    const int trans0[8] = int[8](1,2,3,3,4,5,6,7);
+    const int trans1[8] = int[8](4,4,4,4,5,6,7,7);
+    int countM1 = cat == 3 ? 3 : (cat == 2 ? 15 : 14);
+    int last = -1;
+    for (int i = first; i < 16; ++i) if (seq[i] != 0) last = i;
+    // No early return: an all-zero block still codes sig bins up to
+    // countM1 plus the implicit coefficient's level/sign bins.
+    uint sigS[16]; uint lastS[16]; uint lvlS[10];
+    for (int i = 0; i < 16; ++i) { sigS[i] = sigSt[i]; lastS[i] = lastSt[i]; }
+    for (int i = 0; i < 10; ++i) lvlS[i] = lvlSt[i];
+    int total = 0;
+    int coeffs[16];
+    int coeffIdx = -1;
+    for (int i = 0;; ++i) {
+        int idx = first + i;
+        int value = seq[idx];
+        if (value != 0) {
+            coeffs[++coeffIdx] = value;
+            total += int(size_decision2(sigS[i], 1));
+            if (idx == last) { total += int(size_decision2(lastS[i], 1)); break; }
+            total += int(size_decision2(lastS[i], 0));
+        } else {
+            total += int(size_decision2(sigS[i], 0));
+        }
+        if (i + 1 == countM1) {
+            coeffs[++coeffIdx] = seq[first + countM1];
+            break;
+        }
+    }
+    int node = 0;
+    for (int i = coeffIdx; i >= 0; --i) {
+        int value = coeffs[i];
+        int magnitude = abs(value);
+        int ctx = lvl1Ctx[node];
+        if (magnitude > 1) {
+            total += int(size_decision2(lvlS[ctx], 1));
+            int gctx = gt1Ctx[node];
+            for (int k = min(magnitude, 15) - 2; k > 0; --k)
+                total += int(size_decision2(lvlS[gctx], 1));
+            if (magnitude < 15) {
+                total += int(size_decision2(lvlS[gctx], 0));
+            } else {
+                int v = magnitude - 15;
+                int ebits = 2 * findMSB(uint(v + 1)) + 1;
+                total += ebits << 8;
+            }
+            node = trans1[node];
+        } else {
+            total += int(size_decision2(lvlS[ctx], 0));
+            node = trans0[node];
+        }
+        total += 256; // sign bypass
+    }
+    return total;
+}
 ''')
 OUT.write_text("\n".join(out) + "\n")
 print(f"wrote {OUT} ({len(out)} lines)")

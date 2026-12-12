@@ -47,6 +47,67 @@ const int decimateTable8[64] = int[64](
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
 
+// Exact CAVLC residual bit count (lengths only), mirroring
+// x264-vulkan/vulkan/cavlc_residual.glsl writeCavlcResidual/encodeLevel
+// and master encoder/cavlc.c:121-196. Uses the same codes[] table
+// (host-uploaded, layout.glsl binding 8): entry length = entry>>16.
+int cavlcLevelBits(int code, int suffix) {
+    int prefixLength = code >> suffix;
+    if (prefixLength < 14 || (suffix != 0 && prefixLength == 14)) {
+        return prefixLength + 1 + suffix;
+    } else if (suffix == 0 && code < 30) {
+        return 19;
+    } else {
+        uint escape = uint(code - (15 << suffix) - (suffix == 0 ? 15 : 0));
+        int tail = 12;
+        while (escape >= (1u << tail)) {
+            escape -= 1u << tail;
+            ++tail;
+        }
+        return tail + 4 + tail;
+    }
+}
+
+int cavlcBlockBits(int samples[16], int nc, int count, bool chromaDc) {
+    int level[16], gap[16];
+    int total = 0, last = -1;
+    for (int i = 0; i < count; ++i) {
+        int v = samples[i];
+        if (v == 0) continue;
+        level[total] = v;
+        gap[total++] = i - last - 1;
+        last = i;
+    }
+    int trailing = 0;
+    for (int i = total - 1; i >= 0 && trailing < 3; --i) {
+        if (abs(level[i]) != 1) break;
+        ++trailing;
+    }
+    int table = chromaDc ? 4 : (nc < 2 ? 0 : nc < 4 ? 1 : nc < 8 ? 2 : 3);
+    int bits = int(codes[uint((table * 17 + total) * 4 + trailing)] >> 16);
+    if (total == 0) return bits;
+    bits += trailing; // sign bits
+    int suffix = int(total > 10 && trailing < 3);
+    for (int i = trailing; i < total; ++i) {
+        int value = level[total - 1 - i];
+        int code = 2 * abs(value) - (value > 0 ? 2 : 1);
+        if (i == trailing && trailing < 3) code -= 2;
+        bits += cavlcLevelBits(code, suffix);
+        suffix = max(suffix, 1);
+        if (suffix < 6 && abs(value) > (3 << (suffix - 1))) ++suffix;
+    }
+    int zeros = last + 1 - total;
+    if (total != count) {
+        int index = chromaDc ? 596 + 4 * total : 340 + 16 * total;
+        bits += int(codes[uint(index + zeros)] >> 16);
+    }
+    for (int i = total - 1; i > 0 && zeros != 0; --i) {
+        bits += int(codes[uint(612 + 15 * min(zeros, 7) + gap[i])] >> 16);
+        zeros -= gap[i];
+    }
+    return bits;
+}
+
 ivec4 forward4(ivec4 v) {
     int a = v.x + v.w, b = v.y + v.z;
     int c = v.y - v.z, d = v.x - v.w;
