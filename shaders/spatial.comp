@@ -134,7 +134,7 @@ void main() {
         if (lane == 0u) {
             uint best = 0xffffffffu;
             for (uint j = 0u; j < candidateCount; ++j) best = min(best, costs[j]);
-            matches[mb * 5u] = MotionMatch(candidates[best & 31u], best >> 5u, 0u);
+            matches[mb * MATCH_STRIDE] = MotionMatch(candidates[best & 31u], best >> 5u, 0u);
         }
         return;
     }
@@ -180,6 +180,6 @@ void main() {
             for (uint j = 0u; j < 8u; ++j) cost += chromaBlockSatd[i*8u+j];
             best = min(best, 8u * uint(cost) + i);
         }
-        matches[mb * 5u] = MotionMatch(candidates[shortlist[best & 7u]], best >> 3u, 0u);
+        matches[mb * MATCH_STRIDE] = MotionMatch(candidates[shortlist[best & 7u]], best >> 3u, 0u);
     }
 }

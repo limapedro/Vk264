@@ -27,8 +27,8 @@ int reconWord(uint mb, int plane, int x, int y) {
 }
 
 ivec2 blockVector(uint mb, ivec2 block) {
-    uint index = mb * 5u;
-    if ((matches[index].mode & 1u) != 0u) index += uint(1 + (block.x >> 1) + 2 * (block.y >> 1));
+    uint index = mb * MATCH_STRIDE;
+    if ((matches[index].mode & 1u) != 0u) index += partitionSlot(partitionShape(mb), 0, block.x, block.y);
     return matches[index].mv;
 }
 

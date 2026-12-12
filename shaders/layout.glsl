@@ -64,8 +64,21 @@ uint bList1() { return bWords[2]; }
 uint bFrameNum() { return bWords[3]; }
 uint bPocLsb() { return bWords[4]; }
 uint bDistScale() { return bWords[6] == 0u ? 128u : bWords[6]; }
-bool bIsSkip(uint mb) { return (matches[5u * mb].mode & (1u << 9u)) != 0u; }
-bool bIsDirect(uint mb) { return (matches[5u * mb].mode & (1u << 8u)) != 0u; }
+// matches[] layout per MB (stride 9): slot0=16x16, 1-4=8x8 quadrants,
+// 5-6=16x8 halves, 7-8=8x16 halves. Partition shape lives in mode bits
+// 12-13 of slot0 (0=16x16, 1=8x8, 2=16x8, 3=8x16).
+const uint MATCH_STRIDE = 9u;
+uint partitionShape(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 12u) & 3u; }
+// Slot (relative to MB base) of the partition MV covering 4x4 block
+// (blockX,blockY) - luma coords 0..3, chroma coords 0..1 per plane.
+uint partitionSlot(uint shape, int plane, int blockX, int blockY) {
+    if (shape == 1u) return plane == 0 ? 1u + uint((blockX >> 1) + 2 * (blockY >> 1)) : 1u + uint(blockY * 2 + blockX);
+    if (shape == 2u) return 5u + uint(plane == 0 ? (blockY >> 1) : blockY);
+    if (shape == 3u) return 7u + uint(plane == 0 ? (blockX >> 1) : blockX);
+    return 0u;
+}
+bool bIsSkip(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 9u)) != 0u; }
+bool bIsDirect(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 8u)) != 0u; }
 
 const uint sliceWidth = 64u;
 const uint maxPairedSliceMbs = 512u; // up to four rows of 128 macroblocks (or two of 256)
@@ -144,15 +157,15 @@ uint offsetInPair(uint mb) { return mb % (pc.sliceRows * pc.mbWidth); }
 ivec2 medianMv(ivec2 a, ivec2 b, ivec2 c) { return min(max(a, b), max(min(a, b), c)); }
 bool spatialMotion() { return pc.partitions == 0u && pc.subpel != 0u && pc.motionRadius >= 4u; }
 int hierarchicalMotionLimit() { return int(pc.motionRadius) * (pc.satdCandidates >= 4u ? 16 : 8); }
-uint motionSeedIndex(uint mb) { return 5u * pc.mbWidth * pc.mbHeight + mb; }
-uint referenceIndex(uint mb) { return (matches[5u * mb].mode >> 1u) & 15u; }
-bool isIntraMb(uint mb) { return (matches[5u * mb].mode & mbIntraMode) != 0u; }
+uint motionSeedIndex(uint mb) { return MATCH_STRIDE * pc.mbWidth * pc.mbHeight + mb; }
+uint referenceIndex(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 1u) & 15u; }
+bool isIntraMb(uint mb) { return (matches[MATCH_STRIDE * mb].mode & mbIntraMode) != 0u; }
 // SHADER: H.264 table 7-11 / x264 encoder/cavlc.c:310-311 encode the I16x16
 // prediction mode additively into mb_type; carry it out of the residual stage.
-uint intra16Mode(uint mb) { return (matches[5u * mb].mode >> mbIntraModeBits) & 3u; }
+uint intra16Mode(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> mbIntraModeBits) & 3u; }
 uint intraModeBits(uint mode) { return mbIntraMode | (mode << mbIntraModeBits); }
 // Chroma pred mode (joint U+V, DC=0/H=1/V=2/Plane=3) in matches.mode bits 10-11.
-uint chromaPredMode(uint mb) { return (matches[5u * mb].mode >> 10u) & 3u; }
+uint chromaPredMode(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 10u) & 3u; }
 uint availableReferences() { return min(pc.references, pc.frameIndex % pc.gop); }
 
 uint referenceOffset(uint index) {

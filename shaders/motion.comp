@@ -10,10 +10,10 @@ shared int samples[64];
 shared int lowSamples[16];
 shared uint sadParts[32]; // only used on devices with a non-32-wide subgroup
 
-uint score(ivec2 origin, ivec2 mv, uint lane, int pitch, int shift, bool integerOnly) {
+uint score(ivec2 origin, ivec2 mv, uint lane, int gw, int gh, int shift, bool integerOnly) {
     uint sad = 0;
-    for (int n = 0; n < pitch * pitch; ++n) {
-        ivec2 xy = origin + 2 * ivec2(n & (pitch - 1), n >> shift);
+    for (int n = 0; n < gw * gh; ++n) {
+        ivec2 xy = origin + 2 * ivec2(n & (gw - 1), n >> shift);
         int predicted = integerOnly ? refPixel(0, xy + (mv >> 2)) : lumaPrediction(xy, mv);
         sad += uint(abs(samples[n] - predicted));
     }
@@ -75,12 +75,12 @@ ivec2 pyramidSeed(ivec2 origin, int radius, uint lane) {
     return (16 << int(winner / cells)) * offsetAt(winner % cells, width);
 }
 
-ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int pitch, int shift) {
+ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int gw, int gh, int shift) {
     // Search within three pixels of the coarse match and also around zero motion.
     uint best = 0xffffffffu;
     for (uint cell = lane; cell < 58u; cell += 32u) {
         ivec2 candidate = cell < 49u ? seed + 4 * offsetAt(cell, 7u) : 4 * offsetAt(cell - 49u, 3u);
-        uint cost = score(origin, clamp(candidate, -limit, limit), 0u, pitch, shift, true) >> 5u;
+        uint cost = score(origin, clamp(candidate, -limit, limit), 0u, gw, gh, shift, true) >> 5u;
         best = min(best, (cost << 6u) | cell);
     }
     uint winner = selectLane(lane, best) & 63u;
@@ -91,7 +91,7 @@ ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int pitch, i
 void main() {
     uint mb = gl_WorkGroupID.x;
     uint part = gl_WorkGroupID.y;
-    uint matchIndex = spatialMotion() ? motionSeedIndex(mb) : 5u * mb + part;
+    uint matchIndex = spatialMotion() ? motionSeedIndex(mb) : MATCH_STRIDE * mb + part;
     uint lane = gl_LocalInvocationID.x;
     int radius = int(pc.motionRadius);
     if (radius == 0) {
@@ -99,23 +99,27 @@ void main() {
         return;
     }
     ivec2 origin = mbOrigin(mb, 0);
-    int shift = part == 0u ? 3 : 2;
-    int pitch = 1 << shift;
-    if (part != 0u) origin += 8 * ivec2(int((part - 1u) & 1u), int((part - 1u) >> 1u));
-    for (int n = int(lane); n < pitch * pitch; n += 32)
-        samples[n] = srcPixel(0, origin + 2 * ivec2(n & (pitch - 1), n >> shift));
+    // Grid (stride-2 samples) per shape: 0=16x16, 1-4=8x8 quadrants,
+    // 5-6=16x8 halves, 7-8=8x16 halves.
+    int gw = 8, gh = 8;
+    if (part >= 1u && part <= 4u) { gw = 4; gh = 4; origin += 8 * ivec2(int((part - 1u) & 1u), int((part - 1u) >> 1u)); }
+    else if (part == 5u || part == 6u) { gw = 8; gh = 4; if (part == 6u) origin += ivec2(0, 8); }
+    else if (part == 7u || part == 8u) { gw = 4; gh = 8; if (part == 8u) origin += ivec2(8, 0); }
+    int shift = gw == 8 ? 3 : 2;
+    for (int n = int(lane); n < gw * gh; n += 32)
+        samples[n] = srcPixel(0, origin + 2 * ivec2(n & (gw - 1), n >> shift));
     barrier();
     int limit = part == 0u && radius >= 4 ? hierarchicalMotionLimit() : 4 * radius;
     ivec2 best;
     bool hierarchical = part == 0u && radius >= 4;
     if (hierarchical) {
         ivec2 seed = pyramidSeed(origin, radius, lane);
-        best = refineInteger(origin, seed, limit, lane, pitch, shift);
+        best = refineInteger(origin, seed, limit, lane, gw, gh, shift);
     } else {
-        uint coarseWinner = selectLane(lane, lane < 25u ? score(origin, coarse(lane, radius), lane, pitch, shift, true) : 0xffffffffu);
+        uint coarseWinner = selectLane(lane, lane < 25u ? score(origin, coarse(lane, radius), lane, gw, gh, shift, true) : 0xffffffffu);
         // Integer-refine around the coarse winner (x264 square refine):
         // without this, MVs land on the coarse grid ± subpel steps only.
-        best = refineInteger(origin, coarse(coarseWinner & 31u, radius), limit, lane, pitch, shift);
+        best = refineInteger(origin, coarse(coarseWinner & 31u, radius), limit, lane, gw, gh, shift);
     }
     const ivec2 refine[9] = ivec2[9](ivec2(0,0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
         ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));
@@ -129,8 +133,8 @@ void main() {
         for (uint c = 0u; c < 9u; ++c) {
             ivec2 mv = clamp(best + step * refine[c], -limit, limit);
             uint localSad = 0u;
-            for (int n = int(lane); n < pitch * pitch; n += 32) {
-                ivec2 xy = origin + 2 * ivec2(n & (pitch - 1), n >> shift);
+            for (int n = int(lane); n < gw * gh; n += 32) {
+                ivec2 xy = origin + 2 * ivec2(n & (gw - 1), n >> shift);
                 localSad += uint(abs(samples[n] - lumaPrediction(xy, mv)));
             }
             uint sad;

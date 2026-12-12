@@ -74,10 +74,10 @@ ivec2 interPredictor(uint mb, bool top, bool left, ivec2 a, out ivec2 skipVector
     if (!top) return a;
     uint above = mb - pc.mbWidth;
     bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
-    ivec2 b = matches[above * 5u].mv;
+    ivec2 b = matches[above * MATCH_STRIDE].mv;
     if (pc.mbWidth == 1u) return b;
-    ivec2 c = topRight ? matches[(above + 1u) * 5u].mv :
-        (left ? matches[(above - 1u) * 5u].mv : ivec2(0));
+    ivec2 c = topRight ? matches[(above + 1u) * MATCH_STRIDE].mv :
+        (left ? matches[(above - 1u) * MATCH_STRIDE].mv : ivec2(0));
     ivec2 median = medianMv(a, b, c);
     if (left && any(notEqual(a, ivec2(0))) && any(notEqual(b, ivec2(0)))) skipVector = median;
     return median;
@@ -89,7 +89,7 @@ struct Neighbor { ivec2 mv; int ref; };
 
 Neighbor neighborAt(uint mb) {
     if (isIntraMb(mb)) return Neighbor(ivec2(0), -1);
-    return Neighbor(matches[mb * 5u].mv, int(referenceIndex(mb)));
+    return Neighbor(matches[mb * MATCH_STRIDE].mv, int(referenceIndex(mb)));
 }
 
 ivec2 pairedPredictor(uint mb, uint local, int ref, bool skip) {

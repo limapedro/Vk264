@@ -353,7 +353,7 @@ struct EncoderGpu::Impl {
         // B side channel: 16 config words, host-written per picture.
         createBuffer(BAux, 16 * sizeof(std::uint32_t), storage | transferDst, deviceMemory);
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
-        createBuffer(Vectors, mbCount * 6 * 16, storage, deviceMemory);
+        createBuffer(Vectors, mbCount * 10 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
@@ -722,7 +722,7 @@ struct EncoderGpu::Impl {
         bool filter = !intra && !isB && c.subpel && c.motionRadius;
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
-        dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 5 : 1);
+        dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 9 : 1);
         barrier(compute, write, compute, read | write);
         bool spatial = pyramid && c.partitions == 0 && c.subpel;
         dispatch(Spatial, spatial ? mbCount : 0);

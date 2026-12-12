@@ -141,7 +141,7 @@ void decide(uint mb, uint local, int qp) {
     useIntra = float(intraError) + bitPrice * float(bitsCost) < float(interError);
     // SHADER: flat-intra keeps its DC-only reconstruction, so signal I16x16
     // DC (mode 2) explicitly now that macroblock_syntax.glsl reads the mode.
-    if (useIntra) matches[5u * mb] = MotionMatch(ivec2(0), 0u, intraModeBits(2u));
+    if (useIntra) matches[MATCH_STRIDE * mb] = MotionMatch(ivec2(0), 0u, intraModeBits(2u));
 }
 
 void main() {

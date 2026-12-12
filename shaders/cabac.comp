@@ -107,7 +107,7 @@ void neighbourMvdMag(uint nmb, uint local, bool available, out int mx, out int m
     if (!available || isIntraMb(nmb) || isSkipMb(nmb)) return;
     int ref = int(referenceIndex(nmb));
     ivec2 pred = pairedPredictor(nmb, local, ref, false);
-    ivec2 d = abs(matches[5u * nmb].mv - pred);
+    ivec2 d = abs(matches[MATCH_STRIDE * nmb].mv - pred);
     mx = d.x;
     my = d.y;
 }
@@ -185,7 +185,7 @@ void main() {
             }
         } else {
             uint ref = referenceIndex(mb);
-            ivec2 mv = matches[5u * mb].mv;
+            ivec2 mv = matches[MATCH_STRIDE * mb].mv;
             ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
             cabacDecision(14, 0);
             cabacDecision(15, 0);
