@@ -2,6 +2,7 @@
 // planner, frame source). Registered with CTest when BUILD_TESTING is on;
 // they need no Vulkan device, Python, or FFmpeg.
 
+#include "../src/color.hpp"
 #include "../src/frame_source.hpp"
 #include "../src/schedule.hpp"
 #include "../src/twopass.hpp"
@@ -134,6 +135,50 @@ void testFrameSource() {
     check(threw, "short read throws");
     std::remove(path);
 }
+
+void testColorVuiRules() {
+    using namespace vk264;
+    // Default raw I420: unspecified colour, limited range, VUI signal absent.
+    check(colorSignal(1, 1, 1) == 0x01010100u, "colorSignal packing");
+    check(!videoSignalTypePresent(0u), "zero signal absent");
+    check(!videoSignalTypePresent(colorSignal(2, 2, 2)), "limited unspecified absent");
+    check(videoSignalTypePresent(colorSignal(1, 1, 1)), "bt709 present");
+    check(videoSignalTypePresent(packColorSignal(2, 2, 2, true)), "full range present");
+    check(!colorDescriptionPresent(packColorSignal(2, 2, 2, true)), "full range has no colour description");
+    const auto full = effectiveColor(packColorSignal(2, 2, 2, true));
+    check(full.fullRange && full.primaries == 2 && full.transfer == 2 && full.matrix == 2,
+          "full range effective fields");
+    const auto bt709 = effectiveColor(colorSignal(1, 1, 1));
+    check(!bt709.fullRange && bt709.primaries == 1 && bt709.transfer == 1 && bt709.matrix == 1,
+          "bt709 effective fields");
+
+    // Container metadata inheritance: BT.709 TV and BT.2020 SDR.
+    check(containerVideoSignal("tv", "bt709", "bt709", "bt709") == colorSignal(1, 1, 1),
+          "container bt709 tv");
+    check(containerVideoSignal("pc", "bt709", "bt709", "bt709") ==
+              packColorSignal(1, 1, 1, true), "container bt709 pc");
+    check(containerVideoSignal("unknown", "unknown", "unknown", "unknown") == 0u,
+          "unknown container metadata stays absent");
+    check(containerVideoSignal("unknown", "bt2020nc", "bt709", "bt2020") ==
+              colorSignal(9, 1, 9), "container bt2020 sdr");
+    check(containerVideoSignal("unknown", "unknown", "unknown", "unknown", true) ==
+              packColorSignal(2, 2, 2, true), "yuvj420p implies full range");
+
+    bool threw = false;
+    try {
+        (void)containerVideoSignal("tv", "bt709", "smpte2084", "bt2020");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "HDR transfer rejected rather than mis-tagged SDR");
+    threw = false;
+    try {
+        (void)colorPrimariesCode("not-a-primaries");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "unknown primaries name rejected");
+}
 } // namespace
 
 int main() {
@@ -144,6 +189,7 @@ int main() {
     testPlannerDuplicatePinning();
     testPlannerThrowsOnEmpty();
     testFrameSource();
+    testColorVuiRules();
     if (failures) {
         std::cerr << failures << " unit test(s) failed\n";
         return 1;

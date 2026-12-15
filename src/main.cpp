@@ -102,6 +102,8 @@ bool isContainerInput(const fs::path& path) {
 struct ContainerInfo {
     std::uint32_t width = 0, height = 0, fpsNum = 0, fpsDen = 1;
     std::uint64_t frames = 0; // 0 = unknown (resolved from decoded file size)
+    std::string pixelFormat;
+    std::uint32_t videoSignal = 0; // propagated H.264 VUI colour/range fields
 };
 
 struct TempFileGuard {
@@ -156,8 +158,21 @@ std::uint32_t jsonUintField(const std::string& json, const char* key) {
     return parsed.ec == std::errc{} ? value : 0;
 }
 
+std::string jsonStringField(const std::string& json, const char* key) {
+    const std::string needle = std::string("\"") + key + "\"";
+    const auto at = json.find(needle);
+    if (at == std::string::npos) return {};
+    const auto colon = json.find(':', at + needle.size());
+    if (colon == std::string::npos) return {};
+    const auto quote = json.find('"', colon + 1);
+    if (quote == std::string::npos) return {};
+    const auto end = json.find('"', quote + 1);
+    if (end == std::string::npos) return {};
+    return json.substr(quote + 1, end - quote - 1);
+}
+
 ContainerInfo probeContainer(const fs::path& path) {
-    const std::string cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,r_frame_rate,nb_frames -of json " + quotedArg(path)
+    const std::string cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,pix_fmt,color_range,color_space,color_transfer,color_primaries -of json " + quotedArg(path)
 #ifdef _WIN32
         + " 2>nul";
 #else
@@ -168,6 +183,7 @@ ContainerInfo probeContainer(const fs::path& path) {
     info.width = jsonUintField(json, "width");
     info.height = jsonUintField(json, "height");
     info.frames = jsonUintField(json, "nb_frames");
+    info.pixelFormat = jsonStringField(json, "pix_fmt");
     auto parseRate = [&](const char* key) {
         const std::string needle = std::string("\"") + key + "\"";
         const auto at = json.find(needle);
@@ -214,6 +230,18 @@ ContainerInfo probeContainer(const fs::path& path) {
     if (info.width % 2 || info.height % 2)
         throw std::runtime_error("Container video has odd dimensions (yuv420p requires even): " +
                                  std::to_string(info.width) + "x" + std::to_string(info.height));
+    // Do not let ffmpeg silently convert 10-bit, 4:2:2/4:4:4 or RGB input to
+    // 8-bit 4:2:0 and then advertise it as SDR BT.709. Only the formats the
+    // encoder actually consumes are accepted; the decode below is then a
+    // sample-preserving rawvideo extraction.
+    if (info.pixelFormat != "yuv420p" && info.pixelFormat != "yuvj420p")
+        throw std::runtime_error("Container pixel format '" + info.pixelFormat +
+                                 "' is not 8-bit 4:2:0 (yuv420p/yuvj420p); Vk264 does not convert "
+                                 "bit depth, chroma format or colour space. Transcode to 8-bit 4:2:0 first.");
+    info.videoSignal = vk264::containerVideoSignal(
+        jsonStringField(json, "color_range"), jsonStringField(json, "color_space"),
+        jsonStringField(json, "color_transfer"), jsonStringField(json, "color_primaries"),
+        info.pixelFormat == "yuvj420p");
     return info;
 }
 
@@ -222,7 +250,11 @@ fs::path decodeContainerToRaw(const fs::path& input, std::uint32_t wantedFrames)
     fs::path temp = fs::temp_directory_path() / ("vk264-decode-" + std::to_string(stamp) + ".yuv");
     for (int attempt = 0; fs::exists(temp) && attempt < 100; ++attempt)
         temp = fs::temp_directory_path() / ("vk264-decode-" + std::to_string(stamp) + "-" + std::to_string(attempt) + ".yuv");
-    std::string cmd = "ffmpeg -v error -i " + quotedArg(input) + " -map 0:v:0 -pix_fmt yuv420p -f rawvideo";
+    // Keep decoded samples untouched: no -pix_fmt conversion. probeContainer
+    // has already restricted input to 8-bit 4:2:0, so rawvideo output has the
+    // same I420 byte layout and range as the source; VUI is derived from the
+    // container metadata instead of guessing a conversion.
+    std::string cmd = "ffmpeg -v error -i " + quotedArg(input) + " -map 0:v:0 -fps_mode passthrough -f rawvideo";
     if (wantedFrames > 0) cmd += " -frames:v " + std::to_string(wantedFrames);
     cmd += " " + quotedArg(temp) + " -y";
     const int status = std::system(cmd.c_str());
@@ -353,6 +385,10 @@ static int runMain(int argc, char** argv) try {
             number(frameRate.substr(slash + 1), 1, 0xffffffffu, "frame-rate denominator");
     }
     auto config = makeFrameConfig(width, height, numerator, denominator, preset);
+    // Inherit the container's colour metadata (x264 does the same for
+    // non-raw inputs); explicit --colorimetry/--range options below override
+    // only the fields they name.
+    if (container) config.videoSignal = cinfo.videoSignal;
     fs::path reconPath;
     for (int i = 7; i < argc; i += 2) {
         std::string_view option = argv[i];
@@ -400,7 +436,9 @@ static int runMain(int argc, char** argv) try {
             if (value == "bt709") color = colorSignal(1, 1, 1);
             else if (value == "smpte170m") color = colorSignal(6, 6, 6);
             else if (value == "bt470bg") color = colorSignal(5, 5, 5);
-            else if (value == "bt2020-sdr") color = colorSignal(9, 14, 9);
+            // BT.2020 primaries/matrix with the BT.709 SDR transfer curve for
+            // this 8-bit encoder (transfer 14 is 10-bit BT.2020, not SDR).
+            else if (value == "bt2020-sdr") color = colorSignal(9, 1, 9);
             else throw std::runtime_error("Unknown colorimetry");
             config.videoSignal = color | (config.videoSignal & 1u);
         } else if (option == "--range") {
@@ -725,6 +763,12 @@ static int runMain(int argc, char** argv) try {
               << ",\"requested_reference_frames\":" << requestedReferences
               << ",\"reference_frames\":" << config.references << ",\"level_idc\":" << config.levelIdc
               << ",\"b_frames\":" << bFrames << ",\"lookahead_frames\":" << (bFrames ? 1u : 0u)
+              << ",\"color\":{\"video_signal\":" << config.videoSignal
+              << ",\"signal_present\":" << vk264::videoSignalTypePresent(config.videoSignal)
+              << ",\"full_range\":" << vk264::effectiveColor(config.videoSignal).fullRange
+              << ",\"primaries\":" << vk264::effectiveColor(config.videoSignal).primaries
+              << ",\"transfer\":" << vk264::effectiveColor(config.videoSignal).transfer
+              << ",\"matrix\":" << vk264::effectiveColor(config.videoSignal).matrix << "}"
               << ",\"entropy\":\"" << (cabac ? "cabac" : "cavlc") << "\",\"aq\":" << (config.aq & 1u) << ",\"trellis\":" << trellis << ",\"vbv\":0"
               << ",\"gop\":" << config.gop << ",\"initial_qp\":" << config.initialQp
               << ",\"rate_control\":\"" << (twoPass ? "two-pass offline"

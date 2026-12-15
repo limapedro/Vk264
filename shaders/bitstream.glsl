@@ -95,13 +95,33 @@ void prefix(bool intra) {
     if ((right | bottom) != 0u) { ue(0u); ue(right / 2u); ue(0u); ue(bottom / 2u); }
     bits(1u, 1); // VUI present
     bits(0u, 2); // aspect ratio and overscan absent
-    bits(uint(pc.videoSignal != 0u), 1);
+    // SHADER: master encoder/set.c:194-208. video_signal_type_present_flag
+    // is derived from full-range or a non-unspecified colour description;
+    // colour_description_present_flag is clear when all three fields are 2.
+    // videoSignal == 0 means "not supplied": every field is unspecified (2)
+    // and limited range. Nonzero signals pack full_range in bit 0 and the
+    // three H.264 colour codes in bytes 1..3.
+    uint colorPrimaries = 2u;
+    uint colorTransfer = 2u;
+    uint colorMatrix = 2u;
+    uint fullRange = 0u;
     if (pc.videoSignal != 0u) {
-        bits(5u, 3); bits(pc.videoSignal & 1u, 1); // unspecified video format, full range flag
-        bits(1u, 1);
-        bits((pc.videoSignal >> 8u) & 255u, 8);
-        bits((pc.videoSignal >> 16u) & 255u, 8);
-        bits(pc.videoSignal >> 24u, 8);
+        fullRange = pc.videoSignal & 1u;
+        colorPrimaries = (pc.videoSignal >> 8u) & 255u;
+        colorTransfer = (pc.videoSignal >> 16u) & 255u;
+        colorMatrix = pc.videoSignal >> 24u;
+    }
+    bool colorDescription = colorPrimaries != 2u || colorTransfer != 2u || colorMatrix != 2u;
+    bool signalType = fullRange != 0u || colorDescription;
+    bits(uint(signalType), 1);
+    if (signalType) {
+        bits(5u, 3); bits(fullRange, 1); // unspecified video format, full range flag
+        bits(uint(colorDescription), 1);
+        if (colorDescription) {
+            bits(colorPrimaries, 8);
+            bits(colorTransfer, 8);
+            bits(colorMatrix, 8);
+        }
     }
     bits(0u, 1); // chroma location absent
     bits(1u, 1); bits(pc.fpsDenominator, 32); bits(2u * pc.fpsNumerator, 32); bits(1u, 1); // fixed rate
