@@ -99,10 +99,7 @@ ivec2 neighbourMvRd(uint nmb) {
 int neighbourRefRd(uint nmb) {
     return isIntraMb(nmb) ? -1 : int(referenceIndex(nmb));
 }
-ivec2 interPredictorRd(uint mb, int ref) {
-    uint local = offsetInPair(mb);
-    bool left = leftAvailable(mb, local);
-    bool top = topAvailable(local);
+ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
     if (!top) return left ? neighbourMvRd(mb - 1u) : ivec2(0);
     uint above = mb - pc.mbWidth;
     ivec2 a = left ? neighbourMvRd(mb - 1u) : ivec2(0);
@@ -165,6 +162,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     int lane = int(gl_LocalInvocationID.x);
     uint mbBase = mb * mbCoefficients;
     uint matchBase = MATCH_STRIDE * mb;
+    // DETERMINISM/ABI: neighbour availability follows the emitted slice
+    // layout.  Whole-frame IDR has the full frame as one slice; paired slices
+    // only have a top neighbour on rows after the first row of the slice; the
+    // legacy slice grid has no top neighbour inside a slice.
+    const bool haveTop = idrWholeFrame() ? (mb >= pc.mbWidth)
+                        : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
     if (trellisMode()) {
         if (lane == 0) trellisInitUnaryShared();
         barrier();
@@ -251,8 +254,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     if (intra) {
         // CABAC IDR slices are paired rows: top is available only inside
         // the slice. Other IDR (whole-frame) keeps the frame-wide rule.
-        bool top = (idr() && cabacMode()) ? (offsetInPair(mb) >= pc.mbWidth)
-                                          : (idrWholeFrame() && mb >= pc.mbWidth);
+        bool top = haveTop;
         bool left = haveLeft;
         if (lane < 16u) {
             ivec2 origin = mbOrigin(mb, 0);
@@ -547,7 +549,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (bx != 0) { leftN = coefficients[mbBase + 408u + uint(lane - 1)]; ++cntA; }
             else if (haveLeft) { leftN = coefficients[mbBase - mbCoefficients + 408u + uint(lane + wide - 1)]; ++cntA; }
             if (by != 0) { topN = coefficients[mbBase + 408u + uint(lane - wide)]; ++cntA; }
-            else if (mb >= pc.mbWidth) { topN = coefficients[mbBase - pc.mbWidth * mbCoefficients + 408u + uint(lane + wide * (wide - 1))]; ++cntA; }
+            else if (haveTop) { topN = coefficients[mbBase - pc.mbWidth * mbCoefficients + 408u + uint(lane + wide * (wide - 1))]; ++cntA; }
             int ncVal = cntA == 2 ? (leftN + topN + 1) >> 1 : leftN + topN;
             estimatedBits[lane] = cavlcBlockBits(seq, ncVal, 16, false);
         } else {
@@ -631,7 +633,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // counts are a CAVLC-exact / CABAC-approximate rate estimate.
         int motionRate;
         if (!partitioned && !bFrame()) {
-            ivec2 mvd = matches[matchBase].mv - interPredictorRd(mb, int(ref));
+            ivec2 mvd = matches[matchBase].mv - interPredictorRd(mb, int(ref), haveLeft, haveTop);
             motionRate = bsSizeUe(0) + bsSizeSe(mvd.x) + bsSizeSe(mvd.y);
             if (ref != 0u)
                 motionRate += availableReferences() == 2u ? 1 : bsSizeUe(int(ref));
@@ -794,34 +796,39 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             reconstructed[offset] = p.x | (p.y << 8) | (p.z << 16) | (p.w << 24);
         }
     }
-    // PERF: only the non-whole-frame IDR path walks multiple MBs in one
-    // workgroup. P frames and whole-frame IDR waves dispatch one MB per
-    // workgroup, so the trailing cross-MB barrier has no reader.
-    if (idr() && !idrWholeFrame()) {
-        memoryBarrierBuffer();
-        barrier();
-    }
+    // DETERMINISM: consecutive macroblocks in a slice are ordered by the
+    // runner loop.  Publish this MB's coefficients (nC context), match/mode
+    // (motion predictor), and reconstruction before the workgroup starts the
+    // next MB.  A workgroup barrier alone does not order buffer accesses;
+    // memoryBarrierBuffer() supplies the Vulkan memory dependency between
+    // the writes above and the next MB's reads by other invocations.
+    memoryBarrierBuffer();
+    barrier();
 }
 
 void main() {
     uint index = gl_WorkGroupID.x;
     int qp = frameQp();
-    if (idr()) {
-        if (idrWholeFrame()) {
-            // SHADER: diagonal wavefront over the whole-frame IDR slice.  One
-            // workgroup codes one MB; the host dispatches one wave of x+y=wave
-            // MBs at a time with a barrier between waves.  Left/above neighbours
-            // belong to an earlier wave, so reconstruction is identical to the
-            // original single-workgroup raster loop, byte for byte.
-            uint wave = residualWave();
-            uint x = (wave >= pc.mbHeight ? wave - pc.mbHeight + 1u : 0u) + index;
-            uint y = wave - x;
-            processMb(y * pc.mbWidth + x, true, x != 0u, qp);
-        } else {
-            uint first = firstMb(index), count = sliceLength(index);
-            for (uint i = 0; i < count; ++i) processMb(first + i, true, (first + i) % pc.mbWidth != 0u, qp);
-        }
+    if (idr() && idrWholeFrame()) {
+        // SHADER: diagonal wavefront over the whole-frame IDR slice.  One
+        // workgroup codes one MB; the host dispatches one wave of x+y=wave
+        // MBs at a time with a pipeline memory barrier between waves.  Left
+        // and above neighbours belong to an earlier wave, so reconstruction
+        // is identical to the original single-workgroup raster loop.
+        uint wave = residualWave();
+        uint x = (wave >= pc.mbHeight ? wave - pc.mbHeight + 1u : 0u) + index;
+        uint y = wave - x;
+        processMb(y * pc.mbWidth + x, true, x != 0u, qp);
     } else {
-        processMb(index, false, false, qp);
+        // One workgroup owns a complete slice and walks it in raster order.
+        // Slices are independent (prediction and entropy contexts never cross
+        // slice boundaries), so slices still run in parallel; each slice's
+        // macroblocks are strictly ordered with explicit memory visibility.
+        uint first = firstMb(index), count = sliceLength(index);
+        bool intra = idr();
+        for (uint i = 0; i < count; ++i) {
+            uint mb = first + i;
+            processMb(mb, intra, i % pc.mbWidth != 0u, qp);
+        }
     }
 }
