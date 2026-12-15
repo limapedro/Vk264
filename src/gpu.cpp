@@ -262,12 +262,20 @@ struct EncoderGpu::Impl {
 
     void init(const FrameConfig& c, bool readRecon, bool timestampsEnabled) {
 #ifdef WX_RING
-        // The ring shares scratch buffers across frames and reuses query storage,
-        // so it is only safe for the plain, untimed, no-reconstruction path.
-        // B pictures use a shared scratch slot and a per-picture BAux config;
-        // the async ring cannot carry that yet.
-        ringActive = !readRecon && !timestampsEnabled && (c.aq & (1u << 19)) == 0u;
-        RT("init: ringActive");
+        // DETERMINISM: the async ring lets several submissions share scratch
+        // buffers (Coefficients, Slices, Vectors, Syntax, Bodies, BAux, CABAC
+        // areas) and the reference pool, with no cross-submission memory
+        // barriers.  Vulkan only orders commands *within* a submission;
+        // separate vkQueueSubmit calls on one queue may overlap and race on
+        // those buffers.  Serialize every frame on the single compute queue:
+        // submit one command buffer, wait on its fence before the host writes
+        // the next frame or reads the previous result, and keep all scratch
+        // resource ownership inside that one submission.  This also makes the
+        // two-pass probes and reconstruction reads deterministic.
+        ringActive = false;
+        (void)readRecon;
+        (void)timestampsEnabled;
+        RT("init: ringActive disabled (deterministic serialized queue)");
 #endif
         auto app = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
         app.pApplicationName = "Vk264";
@@ -730,8 +738,13 @@ struct EncoderGpu::Impl {
         bool olderReferences = paired && !isB && c.references > 1 && c.frameIndex % c.gop > 1;
         dispatch(OlderReferences, olderReferences ? mbCount : 0);
         if (olderReferences) barrier(compute, write, compute, read | write);
+        // Residual walks each slice serially inside one workgroup when
+        // neighbouring macroblocks can affect each other (intra prediction,
+        // CAVLC nC context, and the motion predictor).  One workgroup per
+        // slice keeps slices parallel while removing cross-workgroup races;
+        // the shader emits a buffer memory barrier between consecutive MBs.
         if (intra && c.gop > 1u && !cabacSlices) dispatchIdrWaves(c);
-        else dispatch(Residual, intra ? c.sliceCount : mbCount);
+        else dispatch(Residual, c.sliceCount);
         barrier(compute, write, compute, read | write);
         bool flatIntra = paired && c.flatIntra;
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
