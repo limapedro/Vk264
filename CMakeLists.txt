@@ -88,6 +88,9 @@ if(BUILD_TESTING)
         add_test(NAME vulkan_cavlc_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan --entropy cavlc)
+        add_test(NAME color_signalling
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/color_check.py"
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
     endif()
 endif()
 

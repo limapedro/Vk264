@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu.hpp"
+#include "color.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -78,10 +79,8 @@ inline std::uint32_t bitsPerFrame(const FrameConfig& config, std::uint32_t kbps)
         config.fpsNumerator / 2) / config.fpsNumerator);
 }
 
-inline constexpr std::uint32_t colorSignal(std::uint32_t primaries, std::uint32_t transfer,
-                                           std::uint32_t matrix) {
-    return (primaries << 8) | (transfer << 16) | (matrix << 24);
-}
+using vk264::colorSignal;
+using vk264::unspecifiedColor;
 
 inline FrameConfig makeFrameConfig(std::uint32_t width, std::uint32_t height,
                                    std::uint32_t numerator, std::uint32_t denominator,

@@ -5077,17 +5077,19 @@ x264_vulkan::EncodeResult encodeCabacClip(const char* parameterShader, const cha
     sps.crop.i_right = width-visibleWidth;
     sps.crop.i_bottom = height-visibleHeight;
     sps.b_vui = 1;
-    sps.vui.b_signal_type_present = 1;
+    // SHADER/master encoder/set.c:194-208: derive the VUI colour present
+    // flags from the requested signal exactly like the native shader. The
+    // default is unspecified/limited with the signal block absent (x264 raw
+    // I420 default), not a hard-coded BT.709 description.
+    const auto videoSignal = options ? options->videoSignal : 0u;
     sps.vui.i_vidformat = 5;
-    sps.vui.b_color_description_present = 1;
-    sps.vui.i_colorprim = sps.vui.i_transfer = sps.vui.i_colmatrix = 1; // BT.709
-    if (options && options->videoSignal) {
-        const auto signal = options->videoSignal;
-        sps.vui.b_fullrange = signal & 1;
-        sps.vui.i_colorprim = (signal >> 8) & 255;
-        sps.vui.i_transfer = (signal >> 16) & 255;
-        sps.vui.i_colmatrix = (signal >> 24) & 255;
-    }
+    sps.vui.b_fullrange = videoSignal ? videoSignal & 1u : 0u;
+    sps.vui.i_colorprim = videoSignal ? (videoSignal >> 8) & 255u : 2u;
+    sps.vui.i_transfer = videoSignal ? (videoSignal >> 16) & 255u : 2u;
+    sps.vui.i_colmatrix = videoSignal ? (videoSignal >> 24) & 255u : 2u;
+    sps.vui.b_color_description_present =
+        sps.vui.i_colorprim != 2 || sps.vui.i_transfer != 2 || sps.vui.i_colmatrix != 2;
+    sps.vui.b_signal_type_present = sps.vui.b_fullrange || sps.vui.b_color_description_present;
     sps.vui.b_timing_info_present = 1;
     sps.vui.i_num_units_in_tick = options ? options->fpsDenominator : 1;
     sps.vui.i_time_scale = options ? 2u*options->fpsNumerator : 120;
