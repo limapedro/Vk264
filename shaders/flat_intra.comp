@@ -62,8 +62,8 @@ int distortion(ivec3 stats, int dc) {
 int levelCost(int level) { return level == 0 ? 0 : 5 + 2 * findMSB(uint(abs(level))); }
 
 void decide(uint mb, uint local, int qp) {
-    bool left = leftAvailable(mb, local) && isIntraMb(mb - 1u);
-    bool top = topAvailable(local) && isIntraMb(mb - pc.mbWidth);
+    bool left = leftAvailable(mb, local);
+    bool top = topAvailable(local);
     ivec3 yStats = ivec3(0);
     for (int block = 0; block < 16; ++block) yStats += sampleStats[block];
     int target = (yStats.x + 128) / 256;
@@ -178,7 +178,20 @@ void main() {
     // ABR frames (14-19) previously got no candidate at all.
     if (qp < 14) return;
     uint first = firstMb(slice), count = sliceLength(slice);
-    for (uint i = lane; i < count; i += 32u) work[i] = uint(candidate(first + i));
+    // Wave27: residual-stage RD-intra MBs predict from the reconstruction
+    // buffer as of the residual pass.  A flat-intra overwrite of recon here
+    // (DC-only) would change that prediction for a right/below/below-right
+    // RD-intra neighbour in the decoder.  Skip conversions on or adjacent
+    // to residual-stage intra MBs.
+    for (uint i = lane; i < count; i += 32u) {
+        uint mb = first + i;
+        uint col = mb % pc.mbWidth, row = mb / pc.mbWidth;
+        bool nearIntra = isIntraMb(mb)
+            || (col + 1u < pc.mbWidth && isIntraMb(mb + 1u))
+            || (row + 1u < pc.mbHeight && isIntraMb(mb + pc.mbWidth))
+            || (col + 1u < pc.mbWidth && row + 1u < pc.mbHeight && isIntraMb(mb + pc.mbWidth + 1u));
+        work[i] = uint(!nearIntra && candidate(mb));
+    }
     barrier();
     if (lane == 0u) {
         workCount = 0u;

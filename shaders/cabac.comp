@@ -42,6 +42,12 @@ bool chromaDcNz(uint base, int j) {
 int packedNeighbourCbp(uint nmb) {
     uint base = nmb * mbCoefficients;
     int packed = int(patterns(base));
+    // Spec 8.3.4 / x264 encoder/macroblock.c:154,193 (i_cbp_luma |= block_cbp
+    // * 0xf for I16x16): an intra16 neighbour's cbp_table luma bits are all
+    // four groups set when any AC block is coded, not the per-group pattern.
+    // The following MB's cbp_luma/chroma contexts read bits1-3 of this word;
+    // per-group bits desynchronise CABAC after an intra MB in a P slice.
+    if (isIntraMb(nmb)) packed = (packed & ~15) | ((packed & 15) != 0 ? 15 : 0);
     // Bit8 is the luma-DC nnz flag: only intra16 neighbours decode a DC
     // block (FFmpeg cbp_table bit8 stays 0 for inter neighbours).
     bool dc = isIntraMb(nmb) && dcBlockNz(base);

@@ -140,7 +140,7 @@ void prefix(bool intra) {
     ue(0u); ue(0u); bits(cabacMode() ? 2u : 0u, 2); // PPS/SPS IDs, entropy_coding_mode, no bottom field order
     ue(0u); ue(bEnabled() ? 0u : max(pc.references, 1u) - 1u); ue(0u); bits(0u, 3); // slice groups, ref L0 default = param refs (set.c:488; B-mode keeps 1, B slice signalling predates override support), L1 = 1, no weighting
     se(picInitQp() - 26); se(0); se(-2); // pic_init_qp/qs, chroma_qp_index_offset = -2 (ours, documented divergence)
-    bits(1u, 1); bits(pc.flatIntra, 1); bits(0u, 1); // deblock control, constrained intra, no redundancy
+    bits(1u, 1); bits(0u, 1); bits(0u, 1); // deblock control, constrained intra = 0 (Wave27: RD P-intra predicts from inter neighbours; flat_intra now does too)
     finishRbsp();
 }
 
