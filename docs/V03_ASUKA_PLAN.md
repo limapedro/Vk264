@@ -285,3 +285,65 @@ QP30): Vk and x264 agree on skip (53-70%) and P16x16 inter, but x264 codes
 escapes, ~0.2%). Vk at QP30 spends 664 KB for Y 41.4 where x264 P-only spends
 475 KB for Y 43.9. P-frame intra16 search is the confirmed next lever for the
 luma/bitrate gap; the chroma gap is closed.
+
+## Wave 27: P-slice intra16 search (RD escape in residual.comp)
+
+`residual.comp` now runs the intra neighbour gather + directional I16/chroma
+mode search for P macroblocks (paired-rows paths only) and compares the best
+intra16 prediction SSD against the motion stage's inter prediction SSD, both
+priced as `SSD + rdBitCost(qp, bits)` (inter bits from the paired predictor
+MVD + ref syntax; intra bits from mode/chroma ue()). Strict `<` switches the
+MB to intra16: mode/MV are rewritten before quantize/recon, the existing
+I16 DC+AC machinery codes it, and CABAC P-slice intra16 (ctx 17-20) already
+existed. x264 parity references: encoder/analyse.c mode lists, macroblock.c
+i_neighbour_intra, cabac.c cabac_mb_header_i/header_p.
+
+Three decoder-consistency fixes this required, each found by controlled
+single-MB probes (synthetic one-coefficient intra MB at frame 45):
+
+- `cabac.comp` `packedNeighbourCbp`: an intra16 neighbour's cbp_table luma
+  bits are 0xF when any AC is coded (spec 8.3.4; x264 encoder/macroblock.c
+  `i_cbp_luma |= block_cbp * 0xf`), not the per-group pattern. Per-group bits
+  corrupted the following MB's cbp_luma contexts and desynchronised CABAC
+  after any P-intra MB with AC (this latently affected flat-intra neighbours
+  too). This was the decode failure that blocked the first implementation.
+- PPS `constrained_intra_pred_flag` is now always 0 (`bitstream.glsl`), and
+  `flat_intra.comp` predicts DC from any available neighbour (it previously
+  restricted to intra neighbours, which only matched a decoder under
+  constrained=1). RD-intra prediction from inter neighbours is then legal
+  and identical encoder/decoder.
+- `flat_intra.comp` skips conversions on or adjacent (right/below/
+  below-right) to residual-stage intra MBs: flat-intra runs after residual
+  and overwrites recon DC-only, which would change an RD-intra neighbour's
+  prediction in the decoder. Also `entropy.comp` (legacy CAVLC) now takes a
+  per-MB `isIntraMb` path with P type offset 5, and RD-intra is gated to
+  paired-rows paths (the legacy partitioned predictor does not replicate
+  decoder ref-matching with intra neighbours).
+
+### Evidence
+
+120f fixture, 720x1280, QP30, slow, CABAC (flat-intra on):
+
+| stream | bytes | PSNR-Y | U | V |
+|---|---:|---:|---:|---:|
+| decision off (A/B) | 682,132 | 41.40 | 47.34 | 47.10 |
+| wave27 RD-intra | 648,120 | 41.97 | 48.26 | 48.19 |
+
+P-frame intra share rises from ~0% to ~13.7%. Full clip 601f at 1500 kb/s:
+4,702,296 B, Y 39.42 / U 48.29 / V 46.68 (wave26: 4,706,528 B, 39.49/47.97/
+46.64 -- ABR absorbs the gain into QP, chroma still improves). Encoder recon
+== independent FFmpeg decode byte-exact on both; repeated encodes
+byte-identical (full-clip SHA-256 158E5BC0...04D). ctest: all pass except
+the three pre-existing failures on HEAD (`x264_cavlc_packet_parity`,
+`x264_cabac_stream_decode`, `x264_cabac_raw_decode` metadata asserts).
+Parallel-CAVLC paired path also verified clean + byte-exact.
+
+### Remaining divergence
+
+x264 slow at QP30 still spends 352 KB for Y 44.65 on the 120f fixture vs
+648 KB / Y 41.97 here. The RD decision is prediction-SSD only (no quantized
+residual RD, no SATD), and I4x4/I8x8, partitions, B-RD and lookahead are
+still absent. Next levers, in expected order: I4x4 directional search in
+IDR/P (the mode search already computes per-4x4 SATD), 8x8 partitions in
+paired paths, and a true RD intra-vs-inter comparison using quantized
+residual + CABAC bit estimates.

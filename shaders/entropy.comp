@@ -73,7 +73,10 @@ void main() {
             uint mb = first + i, base = mb * mbCoefficients;
             uint pattern = patterns(base);
             bool left = leftAvailable(mb, i), top = topAvailable(i);
-            if (!intra) {
+            // Wave27: RD-chosen intra16 MBs inside P slices (isIntraMb) take
+            // the intra syntax path here too, not just IDR slices.
+            bool mbIntra = intra || isIntraMb(mb);
+            if (!mbIntra) {
                 if (!left) leftTop = leftBottom = ivec2(0);
                 uint matchBase = MATCH_STRIDE * mb;
                 ivec2 mv = matches[matchBase].mv;
@@ -124,8 +127,12 @@ void main() {
                     writeMvd(mv, predictor);
                     leftTop = leftBottom = mv;
                 }
+            } else if (!intra) {
+                ue(skipRun);
+                skipRun = 0u;
+                leftTop = leftBottom = ivec2(0);
             }
-            writeMacroblock(base, pattern, intra, left, top, 0u, 0);
+            writeMacroblock(base, pattern, mbIntra, left, top, intra ? 0u : 5u, 0);
         }
         if (skipRun != 0u) ue(skipRun);
         finishRbsp();

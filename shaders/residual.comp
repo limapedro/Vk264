@@ -44,6 +44,10 @@ shared int chromaLeft[2][8];
 shared ivec3 chromaPlane[2]; // x=start(i00), y=bslope, z=cslope per plane
 shared int chromaModeCost[4][8];
 shared int chosenChromaMode;
+// Wave27: per-block prediction SSD for the P-slice intra16 candidate.
+shared int intraSsd[24];
+shared int interSsd[24];
+shared bool useIntraMb; // P macroblock switched to intra16 by RD decision
 
 // master: common/quant.c:227-251 optimize_chroma_idct_dequant_2x2 + round.
 void chromaDcIdctDequant2x2(int dct[4], int dmf, out int result[4]) {
@@ -282,9 +286,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // lists the modes allowed by neighbour availability, 698-715 scores
     // V/H/DC/Plane with h->pixf.mbcmp (SATD) plus lambda*bs_size_ue(mode),
     // and uses strict '<' (COPY2_IF_LT) so ties keep the earlier mode.
-    if (intra) {
+    // Wave27: the intra neighbour gather and directional mode search also run
+    // for P macroblocks so a failing inter prediction can be replaced by I16.
+    if (intra || (!idr() && !bFrame())) {
         // CABAC IDR slices are paired rows: top is available only inside
         // the slice. Other IDR (whole-frame) keeps the frame-wide rule.
+        // PPS writes constrained_intra_pred_flag = 0 (bitstream.glsl), so an
+        // intra MB may predict from any available reconstructed neighbour,
+        // inter or intra -- the decoder does the same.
         bool top = haveTop;
         bool left = haveLeft;
         if (lane < 16u) {
@@ -422,9 +431,67 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 if (cost < bestChromaCost) { bestChromaCost = cost; bestChroma = mode; }
             }
             chosenChromaMode = bestChroma;
-            matches[matchBase].mode = intraModeBits(uint(best)) | (uint(bestChroma) << 10u);
+            // For a forced intra (IDR) MB the mode is final now.  A P MB's
+            // intra syntax is written only if the RD decision below selects it.
+            if (intra) matches[matchBase].mode = intraModeBits(uint(best)) | (uint(bestChroma) << 10u);
         }
         barrier();
+    }
+
+    // Wave27 P-slice intra16 escape.  x264 codes 2-14% intra16 macroblocks in
+    // P frames (occlusion / newly exposed content / strong local motion) while
+    // Vk previously coded ~0%.  Compare the best intra16 prediction against
+    // the inter prediction chosen by the motion stage, both in prediction-SSD
+    // + lambda*bits form (the same tradeoff x264's non-RD intra search uses),
+    // and switch the macroblock to intra when it wins.
+    bool mbIntra = intra;
+    if (!intra && !idr() && !bFrame() && pairedRows()) {
+        if (lane < 24) {
+            int pl = lane < 16 ? 0 : 1 + (lane - 16) / 4;
+            int blk = pl == 0 ? lane : (lane - 16) & 3;
+            int wide = pl == 0 ? 4 : 2;
+            ivec2 org = mbOrigin(mb, pl) + ivec2(blk % wide, blk / wide) * 4;
+            ivec2 mv = matches[matchBase].mv;
+            uint ref = referenceIndex(mb);
+            uint address = ref == 0u ? pc.previousWords : referenceOffset(ref);
+            int intraError = 0, interError = 0;
+            for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                ivec2 xy = org + ivec2(x, y);
+                int s = srcPixel(pl, xy);
+                int pi = pl == 0
+                    ? predictI16(chosenMode, (blk % wide) * 4 + x, (blk / wide) * 4 + y)
+                    : predictChroma(chosenChromaMode, pl - 1, (blk % wide) * 4 + x, (blk / wide) * 4 + y);
+                int pe = prediction(pl, xy, mv, address);
+                int di = s - pi, de = s - pe;
+                intraError += di * di;
+                interError += de * de;
+            }
+            intraSsd[lane] = intraError;
+            interSsd[lane] = interError;
+        }
+        barrier();
+        if (lane == 0u) {
+            int intraSum = 0, interSum = 0;
+            for (int i = 0; i < 24; ++i) {
+                int w = i < 16 ? 2 : 1;
+                intraSum += intraSsd[i] * w;
+                interSum += interSsd[i] * w;
+            }
+            uint ref = referenceIndex(mb);
+            ivec2 pred = interPredictorRd(mb, int(ref), haveLeft, haveTop);
+            ivec2 mvd = matches[matchBase].mv - pred;
+            int interBits = bsSizeUe(0) + bsSizeSe(mvd.x) + bsSizeSe(mvd.y);
+            if (ref != 0u) interBits += bsSizeUe(int(ref));
+            int intraBits = 8 + bsSizeUe(chosenMode) + bsSizeUe(chosenChromaMode);
+            useIntraMb = intraSum + rdBitCost(qp, intraBits) < interSum + rdBitCost(qp, interBits);
+            if (useIntraMb) {
+                matches[matchBase].mode = intraModeBits(uint(chosenMode)) | (uint(chosenChromaMode) << 10u);
+                matches[matchBase].mv = ivec2(0);
+                skipMb = false;
+            }
+        }
+        barrier();
+        mbIntra = useIntraMb;
     }
 
     int plane = lane < 16 ? 0 : 1 + (lane - 16) / 4;
@@ -433,12 +500,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     int blockX = block % blocksWide, blockY = block / blocksWide;
     ivec2 origin = mbOrigin(mb, plane) + ivec2(blockX, blockY) * 4;
     int blockQp = plane == 0 ? qp : cqp;
-    bool separateDc = intra || plane != 0;
+    bool separateDc = mbIntra || plane != 0;
     ivec4 rows[4], predicted[4];
     if (lane < 24) {
-        uint matchIndex = matchBase + (!intra && partitioned ? partitionSlot(uint(partShape), plane, blockX, blockY) : 0u);
-        ivec2 mv = intra ? ivec2(0) : matches[matchIndex].mv;
-        uint ref = intra ? 0u : referenceIndex(mb);
+        uint matchIndex = matchBase + (!mbIntra && partitioned ? partitionSlot(uint(partShape), plane, blockX, blockY) : 0u);
+        ivec2 mv = mbIntra ? ivec2(0) : matches[matchIndex].mv;
+        uint ref = mbIntra ? 0u : referenceIndex(mb);
         // First B milestone: every B macroblock is B_L0_16x16 with a zero
         // motion vector.  MVD syntax carries the negated predictor, so no
         // collocated/direct-MV machinery or second half-pel bank is needed.
@@ -448,7 +515,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             ivec4 residual;
             for (int x = 0; x < 4; ++x) {
                 ivec2 xy = origin + ivec2(x, y);
-                int p = intra ? (plane == 0 ? predictI16(chosenMode, blockX * 4 + x, blockY * 4 + y)
+                int p = mbIntra ? (plane == 0 ? predictI16(chosenMode, blockX * 4 + x, blockY * 4 + y)
                                            : predictChroma(chosenChromaMode, plane - 1, blockX * 4 + x, blockY * 4 + y))
                               : prediction(plane, xy, mv, address);
                 predicted[y][x] = p;
@@ -480,8 +547,8 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 unqR[r] = int((1u << uint(blockQp / 6 + 23)) / uint(baseQ));
             }
             if (separateDc) R[0] = 0;
-            int cat = plane == 0 ? (intra ? 1 : 2) : 4;
-            int bAc = plane == 0 ? (intra ? 1 : 0) : 1;
+            int cat = plane == 0 ? (mbIntra ? 1 : 2) : 4;
+            int bAc = plane == 0 ? (mbIntra ? 1 : 0) : 1;
             uint sigSt[16]; uint lastSt[16]; uint absSt[10];
             int sigBase = cabacsignificant_coeff_flag_offset[cat];
             int lastBase = cabaclast_coeff_flag_offset[cat];
@@ -491,7 +558,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 lastSt[t] = trellisInitState(lastBase + t);
             }
             for (int t = 0; t < 10; ++t) absSt[t] = trellisInitState(absBase + t);
-            trellisQuantize44(R, mfR, bias0R, unqR, trellisLambda2(blockQp, intra ? 1 : 0), bAc, sigSt, lastSt, absSt);
+            trellisQuantize44(R, mfR, bias0R, unqR, trellisLambda2(blockQp, mbIntra ? 1 : 0), bAc, sigSt, lastSt, absSt);
             for (int k = 0; k < 16; ++k) {
                 int y = k / 4, x = k % 4;
                 int level = R[x * 4 + y];
@@ -504,7 +571,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         } else {
             for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
                 int k = 4 * y + x;
-                int level = k == 0 && separateDc ? 0 : quantize(rows[y][x], blockQp, k, 0, intra);
+                int level = k == 0 && separateDc ? 0 : quantize(rows[y][x], blockQp, k, 0, mbIntra);
                 coefficients[mbBase + uint(lane * 16 + k)] = level;
                 count += int(level != 0);
                 if (level != 0) cost += 3 + 2 * findMSB(uint(abs(level)));
@@ -516,7 +583,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     barrier();
 
-    if (intra && lane == 0) {
+    if (mbIntra && lane == 0) {
         ivec4 v[4];
         for (int y = 0; y < 4; ++y)
             v[y] = hadamard4(ivec4(dc[4*y], dc[4*y+1], dc[4*y+2], dc[4*y+3]));
@@ -538,7 +605,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         ivec4 v = hadamard2x2(ivec4(dc[lane], dc[lane+1], dc[lane+2], dc[lane+3]));
         int bits = 0;
         for (int i = 0; i < 4; ++i) {
-            v[i] = quantize(v[i], cqp, 0, 1, intra);
+            v[i] = quantize(v[i], cqp, 0, 1, mbIntra);
             coefficients[mbBase + 400u + uint(lane - 16 + i)] = v[i];
             if (v[i] != 0) bits += 3 + 2 * findMSB(uint(abs(v[i])));
         }
@@ -584,7 +651,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             int ncVal = cntA == 2 ? (leftN + topN + 1) >> 1 : leftN + topN;
             estimatedBits[lane] = cavlcBlockBits(seq, ncVal, 16, false);
         } else {
-            int cat = plane == 0 ? (intra ? 1 : 2) : 4;
+            int cat = plane == 0 ? (mbIntra ? 1 : 2) : 4;
             int first = (cat == 1 || cat == 4) ? 1 : 0;
             uint sigSt[16]; uint lastSt[16]; uint absSt[10];
             int sigBase = cabacsignificant_coeff_flag_offset[cat];
@@ -606,7 +673,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // 8x8 score16<4, MB<6), :431 (chroma plane score15<7).
         int luma15 = 0;
         for (int i = 0; i < 16; ++i) luma15 += decScore15[i];
-        dropLumaAc = intra && luma15 < 6;
+        dropLumaAc = mbIntra && luma15 < 6;
         for (int p = 0; p < 2; ++p) {
             int s = 0;
             for (int i = 0; i < 4; ++i) s += decScore15[16 + p * 4 + i];
@@ -627,7 +694,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int skipPred = 0, predictionErrorDelta = 0, dcErrorDelta = 0;
         for (int y = 0; y < 4; ++y) {
             rows[y] = clamp(predicted[y] + rows[y], 0, 255);
-            if (!intra) for (int x = 0; x < 4; ++x) {
+            if (!mbIntra) for (int x = 0; x < 4; ++x) {
                 ivec2 xy = origin + ivec2(x, y);
                 int src = srcPixel(plane, xy);
                 int mcSkip = prediction(plane, xy, skipMv, pc.previousWords);
@@ -650,7 +717,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     barrier();
 
-    if (!intra && lane == 0) {
+    if (!mbIntra && lane == 0) {
         int predictionError[5] = int[5](0, 0, 0, 0, 0);
         int residualBits[5] = int[5](0, 0, 0, 0, 0);
         uint ref = referenceIndex(mb);
@@ -782,7 +849,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // so swap y/z only around the optimisation.
     if (lane == 16 || lane == 20) {
         int pl = lane == 16 ? 1 : 2;
-        bool dcOnly = intra ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
+        bool dcOnly = mbIntra ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
         if (dcOnly) {
             int off = lane - 16;
             int lv[4];
@@ -823,13 +890,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     barrier();
 
     if (lane < 24) {
-        bool skip = !intra && skipMb;
+        bool skip = !mbIntra && skipMb;
         bool keepAc;
-        if (intra) keepAc = plane == 0 ? !dropLumaAc : !dropChromaAc[plane - 1];
+        if (mbIntra) keepAc = plane == 0 ? !dropLumaAc : !dropChromaAc[plane - 1];
         else keepAc = !skip && (plane == 0
             ? (codedGroups & (1u << residualGroup(lane))) != 0u
             : chromaMode == 2);
-        bool keepDc = plane != 0 && (keepAc || (intra ? true : (!skip && chromaMode == 1)));
+        bool keepDc = plane != 0 && (keepAc || (mbIntra ? true : (!skip && chromaMode == 1)));
         if (!keepAc) {
             coefficients[mbBase + 408u + uint(lane)] = 0;
             for (int k = 0; k < 16; ++k) coefficients[mbBase + uint(lane * 16 + k)] = 0;
@@ -838,7 +905,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         ivec2 size = ivec2(pc.mbWidth, pc.mbHeight) << (plane == 0 ? 4 : 3);
         for (int y = 0; y < 4; ++y) {
             ivec4 pixels = keepAc ? rows[y] : skip ? skipMotion[y] : predicted[y];
-            if (!keepAc && (keepDc || (intra && plane == 0))) pixels = clamp(pixels + ((dc[lane] + 32) >> 6), 0, 255);
+            if (!keepAc && (keepDc || (mbIntra && plane == 0))) pixels = clamp(pixels + ((dc[lane] + 32) >> 6), 0, 255);
             uvec4 p = uvec4(pixels);
             int offset = (planeOffset(plane, size) + (origin.y + y) * size.x + origin.x) >> 2;
             reconstructed[offset] = p.x | (p.y << 8) | (p.z << 16) | (p.w << 24);
