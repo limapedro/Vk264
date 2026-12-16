@@ -92,11 +92,15 @@ int approximateMvBits(ivec2 mv) {
 // interPredictorRd mirrors pairedPredictor (macroblock_syntax.glsl:95-110,
 // the predictor mb_entropy.comp / cabac.comp actually signal against on the
 // paired-row path): ref-aware median of A/B/C slot-0 MVs. It is a cost
-// ESTIMATE only, never signalling: neighbour workgroups run concurrently
-// and may already have overwritten matches[].mv=0 / mode for their own
-// skip decision (line ~640), and ref bits 1-4 survive that overwrite.
-// Entropy signalling is unchanged and reads final matches[] afterwards;
-// a stale neighbour read only perturbs the skip-vs-coded tradeoff.
+// ESTIMATE only, never signalling.
+// Hilbert determinism contract: every neighbour read below is slice-local
+// (callers gate on haveLeft/haveTop) and this workgroup processes its slice
+// in raster order with a buffer barrier between macroblocks, so neighbour
+// matches[] values are final here -- there is no cross-workgroup read in
+// this dispatch. (In the whole-frame IDR wavefront these helpers are
+// unreachable: every MB is intra and both call sites gate on !intra.)
+// Entropy signalling reads the same final matches[] after the dispatch
+// barrier in gpu.cpp.
 ivec2 neighbourMvRd(uint nmb) {
     return isIntraMb(nmb) ? ivec2(0) : matches[nmb * MATCH_STRIDE].mv;
 }
