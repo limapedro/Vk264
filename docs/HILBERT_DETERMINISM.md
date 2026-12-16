@@ -70,6 +70,73 @@ waves, so no word is read or written concurrently by two tiles in one
 dispatch. Each recon word is written by its owner MB and later by the
 right/below neighbour MBs, which are strictly later in wave order.
 
+## Full-code audit (Hilbert phase 1, extended)
+
+Beyond the stage table above, the rest of the tree was audited:
+
+**Native shaders not covered by the first table**
+
+- `pyramid.comp`: per-pixel; reads source + previous reference (immutable
+  during the frame, R1); writes own quarter pixel. Safe.
+- `halfpel.comp`: shared-tile stencil over the reference buffer; writes
+  own output pixels; barriers inside the tile. Safe.
+- `motion.comp`: per-MB (×partition-row) parallel; seeds come from the
+  pyramid of its own MB; writes only its own slot/seed region
+  (motion.comp:98,159). No neighbour reads. Safe.
+- `older_references.comp`: per-MB parallel; reads own slot0 MV + own
+  candidate slots (Motion/Spatial outputs, dispatch barrier before it);
+  writes own MB only. Safe.
+- `trellis.glsl` / `rdcost.glsl` / `transform.glsl`: pure functions of
+  invocation-local data inside residual/spatial. Safe.
+- `slice_offsets.comp`: sequential loop per slice invocation over
+  `mbSyntax.y` lengths (MbEntropy output, barrier-separated); writes own
+  slice offsets. Safe.
+- `slice_bodies.comp` / `slice_epb.comp`: `atomicOr` only on disjoint bit
+  fields (neighbouring MBs/chunks sharing a word); OR is commutative and
+  the three EPB passes are barrier-separated dispatches. Safe (R4).
+- `assemble.comp`: per-slice copy into disjoint output ranges (scan
+  prefix offsets). Safe.
+- `cabac_smoke.comp`: compile-only smoke shader, never dispatched. N/A.
+
+**Host code (`src/`)**
+
+- No threads, no OpenMP, no host atomics in the encode path (grep-verified).
+  Single compute queue; frames serialised by fence waits. `WX_RING`
+  async overlap is force-disabled in `init()` (gpu.cpp:265-278) — keep it
+  disabled; re-enabling it requires re-proving R1 for shared scratch.
+- `std::chrono` uses are reporting-only (`seconds()` feeds JSON stats and
+  `frameMs`, never a decision). `frame_source.hpp`'s `unordered_map` is a
+  keyed frame cache with deque eviction — iteration order never affects
+  output bytes.
+- Planner/two-pass/RC host math is single-threaded with fixed loop order;
+  float ops there are scalar and replay-identical on one binary/platform.
+  (Cross-platform float reproducibility is out of scope: determinism here
+  means same build + same input + same GPU driver stack → same bytes.)
+
+**Out of scope for this branch (separate ports, same contract applies)**
+
+- `x264-vulkan/` (the wx264 backend): a full x86-x264-derived tree with
+  its own frame-parallel shaders. Spot-checked hazard patterns:
+  `atomicOr` on disjoint fields (`cavlc_frame.comp`, `cavlc_packet.comp`)
+  and integer `atomicAdd` counters (`inter_frame.comp:191`) are
+  order-insensitive (R4-safe); a stage-by-stage audit equivalent to the
+  table above remains future work before that backend claims determinism.
+- `obs/` plugin host code: shares the native encoder entry points; no
+  independent pixel pipeline of its own to audit.
+- `harness/`, `tests/`, `tools/`: test/oracle tooling. Fixture RNGs are
+  seeded (`random.Random(491)` etc.); they consume encoder output, never
+  feed decisions back into it.
+
+**Net result of the full audit:** the flat-intra guard race fixed in
+phase 1 was the only confirmed live cross-workgroup race in the native
+encoder. Every other stage either snapshot-separates its inputs (spatial
+seeds), is slice/workgroup-sequential (residual, cabac, legacy entropy,
+deblock mode 1), is wavefront-scheduled with dispatch barriers
+(deblock mode 2, IDR residual), or reduces in fixed/commutative order
+(scan, slice assembly, MbFlags tree). The port work remaining is
+verification depth (targeted repeat-hash tests per configuration class),
+not rewrites.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours
@@ -105,6 +172,10 @@ the codename for the determinism port.
 - Full ctest: only the 3 pre-existing failures on `v0.3-asuka` HEAD
   (`x264_cavlc_packet_parity`, `x264_cabac_stream_decode`,
   `x264_cabac_raw_decode`), verified by stash+rerun on HEAD.
+- Determinism stress matrix (120f fixture, each config encoded twice,
+  SHA-256 compared, FFmpeg decode error-lines counted): parallel CAVLC,
+  legacy partitions, fast preset, AQ on, trellis on, `--p-slice-rows 4`,
+  and medium ABR 800 kb/s — all byte-identical repeats, 0 error lines.
 - 120f fixture QP30 slow and full 601f clip: recon == FFmpeg decode
   byte-exact; repeated encodes byte-identical by SHA-256 (full clip
   1500 kb/s: `d6d32a5819a472e007e792fe7874f8b901980391d11b856723d1c4415d6c1910`,
