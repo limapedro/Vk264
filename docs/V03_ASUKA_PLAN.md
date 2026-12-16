@@ -230,3 +230,58 @@ PSNR-Y 33.98, VMAF 62.3, size 775932 (-1.6%). Harness + recon (both
 entropies) clean. Remaining gap to x264 (1.06) is systemic RD/ME parity
 (spatial search behaviour + residual group decisions), not deblock
 strength -- any stronger filtering would be non-conformant drift.
+
+## Wave 26: pipeline divergence audit + RC/skip/chroma fixes
+
+Goal: trace the real test clip (`ssstwitter_1732159620389`, 720x1280, 601f,
+23.976) stage by stage against `x264-master/x264.exe` and fix concrete
+divergences rather than retune heuristics.
+
+### IDR budget theft (fixed)
+
+Legacy `scan.comp` gave every IDR `idrExtra = budget*min(5,interFrames/8)`
+(6x frame budget) and forced `idrQpOffset <= -6`. On the 601-frame 1500 kb/s
+run 4-5 IDRs at QP 8 consumed ~950 KB each (78% of the stream); following
+P pictures were starved up to QP 45. Fix: every picture charges the same ABR
+budget; the IDR offset follows the controller. Full-clip PSNR-Y 38.29 -> 39.44.
+
+### P-skip reconstructed the wrong reference (correctness fix)
+
+`residual.comp` picked a "skip" whose reconstruction copied the *collocated*
+(zero-MV) block while the spec P_Skip copies the *predicted-MV* block. The
+stored MV was then zero, so most such MBs were not signalled as skip anyway.
+Fix: `skipPredictor()` mirrors `pairedPredictor(...,skip=true)` exactly, the
+candidate is motion-compensated at that MV, and the same MV is stored so
+`mb_flags` codes true P_Skip. Encoder recon still equals the FFmpeg decode
+byte-for-byte.
+
+### Chroma AC was discarded by an over-priced screen (color fix)
+
+The inter chroma RD compared `rdBitCost(dcBits+acBits+2)` against the
+prediction-vs-coded SSD delta; `cabacBlockBitsF8` prices a near-empty 4x4 AC
+block near its full syntax cost, so real quantized chroma detail was zeroed.
+Measured at fixed QP30: 664,716 B, Y 41.43 / U 44.61 / V 44.17. Keeping every
+non-empty chroma block (still no chroma bits when flat): 684,236 B,
+Y 41.44 / U 47.40 / V 47.10 -- +2.8 dB U/V for +2.9% bits. On the full clip at
+1500 kb/s and identical luma: U 44.94 -> 47.97, V 43.19 -> 46.64.
+
+### Evidence (full clip, 1500 kb/s ABR)
+
+| stream | bytes | PSNR-Y | U | V |
+|---|---:|---:|---:|---:|
+| wave25 | 4,904,530 (mp4) | 39.44 | 44.94 | 43.19 |
+| wave26 | 4,706,528 | 39.49 | 47.97 | 46.64 |
+| x264 slow | 5,070,573 | 46.30 | 53.71 | 52.69 |
+
+Recon == independent FFmpeg decode byte-exact; repeated encodes byte-identical
+(SHA-256 4AF9E39E...58DB). Block-boundary/interior gradient ratio 1.164 vs
+x264 1.191 (Vk is not edge-blockier; the residual gap is absolute error).
+
+### Remaining divergence (measured, not fixed here)
+
+MB-type maps (`ffmpeg -debug mb_type`, x264 `--bframes 0 --analyse none` at
+QP30): Vk and x264 agree on skip (53-70%) and P16x16 inter, but x264 codes
+**2-14% intra MBs in P frames while Vk codes ~0%** (only flat-intra DC
+escapes, ~0.2%). Vk at QP30 spends 664 KB for Y 41.4 where x264 P-only spends
+475 KB for Y 43.9. P-frame intra16 search is the confirmed next lever for the
+luma/bitrate gap; the chroma gap is closed.

@@ -154,13 +154,18 @@ void main() {
     // Legacy controller for normal (non-duplicated) sources.  It already
     // tracks 6000 kb/s within +4% on the 25 fps game clip; replacing it there
     // would regress rate accuracy, so only duplicate cadence gets the model.
-    int interFrames = int(pc.gop) - 1;
-    int idrExtra = budget * min(5, interFrames / 8);
+    //
+    // Every picture gets the same nominal share.  The previous controller
+    // added 5 frames' worth of bits to each IDR (6x budget) and then forced
+    // its QP offset to <= -6, so IDR pictures at QP 8 consumed ~950 KB each
+    // and stole ~78% of a 601-frame 1500 kb/s stream; the P pictures that
+    // followed were starved up to QP 45, producing macroblocking and chroma
+    // collapse.  x264 instead charges I pictures against the same ABR budget
+    // and lets their naturally higher QP (ipratio) use fewer bits.  Treating
+    // all picture types uniformly here gives the IDR feedback the same
+    // converged operating point as P, without the forced low-QP offset.
     bool intraBudget = separateIdrBudget();
-    int share = idrExtra / max(1, interFrames);
-    int remainder = idrExtra % max(1, interFrames);
-    int allocation = intraBudget ? budget + idrExtra
-                                 : budget - share - int(int(pc.frameIndex % pc.gop) <= remainder && remainder != 0);
+    int allocation = budget;
     int correction = clamp(rc.bitDebt / max(8, int(pc.fps) / 2), -int(allocation) / 4, int(allocation) / 4);
     int aim = allocation - correction;
     if (pc.smoothAbr != 0u) {
@@ -183,11 +188,6 @@ void main() {
     int maxStep = intraBudget ? 4 : 2;
     int step = clamp(int(round((intraBudget ? 5.0 : 3.0) * log2(rateRatio))), -maxStep, maxStep);
     int offset = clamp(qp + step, pc.fps >= 50u ? 18 : 0, 51) - int(pc.initialQp);
-    // IDRs carry every macroblock's DC prediction; at high QP the 16-coefficient
-    // I16 DC quantisation leaves dark flat regions 10+ levels too dark.  Keep
-    // the IDR at or below the rate-derived start QP and let P frames repay the
-    // small extra spend instead.
-    if (intraBudget) offset = min(offset, -6);
     if (intraBudget) rc.idrQpOffset = offset;
     else rc.interQpOffset = offset;
 }

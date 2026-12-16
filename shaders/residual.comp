@@ -13,7 +13,7 @@ shared int dc[24];
 // this single workgroup), including the 4 chroma DC sub-blocks.
 shared int chromaTop[2][8];
 shared ivec4 chromaDc[2];
-shared int skipDelta[24];
+shared int skipPredDelta[24]; // SSD(predicted-MV skip) - SSD(coded), per block
 shared int predictionDelta[24];
 shared int estimatedBits[24];
 shared int chromaDcBits[2];
@@ -117,6 +117,32 @@ ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
     return medianMv(a, b, c);
 }
 
+// Wave26: exact mirror of pairedPredictor(mb, local, 0, true) from
+// macroblock_syntax.glsl:95-110 -- the MV the decoder derives for a P-skip
+// macroblock.  A P-skip MB copies the predicted-MV (not collocated) reference
+// block, so the encoder must both reconstruct and signal against this vector.
+// Neighbour MVs read here belong to this workgroup's slice in raster order
+// (left and the row above inside a paired-row band), so they are final.
+ivec2 skipPredictor(uint mb, bool left, bool top) {
+    if (!left || !top) return ivec2(0);
+    ivec2 a = neighbourMvRd(mb - 1u);
+    int aRef = neighbourRefRd(mb - 1u);
+    uint above = mb - pc.mbWidth;
+    ivec2 b = neighbourMvRd(above);
+    int bRef = neighbourRefRd(above);
+    if ((aRef == 0 && all(equal(a, ivec2(0)))) ||
+        (bRef == 0 && all(equal(b, ivec2(0))))) return ivec2(0);
+    bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
+    ivec2 c;
+    int cRef;
+    if (topRight) { c = neighbourMvRd(above + 1u); cRef = neighbourRefRd(above + 1u); }
+    else if (left) { c = neighbourMvRd(above - 1u); cRef = neighbourRefRd(above - 1u); }
+    else { c = ivec2(0); cRef = -1; }
+    if (int(aRef == 0) + int(bRef == 0) + int(cRef == 0) == 1)
+        return aRef == 0 ? a : (bRef == 0 ? b : c);
+    return medianMv(a, b, c);
+}
+
 // Wave22 RD: mirror of interPattern[] (macroblock_syntax.glsl:2) for exact
 // CAVLC cbp ue() sizing of the decided pattern. CABAC signals cbp as
 // context bins instead; the ue count is then only an estimate (documented).
@@ -168,6 +194,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // legacy slice grid has no top neighbour inside a slice.
     const bool haveTop = idrWholeFrame() ? (mb >= pc.mbWidth)
                         : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
+    // Wave26: the P-skip candidate copies the *predicted*-MV reference, which
+    // is what the decoder reconstructs for a skipped MB.  Computing it once per
+    // MB (all lanes agree) keeps the reconstruction and the signalled MV
+    // consistent with pairedPredictor(...,skip=true).
+    ivec2 skipMv = (!intra && !bFrame()) ? skipPredictor(mb, haveLeft, haveTop) : ivec2(0);
     if (trellisMode()) {
         if (lane == 0) trellisInitUnaryShared();
         barrier();
@@ -589,20 +620,22 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     barrier();
 
-    ivec4 zeroMotion[4];
+    ivec4 skipMotion[4];
     if (lane < 24) {
         if (separateDc) rows[0][0] = dc[lane];
         inverseBlock(rows);
-        int delta = 0, predictionErrorDelta = 0, dcErrorDelta = 0;
+        int skipPred = 0, predictionErrorDelta = 0, dcErrorDelta = 0;
         for (int y = 0; y < 4; ++y) {
             rows[y] = clamp(predicted[y] + rows[y], 0, 255);
             if (!intra) for (int x = 0; x < 4; ++x) {
                 ivec2 xy = origin + ivec2(x, y);
-                int src = srcPixel(plane, xy), ref = refPixel(plane, xy);
-                int skipError = src - ref, codedError = src - rows[y][x];
+                int src = srcPixel(plane, xy);
+                int mcSkip = prediction(plane, xy, skipMv, pc.previousWords);
+                int codedError = src - rows[y][x];
+                int skipPredError = src - mcSkip;
                 int predictionError = src - predicted[y][x];
-                zeroMotion[y][x] = ref;
-                delta += skipError * skipError - codedError * codedError;
+                skipMotion[y][x] = mcSkip;
+                skipPred += skipPredError * skipPredError - codedError * codedError;
                 predictionErrorDelta += predictionError * predictionError - codedError * codedError;
                 if (plane != 0) {
                     int dcOnly = clamp(predicted[y][x] + ((dc[lane] + 32) >> 6), 0, 255);
@@ -611,14 +644,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 }
             }
         }
-        skipDelta[lane] = delta;
+        skipPredDelta[lane] = skipPred;
         predictionDelta[lane] = predictionErrorDelta;
         if (plane != 0) chromaDcDelta[lane - 16] = dcErrorDelta;
     }
     barrier();
 
     if (!intra && lane == 0) {
-        int skipDistortion = 0;
         int predictionError[5] = int[5](0, 0, 0, 0, 0);
         int residualBits[5] = int[5](0, 0, 0, 0, 0);
         uint ref = referenceIndex(mb);
@@ -649,7 +681,6 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         for (int i = 0; i < 24; ++i) {
             int weight = i < 16 ? 2 : 1;
-            skipDistortion += skipDelta[i] * weight;
             int group = residualGroup(i);
             predictionError[group] += predictionDelta[i] * weight;
             residualBits[group] += estimatedBits[i];
@@ -715,13 +746,30 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         // Wave21 RD: upstream rd_cost_mb skip cost = SSD(skip) + lambda2*1bit
         // (rdo.c:178). All terms here are deltas vs SSD(coded), which cancels.
-        // The previous edge-energy penalty (up to ~4000x the 1-bit skip cost)
-        // has no upstream counterpart and suppressed skipping of
-        // static-but-textured MBs (stage-diff vs x264, Wave20).
-        int skipCost = skipDistortion + rdBitCost(qp, 1);
+        // Wave26: the skip candidate now copies the predicted-MV reference
+        // (skipMotion), matching what the decoder reconstructs for P_Skip --
+        // not the collocated block the old zero-motion substitute used.
+        int skipPredDistortion = 0;
+        for (int i = 0; i < 24; ++i) {
+            int weight = i < 16 ? 2 : 1;
+            skipPredDistortion += skipPredDelta[i] * weight;
+        }
+        int skipCost = skipPredDistortion + rdBitCost(qp, 1);
         skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
-        if (skipMb) matches[matchBase].mv = ivec2(0);
+        if (skipMb) matches[matchBase].mv = skipMv;
         matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
+        // Wave26 chroma: never discard chroma coefficients the quantizer
+        // produced.  The legacy rdBitCost screen above (which still sets the
+        // skip tradeoff) was pricing a chroma AC block near its full syntax
+        // cost even when nearly empty, so it dropped real chroma detail --
+        // measured: 2.9 dB U/V loss for ~3% of the bits.  Coding every
+        // non-empty chroma block is distortion-monotone: with no chroma
+        // coefficient the mode stays 0, so flat MBs cost nothing extra.
+        if (!skipMb) {
+            if (acBits != 0) chromaMode = 2;
+            else if (dcBits != 0) chromaMode = 1;
+            else chromaMode = 0;
+        }
     }
     barrier();
 
@@ -789,7 +837,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         if (plane != 0 && !keepDc) coefficients[mbBase + 400u + uint(lane - 16)] = 0;
         ivec2 size = ivec2(pc.mbWidth, pc.mbHeight) << (plane == 0 ? 4 : 3);
         for (int y = 0; y < 4; ++y) {
-            ivec4 pixels = keepAc ? rows[y] : skip ? zeroMotion[y] : predicted[y];
+            ivec4 pixels = keepAc ? rows[y] : skip ? skipMotion[y] : predicted[y];
             if (!keepAc && (keepDc || (intra && plane == 0))) pixels = clamp(pixels + ((dc[lane] + 32) >> 6), 0, 255);
             uvec4 p = uvec4(pixels);
             int offset = (planeOffset(plane, size) + (origin.y + y) * size.x + origin.x) >> 2;
