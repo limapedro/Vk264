@@ -137,6 +137,61 @@ deblock mode 1), is wavefront-scheduled with dispatch barriers
 verification depth (targeted repeat-hash tests per configuration class),
 not rewrites.
 
+## x264 parity baseline (the actual Hilbert goal)
+
+Determinism is necessary but not sufficient: the end goal is **byte-exact
+output vs x264 at matched preset/params**. Measured 2026-12-16 on the
+120f fixture (720x1280@24, QP30; `harness/compare_x264_presets.py`):
+
+|preset|vk264 B|vk264 Y|vk264 sha|x264 B|x264 Y|x264 sha|byte-exact|
+|---|---|---|---|---|---|---|---|
+|fast|726,336|43.09|b7e823485dec|369,033|44.57|3ebfd86a460a|no|
+|medium|646,836|41.97|80fb4b1a950f|362,260|44.50|30235c7c926c|no|
+|slow|648,336|41.97|d1fa8e837229|352,416|44.44|88d2163129cc|no|
+|veryslow|650,308|41.92|31b48fd618ac|319,255|45.35|284326f99a2a|no|
+
+No preset is byte-exact; streams diverge at byte 4 (Vk264 emits AUD,
+x264 does not by default). Structural first divergences, in order:
+
+1. **AUD/SEI**: Vk264 always emits AUD; x264 emits a settings SEI instead.
+   Parity mode must match both choices (SEI text is a literal option dump).
+2. **SPS**: identical through `pic_struct_present_flag`; Vk264 then ends
+   the SPS (`bitstream_restriction_flag=0`), x264 writes restriction VUI
+   (`motion_vectors_over_pic_boundaries=1`, denoms 0, log2 mv lengths 11).
+3. **PPS**: `weighted_pred_flag` (vk 0 vs x264 slow 1 — also adds a
+   pred_weight_table to P slice headers), `transform_8x8_mode_flag` +
+   `pic_scaling_matrix_present_flag` + `second_chroma_qp_index_offset=-2`
+   (x264 writes all three; Vk264 writes none).
+4. **Slice headers**: IDR `slice_qp_delta` vk 0 vs x264 −3 (x264 ip_ratio
+   1.40 applied to IDR QP at QP30 ⇒ QP27); Vk264 CABAC uses paired-row
+   slices (40/frame) vs x264 single slice.
+5. **Decisions**: frame0 MB types agree on only 52.9% (x264 slow codes
+   47% I4x4, Vk264 100% I16). P-frame decisions diverge further (x264 RD
+   mode decisions, partitions, trellis=2, weighted pred, AQ, B-frames,
+   lookahead/mbtree — Vk264 preset mapping currently mirrors only
+   refs/radius/candidates; see presets.hpp comment).
+
+Constrained attempt (x264 `--preset slow --bframes 0 --aq-mode 0
+--scenecut 0 --keyint 120 --level 4.2` vs Vk264 `--preset slow --gop 120`):
+438,983 B vs 648,336 B — still nowhere near byte-exact. Remaining deltas
+above (weighted_pred still on in that run; needs `--weightp 0`; 8x8dct
+PPS fields; AUD/SEI; slice structure; IDR QP offset) are header-level and
+fixable mechanically. Decision-level parity is the long pole:
+
+- **P0 headers**: SPS restriction VUI, PPS field completeness under a
+  parity flag, IDR qp_delta formula, AUD/SEI emission matching.
+- **P1 IDR decisions**: I4x4 search with x264's analyse.c SATD+lambda
+  scoring and neighbour prediction, trellis quant parity (byteexact
+  drivers exist), single-slice CABAC IDR option.
+- **P2 P decisions**: identical ME (dia/umh per preset + subme chain),
+  partitions, RD mode decisions (rdo.c), CABAC bit-exact entropy (mostly
+  mirrored already; cabac packet-parity tests are the gate).
+- **P3 rate control**: x264 CRF/CQP path only after P0–P2; ABR/mbtree
+  parity is a separate project.
+
+Until P2, any "byte-exact" claim would be false; the table above is the
+baseline to beat, preset by preset.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours
