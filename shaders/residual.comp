@@ -39,6 +39,8 @@ shared int i16Top[16], i16Left[16];
 shared int i16TopLeft; // above-left sample, used by the Plane gradient at i=7
 shared int i16Dc, i16Start, i16SlopeX, i16SlopeY;
 shared int modeCost[4][16];
+shared int sadModeCost[4][16]; // parity SAD metric (x264 mbcmp at subme<=1)
+shared int sadChromaCost[4][8];
 shared int chosenMode;
 shared int chromaLeft[2][8];
 shared ivec3 chromaPlane[2]; // x=start(i00), y=bslope, z=cslope per plane
@@ -377,11 +379,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 source[y][x] = srcPixel(0, origin + ivec2(ox + x, oy + y));
             for (int mode = 0; mode < 4; ++mode) {
                 ivec4 block[4], prediction[4];
+                int sad = 0;
                 for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
                     prediction[y][x] = predictI16(mode, ox + x, oy + y);
                     block[y][x] = source[y][x] - prediction[y][x];
+                    sad += abs(block[y][x]);
                 }
                 modeCost[mode][lane] = satd4x4(block); // x264 encoder/analyse.c:700
+                sadModeCost[mode][lane] = sad;
             }
         }
         if (lane >= 16u && lane < 24u) {
@@ -394,11 +399,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 source[y][x] = srcPixel(pl, org + ivec2(x, y));
             for (int mode = 0; mode < 4; ++mode) {
                 ivec4 block[4], prediction[4];
+                int sad = 0;
                 for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
                     prediction[y][x] = predictChroma(mode, pl - 1, bx * 4 + x, by * 4 + y);
                     block[y][x] = source[y][x] - prediction[y][x];
+                    sad += abs(block[y][x]);
                 }
                 chromaModeCost[mode][lane - 16] = satd4x4(block);
+                sadChromaCost[mode][lane - 16] = sad;
             }
         }
         barrier();
@@ -408,6 +416,30 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             // Mode enum order V,H,DC,Plane matches fix table identity.
             int lambda = lambdaQp(qp);
             int bestCost = 0x7fffffff, best = 2; // DC is always available
+            if (parityMode()) {
+                // Parity: x264 analyse.c i16x16_mode_available list order
+                // (DC variants first when only one neighbour) and SATD with
+                // a single >>1 over the full 16x16 sum (pixel_satd_16x16).
+                int plist[4];
+                int np = 0;
+                if (top && left) { plist[np++] = 0; plist[np++] = 1; plist[np++] = 2; plist[np++] = 3; }
+                else if (left) { plist[np++] = 2; plist[np++] = 1; }
+                else if (top) { plist[np++] = 2; plist[np++] = 0; }
+                else { plist[np++] = 2; }
+                for (int pi = 0; pi < np; ++pi) {
+                    int mode = plist[pi];
+                    int total = 0;
+                    if (pc.subpel == 0u) {
+                        // x264 mbcmp_init (encoder.c:1411): subme<=1 -> SAD metric.
+                        for (int i = 0; i < 16; ++i) total += sadModeCost[mode][i];
+                    } else {
+                        for (int i = 0; i < 16; ++i) total += modeCost[mode][i];
+                        total >>= 1;
+                    }
+                    int cost = total + lambda * bsSizeUe(mode);
+                    if (cost < bestCost) { bestCost = cost; best = mode; }
+                }
+            } else {
             for (int mode = 0; mode < 4; ++mode) {
                 bool available = mode == 2 || (mode == 0 && top) || (mode == 1 && left) || (mode == 3 && top && left);
                 if (!available) continue;
@@ -415,6 +447,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 for (int i = 0; i < 16; ++i) total += modeCost[mode][i] >> 1;
                 int cost = total + lambda * bsSizeUe(mode);
                 if (cost < bestCost) { bestCost = cost; best = mode; }
+            }
             }
             chosenMode = best;
             // Chroma mode pick: master encoder/analyse.c:485-492 candidate
@@ -430,7 +463,16 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (int ci = 0; ci < ncand; ++ci) {
                 int mode = cand[ci];
                 int total = 0;
-                for (int i = 0; i < 8; ++i) total += chromaModeCost[mode][i] >> 1;
+                if (parityMode() && pc.subpel == 0u) {
+                    for (int i = 0; i < 8; ++i) total += sadChromaCost[mode][i];
+                } else if (parityMode()) {
+                    int sumCb = 0, sumCr = 0;
+                    for (int i = 0; i < 4; ++i) sumCb += chromaModeCost[mode][i];
+                    for (int i = 4; i < 8; ++i) sumCr += chromaModeCost[mode][i];
+                    total = (sumCb >> 1) + (sumCr >> 1);
+                } else {
+                    for (int i = 0; i < 8; ++i) total += chromaModeCost[mode][i] >> 1;
+                }
                 int cost = total + lambda * bsSizeUe(mode);
                 if (cost < bestChromaCost) { bestChromaCost = cost; bestChroma = mode; }
             }
@@ -677,11 +719,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         // 8x8 score16<4, MB<6), :431 (chroma plane score15<7).
         int luma15 = 0;
         for (int i = 0; i < 16; ++i) luma15 += decScore15[i];
-        dropLumaAc = mbIntra && luma15 < 6;
+        dropLumaAc = mbIntra && !idr() && luma15 < 6; // x264: decimation off in I slices (common/macroblock.c:510)
         for (int p = 0; p < 2; ++p) {
             int s = 0;
             for (int i = 0; i < 4; ++i) s += decScore15[16 + p * 4 + i];
-            dropChromaAc[p] = s < 7;
+            dropChromaAc[p] = !idr() && s < 7;
         }
         int groupScore[4] = int[4](0, 0, 0, 0);
         for (int i = 0; i < 16; ++i) groupScore[residualGroup(i)] += decScore16[i];

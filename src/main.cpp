@@ -278,6 +278,7 @@ void usage() {
               << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
               << "             [--cabac 0|1] (native backend CABAC entropy; default on medium/slow/veryslow, I/P, 16x16 only)\n"
+              << "             [--parity 0|1] (x264 byte-parity stream construction: SPS/PPS headers, IDR QP offset; aq bit 22)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
 }
@@ -316,6 +317,7 @@ static int runMain(int argc, char** argv) try {
     Preset preset = defaultPreset;
     std::uint32_t bFrames = 0;
     bool cabac = false; // native-backend CABAC entropy (aq bit 20)
+    bool parityFlag = false; // x264 byte-parity stream construction (aq bit 22)
     bool cabacExplicit = false, sliceRowsExplicit = false;
     bool useVulkanPort = false;
     bool useCavlc = false;
@@ -397,7 +399,7 @@ static int runMain(int argc, char** argv) try {
             option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
             option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
             option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
-            option == "--twopass-dither" || option == "--cabac"))
+            option == "--twopass-dither" || option == "--cabac" || option == "--parity"))
             throw std::runtime_error("The Vulkan port does not support " + std::string(option));
         if (option == "--preset" || option == "--backend") continue;
         if (option == "--entropy") {
@@ -420,6 +422,7 @@ static int runMain(int argc, char** argv) try {
         else if (option == "--flat-intra") config.flatIntra = number(argv[i + 1], 0, 1, "flat intra flag");
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
         else if (option == "--cabac") { cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u; cabacExplicit = true; }
+        else if (option == "--parity") { parityFlag = number(argv[i + 1], 0, 1, "parity flag") != 0u; }
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
         else if (option == "--twopass") twoPass = number(argv[i + 1], 0, 1, "two-pass flag") != 0u;
         else if (option == "--twopass-alpha") twoPassAlpha = decimal(argv[i + 1], 0.3, 1.0, "two-pass qcomp exponent");
@@ -505,11 +508,12 @@ static int runMain(int argc, char** argv) try {
         if (bFrames) throw std::runtime_error("--cabac does not support --bframes yet");
         if (config.partitions) throw std::runtime_error("--cabac requires --partitions 0");
         if (config.sliceRows < 2) throw std::runtime_error("--cabac requires --p-slice-rows >= 2");
-        if (config.gop == 1) throw std::runtime_error("--cabac requires --gop > 1");
+        if (config.gop == 1 && !parityFlag) throw std::runtime_error("--cabac requires --gop > 1");
         config.aq |= 1u << 20; // cabacMode() in layout.glsl (AQ allowed: cabac_qp_delta implements per-MB QP)
         if (trellis) config.aq |= 1u << 21; // trellisMode(): CABAC trellis DP in residual
     }
     if (trellis && !cabac) throw std::runtime_error("--trellis requires CABAC entropy (CAVLC trellis not ported)");
+    if (parityFlag) config.aq |= 1u << 22; // parityMode() in layout.glsl
     finalizeFrameConfig(config);
     fs::path inputPath = argvPath(1, argv), outputPath = argvPath(2, argv);
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};

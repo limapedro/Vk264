@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "layout.glsl"
+#include "parallel_entropy.glsl"
+
+// Parity only: assembly copies each slot at word granularity, leaving up
+// to 3 zero padding bytes between NALs. x264 streams are byte-packed, so
+// repack the finished slots using each slot's true byte length
+// (slice_epb pass 0 stores it at meta+10). Single invocation: the pass is
+// parity-only and frame sizes here are small (tens of KB); serial order
+// keeps it trivially deterministic.
+layout(local_size_x=1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    // Slot 0 (AUD/SPS/PPS prefix, written by entropy.comp, not slice_epb)
+    // has no meta+10 byte length; its final PPS byte always carries the
+    // RBSP stop bit, so the length is one past the last nonzero byte.
+    uint slot0Bytes = 0u;
+    for (uint w = slices[0u].x; w-- > 0u && slot0Bytes == 0u;) {
+        uint word = (w < pc.slotWords) ? scratchWords[w] : 0u;
+        for (int b = 3; b >= 0; --b) {
+            uint byte = (word >> (8u * uint(b))) & 255u;
+            if (byte != 0u) { slot0Bytes = w * 4u + uint(b) + 1u; break; }
+        }
+    }
+    uint oldWords = 0u;
+    uint totalBytes = 0u;
+    for (uint slot = 0u; slot <= pc.sliceCount; ++slot) {
+        if (slices[slot].x > pc.slotWords) continue;
+        oldWords += slices[slot].x;
+        totalBytes += slot == 0u ? slot0Bytes
+                                 : scratchWords[parallelMetaBase(slot) + 10u];
+    }
+    for (uint i = 0u; i < oldWords; ++i) outputWords[4u + i] = 0u;
+    uint outPos = 0u;
+    for (uint slot = 0u; slot <= pc.sliceCount; ++slot) {
+        if (slices[slot].x > pc.slotWords) continue;
+        uint length = slot == 0u ? slot0Bytes
+                                 : scratchWords[parallelMetaBase(slot) + 10u];
+        uint base = slot * pc.slotWords;
+        for (uint b = 0u; b < length; ++b) {
+            uint byte = (scratchWords[base + (b >> 2u)] >> (8u * (b & 3u))) & 255u;
+            outputWords[4u + (outPos >> 2u)] |= byte << (8u * (outPos & 3u));
+            ++outPos;
+        }
+    }
+    outputWords[0] = totalBytes;
+}

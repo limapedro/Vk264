@@ -103,7 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -298,20 +298,20 @@ struct EncoderGpu::Impl {
         VkDeviceSize sourceSize = (VkDeviceSize(c.width) * c.height * 3 / 2 + 3) & ~VkDeviceSize(3);
         VkDeviceSize mbCount = VkDeviceSize(c.mbWidth) * c.mbHeight;
         VkDeviceSize scratchSize = VkDeviceSize(c.slotWords) * 4 * (c.sliceCount + 1);
-        bool paired = c.sliceRows >= 2 && c.partitions == 0 && c.gop > 1;
+        bool paired = c.sliceRows >= 2 && c.partitions == 0 && (c.gop > 1 || (c.aq & (1u << 22)) != 0u);
         parallelCapable = paired;
         if (paired)
             scratchSize = std::max(scratchSize, VkDeviceSize(pairedSlotWords(c)) * 4 * ((c.mbHeight + c.sliceRows - 1) / c.sliceRows + 1));
         // SHADER-ABI: IDR frames collapse to one slice; reserve enough scratch
         // words for the whole frame in that one slot (two records: AUD/SPS/PPS
         // plus the picture slice).
-        if (c.gop > 1u)
+        if (c.gop > 1u || (c.aq & (1u << 22)) != 0u)
             scratchSize = std::max(scratchSize, VkDeviceSize(idrSlotWords(c)) * 4 * 2);
         if (parallelCapable) {
             scratchSize = std::max(scratchSize, parallelBytes(c, c.slotWords, c.sliceCount));
             if (paired)
                 scratchSize = std::max(scratchSize, parallelBytes(c, pairedSlotWords(c), (c.mbHeight + c.sliceRows - 1) / c.sliceRows));
-            if (c.gop > 1u) scratchSize = std::max(scratchSize, parallelBytes(c, idrSlotWords(c), 1));
+            if (c.gop > 1u || (c.aq & (1u << 22)) != 0u) scratchSize = std::max(scratchSize, parallelBytes(c, idrSlotWords(c), 1));
         }
 #ifdef WX_RING
         auto createRing = [&](Resource r, std::vector<Buffer>& out, VkDeviceSize size,
@@ -444,6 +444,9 @@ struct EncoderGpu::Impl {
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");
+            // Parity byte-repack (shaders/repack.comp): removes inter-slot
+            // word padding so the stream matches x264 byte-for-byte.
+            if ((c.aq & (1u << 22)) != 0u) repack = makePipeline("repack");
             for (int i = 0; i < 3; ++i) {
                 auto name = "slice_epb" + std::to_string(i);
                 sliceEpb[i] = makePipeline(name.c_str());
@@ -660,11 +663,14 @@ struct EncoderGpu::Impl {
         bool intra = !isB && (bEnabled ? c.frameIndex == 0u
                                        : c.frameIndex % c.gop == 0u);
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
-        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));
+        bool parity = (c.aq & (1u << 22)) != 0u;
+        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u) || (parity && intra));
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
         // keeps intra prediction within the slice boundary (H.264 8.3.1).
-        const bool cabacSlices = (c.aq & (1u << 20)) != 0u && c.sliceRows >= 2u && c.partitions == 0u;
-        if (intra && c.gop > 1u && !cabacSlices) {
+        // Parity mode: IDR is one whole-frame slice even in CABAC mode
+        // (x264 sliced_threads=0 equivalent), regardless of GOP length.
+        const bool cabacSlices = (c.aq & (1u << 20)) != 0u && c.sliceRows >= 2u && c.partitions == 0u && !(parity && intra);
+        if (intra && (c.gop > 1u || parity) && !cabacSlices) {
             c.sliceCount = 1u;
             c.slotWords = idrSlotWords(c);
         }
@@ -743,7 +749,7 @@ struct EncoderGpu::Impl {
         // CAVLC nC context, and the motion predictor).  One workgroup per
         // slice keeps slices parallel while removing cross-workgroup races;
         // the shader emits a buffer memory barrier between consecutive MBs.
-        if (intra && c.gop > 1u && !cabacSlices) dispatchIdrWaves(c);
+        if (intra && (c.gop > 1u || parity) && !cabacSlices) dispatchIdrWaves(c);
         else dispatch(Residual, c.sliceCount);
         barrier(compute, write, compute, read | write);
         bool flatIntra = paired && c.flatIntra;
@@ -781,6 +787,11 @@ struct EncoderGpu::Impl {
         dispatch(Scan, 1);
         barrier(compute, write, compute, read | write);
         dispatch(Assemble, c.sliceCount + 1);
+        if (parity && parallelSlices && repack != VK_NULL_HANDLE) {
+            barrier(compute, write, compute, read | write);
+            dispatchPipeline(repack, 1, 1);
+            barrier(compute, write, compute, read | write);
+        }
         if (buffers[ReadRecon].mapped) {
             barrier(compute, write, transfer, VK_ACCESS_TRANSFER_READ_BIT);
             copy(Recon, ReadRecon, slot * referenceStride);
@@ -816,6 +827,12 @@ struct EncoderGpu::Impl {
         EncodedFrame result{reinterpret_cast<const char*>(output + 4), output[0], output[2] & 255u,
                             output[3] & 65535u, output[2] >> 8u, output[3] >> 16u,
                             static_cast<const char*>(buffers[ReadRecon].mapped), {}};
+        if ((c.aq & (1u << 22)) != 0u) {
+            // Parity: scan reports word-granular length; x264 streams end at
+            // the last RBSP byte. Trailing zero bytes are never RBSP content
+            // (the stop bit is set in the final byte), so trim them.
+            while (result.bytes > 0 && result.annexB[result.bytes - 1] == 0) --result.bytes;
+        }
         WX_PROF_ADD(outParse);
         WX_PROF_START(query);
         if (timestamps) {

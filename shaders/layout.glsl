@@ -92,6 +92,10 @@ const uint mbIntraMode = 32u;
 const uint mbIntraModeBits = 6u;
 
 bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) == 0u; }
+// Parity mode (aq bit 22, --parity): byte-exact x264 stream construction.
+// Header fields and IDR QP follow x264 set.c/ratecontrol.c exactly instead
+// of Vk264 defaults. Default (bit clear) streams are unchanged.
+bool parityMode() { return (pc.aq & (1u << 22u)) != 0u; }
 // SHADER: IDR pictures use one entire-frame slice (gpu.cpp sets sliceCount=1)
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:
@@ -99,14 +103,21 @@ bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) 
 // Exception: CABAC mode slices IDR pictures into paired rows (like P
 // slices) so the serial CABAC chains run in parallel; prediction/context
 // neighbours then follow the same slice boundaries as a decoder sees.
-bool idrWholeFrame() { return idr() && pc.gop > 1u && !cabacMode(); }
+bool idrWholeFrame() { return idr() && (parityMode() || (pc.gop > 1u && !cabacMode())); }
 bool separateIdrBudget() { return idr() && pc.gop > 1u; }
 int frameQp() {
     // SHADER-ABI: the offline planner pushes every frame's QP up front, so no
     // feedback between frames is needed (and the host ring may stay enabled).
     if (pc.twoPass != 0u && pc.plannedQp != 0u)
         return clamp(int(pc.plannedQp) - 1, 0, 51);
-    if (pc.targetBits == 0u) return int(pc.initialQp);
+    if (pc.targetBits == 0u) {
+        int q = int(pc.initialQp);
+        // Parity (x264 ratecontrol.c:821-824, CQP): ip_offset =
+        // 6*log2(f_ip_factor=1.4) = 2.907; IDR qp = clip(qp - ip_offset + 0.5)
+        // truncates to qp-3 for every qp >= 0 (clamped at 0).
+        if (parityMode() && idr()) q = max(q - 3, 0);
+        return q;
+    }
     int offset = separateIdrBudget() ? rc.idrQpOffset : rc.interQpOffset;
     return clamp(int(pc.initialQp) + offset, 0, 51);
 }
