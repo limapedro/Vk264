@@ -32,6 +32,12 @@ shared int decScore16[24];
 shared uint dropLumaGroups; // inter: 8x8 groups failing decimation (<4 / MB<6)
 shared bool dropLumaAc;     // intra: I16 AC decimated (MB score15 < 6)
 shared bool dropChromaAc[2];
+shared int intraBestCost;   // x264 i_satd_i16x16 (parity P intra compare)
+shared bool parityProbeSkip; // x264_macroblock_probe_pskip result (parity P)
+shared int probeCoef[384];  // quantized coeffs at pskip MV, per lane block
+shared int probeDc[24];     // pre-quant DCT DC per lane block
+shared int probeSsd[8];     // chroma SSD per lane block at pskip MV
+shared int parityDcAny[2];  // post-optimize chroma DC presence per plane
 
 // SHADER: source-aligned I16x16 prediction (x264 common/predict.c:67-159,
 // mirrored by x264-vulkan/vulkan/predict_intra_math.glsl:9-52).
@@ -182,6 +188,29 @@ int decimateScore(uint blockBase, bool skipDc) {
         score += decimateTable4[run];
     }
     return score;
+}
+
+// Same decimation walk over probeCoef (shared) instead of coefficients[].
+int decimateScoreShared(int base, bool skipDc) {
+    int offset = skipDc ? 1 : 0;
+    int maxv = skipDc ? 15 : 16;
+    int idx = maxv - 1;
+    while (idx >= 0 && probeCoef[base + coeffScan4[offset + idx]] == 0) idx--;
+    int score = 0;
+    while (idx >= 0) {
+        if (abs(probeCoef[base + coeffScan4[offset + idx]]) > 1) return 9;
+        idx--;
+        int run = 0;
+        while (idx >= 0 && probeCoef[base + coeffScan4[offset + idx]] == 0) { idx--; run++; }
+        score += decimateTable4[run];
+    }
+    return score;
+}
+
+// Parity P: neighbour final type is P_SKIP (marker bit 31 set by the skip
+// decision below; intra is matches mode bit mbIntraMode).
+bool parityIsSkipMb(uint nmb) {
+    return (matches[nmb * MATCH_STRIDE].mode & 0x80000000u) != 0u;
 }
 
 // SHADER: V/H/DC/Plane sample for a 16x16 luma block.  x264
@@ -426,8 +455,31 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 else if (left) { plist[np++] = 2; plist[np++] = 1; }
                 else if (top) { plist[np++] = 2; plist[np++] = 0; }
                 else { plist[np++] = 2; }
+                // master: analyse.c:445-459,696,709 fast-intra plane gating
+                // (P slices): Plane is evaluated only if the best of
+                // V/H/DC beats the inter cost (thresh = i_cost at subme 0).
+                bool fastIntra = false;
+                if (!idr() && mb > 4u) {
+                    bool topRight = top && (mb % pc.mbWidth + 1u < pc.mbWidth);
+                    bool anyIntra = (left && isIntraMb(mb - 1u)) ||
+                                    (top && isIntraMb(mb - pc.mbWidth)) ||
+                                    (left && top && isIntraMb(mb - pc.mbWidth - 1u)) ||
+                                    (topRight && isIntraMb(mb - pc.mbWidth + 1u));
+                    bool prevP = pc.frameIndex >= 1u && (pc.frameIndex % pc.gop != 1u);
+                    bool refIntra = !prevP || (matches[10u * pc.mbWidth * pc.mbHeight + mb].mode & 1u) != 0u;
+                    if (!anyIntra && !refIntra) {
+                        uint cnt = 0;
+                        uint my = mb / pc.mbWidth, mx = mb % pc.mbWidth;
+                        for (uint n = 0u; n < mb; ++n) {
+                            if (!isIntraMb(n)) continue;
+                            if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < 2u * my + mx) ++cnt;
+                        }
+                        fastIntra = !(mb < 3u * cnt);
+                    }
+                }
                 for (int pi = 0; pi < np; ++pi) {
                     int mode = plist[pi];
+                    if (fastIntra && mode == 3) continue;
                     int total = 0;
                     if (pc.subpel == 0u) {
                         // x264 mbcmp_init (encoder.c:1411): subme<=1 -> SAD metric.
@@ -438,6 +490,17 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     }
                     int cost = total + lambda * bsSizeUe(mode);
                     if (cost < bestCost) { bestCost = cost; best = mode; }
+                }
+                if (fastIntra && np == 4 && bestCost <= int(matches[matchBase].cost)) {
+                    int total = 0;
+                    if (pc.subpel == 0u) {
+                        for (int i = 0; i < 16; ++i) total += sadModeCost[3][i];
+                    } else {
+                        for (int i = 0; i < 16; ++i) total += modeCost[3][i];
+                        total >>= 1;
+                    }
+                    int cost = total + lambda * bsSizeUe(3);
+                    if (cost < bestCost) { bestCost = cost; best = 3; }
                 }
             } else {
             for (int mode = 0; mode < 4; ++mode) {
@@ -450,6 +513,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             }
             }
             chosenMode = best;
+            intraBestCost = bestCost;
             // Chroma mode pick: master encoder/analyse.c:485-492 candidate
             // lists + :629-636 SATD(U+V) + lambda*bs_size_ue(fix[mode]),
             // strict '<' in list order. Enum DC=0,H=1,V=2,P=3.
@@ -491,6 +555,80 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // + lambda*bits form (the same tradeoff x264's non-RD intra search uses),
     // and switch the macroblock to intra when it wins.
     bool mbIntra = intra;
+    // Parity P: x264 fast P_SKIP probe (encoder/analyse.c:3009-3013 +
+    // macroblock.c macroblock_probe_skip): when any neighbour is P_Skip,
+    // quantize the pskip-MV residual; skip iff luma decimate sums < 6 and
+    // chroma passes its SSD/DC/AC gates. Runs before the intra escape.
+    if (!intra && !idr() && !bFrame() && pairedRows()) {
+        parityProbeSkip = false;
+        if (parityMode() && pc.subpel == 0u) {
+            if (lane < 24) {
+                int plane = lane < 16 ? 0 : 1 + (lane - 16) / 4;
+                int block = plane == 0 ? lane : (lane - 16) & 3;
+                int wide = plane == 0 ? 4 : 2;
+                ivec2 origin = mbOrigin(mb, plane) + ivec2(block % wide, block / wide) * 4;
+                int blockQp = plane == 0 ? qp : cqp;
+                ivec4 prows[4];
+                int ssd = 0;
+                for (int y = 0; y < 4; ++y) {
+                    ivec4 residual;
+                    for (int x = 0; x < 4; ++x) {
+                        ivec2 xy = origin + ivec2(x, y);
+                        int src = srcPixel(plane, xy);
+                        int pred = prediction(plane, xy, skipMv, pc.previousWords);
+                        residual[x] = src - pred;
+                        ssd += residual[x] * residual[x];
+                    }
+                    prows[y] = forward4(residual);
+                }
+                for (int x = 0; x < 4; ++x) {
+                    ivec4 v = forward4(ivec4(prows[0][x], prows[1][x], prows[2][x], prows[3][x]));
+                    for (int y = 0; y < 4; ++y) prows[y][x] = v[y];
+                }
+                probeDc[lane] = prows[0][0];
+                if (plane != 0) probeSsd[lane - 16] = ssd;
+                for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                    int k = 4 * y + x;
+                    probeCoef[lane * 16 + k] = quantize(prows[y][x], blockQp, k, 0, false);
+                }
+            }
+            barrier();
+            if (lane == 0u) {
+                bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
+                bool gate = (haveLeft && parityIsSkipMb(mb - 1u)) ||
+                            (haveTop && parityIsSkipMb(mb - pc.mbWidth)) ||
+                            (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
+                            (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
+                bool pass = gate;
+                if (pass) {
+                    int s = 0;
+                    for (int i = 0; i < 16; ++i) s += decimateScoreShared(i * 16, false);
+                    if (s >= 6) pass = false;
+                }
+                if (pass) {
+                    int thresh = (lambda2Qp(cqp) + 32) >> 6;
+                    for (int p = 0; p < 2 && pass; ++p) {
+                        int ssd = 0;
+                        for (int i = 0; i < 4; ++i) ssd += probeSsd[p * 4 + i];
+                        if (ssd < thresh) continue;
+                        ivec4 hv = hadamard2x2(ivec4(probeDc[16 + p * 4], probeDc[16 + p * 4 + 1],
+                                                     probeDc[16 + p * 4 + 2], probeDc[16 + p * 4 + 3]));
+                        bool any = quantize(hv.x, cqp, 0, 1, false) != 0 ||
+                                   quantize(hv.y, cqp, 0, 1, false) != 0 ||
+                                   quantize(hv.z, cqp, 0, 1, false) != 0 ||
+                                   quantize(hv.w, cqp, 0, 1, false) != 0;
+                        if (any) { pass = false; break; }
+                        if (ssd < thresh * 4) continue;
+                        int s2 = 0;
+                        for (int i = 0; i < 4; ++i) s2 += decimateScoreShared((16 + p * 4 + i) * 16, true);
+                        if (s2 >= 7) pass = false;
+                    }
+                }
+                parityProbeSkip = pass;
+            }
+            barrier();
+        }
+    }
     if (!intra && !idr() && !bFrame() && pairedRows()) {
         if (lane < 24) {
             int pl = lane < 16 ? 0 : 1 + (lane - 16) / 4;
@@ -530,6 +668,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (ref != 0u) interBits += bsSizeUe(int(ref));
             int intraBits = 8 + bsSizeUe(chosenMode) + bsSizeUe(chosenChromaMode);
             useIntraMb = intraSum + rdBitCost(qp, intraBits) < interSum + rdBitCost(qp, interBits);
+            if (parityMode()) {
+                // master: analyse.c:3221 COPY2_IF_LT(i_cost, i_satd_i16x16):
+                // intra16 wins iff its SATD-mode cost beats the dia ME cost.
+                useIntraMb = intraBestCost < int(matches[matchBase].cost);
+            }
+            if (parityMode() && parityProbeSkip) useIntraMb = false; // probe precedes intra (analyse.c:3013)
             if (useIntraMb) {
                 matches[matchBase].mode = intraModeBits(uint(chosenMode)) | (uint(chosenChromaMode) << 10u);
                 matches[matchBase].mv = ivec2(0);
@@ -723,7 +867,9 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         for (int p = 0; p < 2; ++p) {
             int s = 0;
             for (int i = 0; i < 4; ++i) s += decScore15[16 + p * 4 + i];
-            dropChromaAc[p] = !idr() && s < 7;
+            // master: macroblock.c:262 b_decimate = b_inter && b_dct_decimate —
+            // chroma AC decimation never applies to intra MBs (any slice).
+            dropChromaAc[p] = !mbIntra && !idr() && s < 7;
         }
         int groupScore[4] = int[4](0, 0, 0, 0);
         for (int i = 0; i < 16; ++i) groupScore[residualGroup(i)] += decScore16[i];
@@ -814,6 +960,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             codedGroups |= uint(keep) << group;
             interCost += keep ? coded : predicted;
         }
+        if (parityMode()) codedGroups = 0xFu & ~dropLumaGroups; // x264 ultrafast: no RD group dropping; macroblock.c:900-911 decimation applies
         int dcBits = chromaDcBits[0] + chromaDcBits[1];
         int acBits = residualBits[4];
         int dcDistortion = 0;
@@ -868,9 +1015,21 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             skipPredDistortion += skipPredDelta[i] * weight;
         }
         int skipCost = skipPredDistortion + rdBitCost(qp, 1);
-        skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
+        if (parityMode()) {
+            // Encode-time conversion deferred until after chroma DC
+            // optimization (see below); only the fast probe skips here.
+            skipMb = parityProbeSkip;
+        } else {
+            skipMb = !bFrame() && qp > 0 && skipCost <= interCost;
+        }
         if (skipMb) matches[matchBase].mv = skipMv;
-        matches[matchBase].mode = skipMb ? 0u : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
+        if (parityMode() && parityProbeSkip) {
+            // master: analyse.c:3026-3027 skip_analysis zeroes mvr for
+            // probe-skipped MBs (ME candidates of later MBs read mvr).
+            matches[motionSeedIndex(mb)] = MotionMatch(ivec2(0), 0u, 0u);
+        }
+        matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
+                                         : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
         // Wave26 chroma: never discard chroma coefficients the quantizer
         // produced.  The legacy rdBitCost screen above (which still sets the
         // skip tradeoff) was pricing a chroma AC block near its full syntax
@@ -882,6 +1041,20 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (acBits != 0) chromaMode = 2;
             else if (dcBits != 0) chromaMode = 1;
             else chromaMode = 0;
+        }
+        if (parityMode() && !skipMb) {
+            // master: macroblock.c:431-466 per-plane chroma decimation
+            // (score15 < 7 drops that plane's AC; joint cbp_chroma = 2 iff
+            // any plane keeps AC).
+            bool acKeep = false;
+            for (int p = 0; p < 2; ++p) {
+                if (dropChromaAc[p]) continue;
+                for (int i = 0; i < 4; ++i)
+                    if (coefficients[mbBase + 408u + uint(16 + p * 4 + i)] != 0) acKeep = true;
+            }
+            bool dcAnyPre = false;
+            for (int i = 0; i < 8; ++i) if (coefficients[mbBase + 400u + uint(i)] != 0) dcAnyPre = true;
+            chromaMode = acKeep ? 2 : (dcAnyPre ? 1 : 0);
         }
     }
     barrier();
@@ -895,7 +1068,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // so swap y/z only around the optimisation.
     if (lane == 16 || lane == 20) {
         int pl = lane == 16 ? 1 : 2;
-        bool dcOnly = mbIntra ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
+        bool dcOnly = (parityMode() || mbIntra) ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
         if (dcOnly) {
             int off = lane - 16;
             int lv[4];
@@ -935,14 +1108,51 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     barrier();
 
+    if (lane == 0 && parityMode()) {
+        // Mirror slot also carries the final intra flag (bit 0) for the next
+        // frame's fast-intra refIntra test (analyse.c:452).
+        matches[motionSeedIndex(mb)].mode = mbIntra ? 1u : 0u;
+    }
+    if (!mbIntra && lane == 0) {
+        // Parity: record post-optimize DC presence and apply the encode-time
+        // P_L0 -> P_SKIP conversion (macroblock.c:956-964) on the effective
+        // (post-decimation, post-DC-optimize) CBP.
+        for (int p = 0; p < 2; ++p) {
+            int any = 0;
+            for (int i = 0; i < 4; ++i) any |= int(coefficients[mbBase + 400u + uint(p * 4 + i)] != 0);
+            parityDcAny[p] = any;
+        }
+        if (parityMode() && !parityProbeSkip) {
+            bool zero = true;
+            for (int i = 0; i < 16; ++i) {
+                int cnt = coefficients[mbBase + 408u + uint(i)];
+                if (cnt != 0 && ((dropLumaGroups >> residualGroup(i)) & 1u) == 0u) zero = false;
+            }
+            for (int p = 0; p < 2; ++p) {
+                if (parityDcAny[p] != 0) zero = false;
+                if (chromaMode == 2 && !dropChromaAc[p])
+                    for (int i = 0; i < 4; ++i)
+                        if (coefficients[mbBase + 408u + uint(16 + p * 4 + i)] != 0) zero = false;
+            }
+            if (zero && referenceIndex(mb) == 0u && all(equal(matches[matchBase].mv, skipMv))) {
+                skipMb = true;
+                matches[matchBase].mv = skipMv;
+                matches[matchBase].mode = 0x80000000u;
+            }
+        }
+    }
+    barrier();
+
     if (lane < 24) {
         bool skip = !mbIntra && skipMb;
         bool keepAc;
         if (mbIntra) keepAc = plane == 0 ? !dropLumaAc : !dropChromaAc[plane - 1];
         else keepAc = !skip && (plane == 0
             ? (codedGroups & (1u << residualGroup(lane))) != 0u
-            : chromaMode == 2);
-        bool keepDc = plane != 0 && (keepAc || (mbIntra ? true : (!skip && chromaMode == 1)));
+            : chromaMode == 2 && !(parityMode() && dropChromaAc[plane - 1]));
+        bool keepDc = plane != 0 && (keepAc || (parityMode() && !mbIntra
+            ? (!skip && parityDcAny[plane - 1] != 0)
+            : (mbIntra ? true : (!skip && chromaMode == 1))));
         if (!keepAc) {
             coefficients[mbBase + 408u + uint(lane)] = 0;
             for (int k = 0; k < 16; ++k) coefficients[mbBase + uint(lane * 16 + k)] = 0;
@@ -980,6 +1190,14 @@ void main() {
         uint x = (wave >= pc.mbHeight ? wave - pc.mbHeight + 1u : 0u) + index;
         uint y = wave - x;
         processMb(y * pc.mbWidth + x, true, x != 0u, qp);
+    } else if (parityMode() && !idr() && !bFrame()) {
+        // Parity P: host interleaves Motion/Residual diagonal waves so
+        // neighbour final MVs/types are visible (x264 raster-causal order).
+        uint wave = residualWave();
+        uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
+        uint y = yMin + index;
+        uint x = wave - 2u * y;
+        processMb(y * pc.mbWidth + x, false, x != 0u, qp);
     } else {
         // One workgroup owns a complete slice and walks it in raster order.
         // Slices are independent (prediction and entropy contexts never cross

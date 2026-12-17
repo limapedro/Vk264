@@ -192,6 +192,29 @@ fixable mechanically. Decision-level parity is the long pole:
 Until P2, any "byte-exact" claim would be false; the table above is the
 baseline to beat, preset by preset.
 
+### Parity results (2026-12-17, `--parity 1`, SEI-stripped)
+
+Target: x264 `--preset ultrafast` (+`--cabac` variant) QP30/QP38,
+720x1280@24, vs Vk264 `--preset fast --ref 1 --deblock 0 --subpel 0
+--parity 1 [--cabac 1]`. Ported decision-exactly: dia ME (SAD +
+costMv epilogue), probe_pskip + encode-time skip conversion, per-plane
+chroma decimation (inter only), luma group decimation, fast-intra plane
+gating, temporal candidates, single-slice P, flat-intra disabled.
+
+|case|bytes|equal|SHA-256 (prefix)|
+|---|---|---|---|
+|IDR 1f CAVLC|29,974|yes|1375d81d67ed|
+|IDR 1f CABAC|25,656|yes|7884e5678a93|
+|all-intra 120f CAVLC|3,579,986|yes|9393e7411197|
+|IDR+119P 120f CAVLC|704,945|yes|528469aa2e79|
+|IDR+119P 120f CABAC|623,502|yes|ea5a22c82213|
+|8f QP38 CAVLC|25,264|yes|031c65f55a34|
+
+Recon == independent FFmpeg decode of the x264 stream in all cases.
+Remaining gaps: SEI emission parity, matched presets above ultrafast
+(I4x4/I8x8/RD/subme>0/trellis/B-frames/weighted pred/AQ/ABR), and
+`ctest` packet-parity harness tests.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours

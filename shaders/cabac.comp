@@ -128,6 +128,12 @@ void main() {
     uint rawBase = parallelRawBase(slot);
     uint headerBits = scratchWords[meta + 2u];
     uint byteStart = (headerBits + 7u) / 8u; // alignment padding bits remain zero (buffer is zero-filled)
+    if (parityMode()) {
+        // Parity: x264 pads CABAC alignment with one bits
+        // (cabac_byte_alignment). IDR at matched params is already aligned.
+        for (uint b = headerBits; b < byteStart * 8u; ++b)
+            scratchWords[rawBase + (b >> 5u)] |= 1u << (31u - (b & 31u));
+    }
     cabacInitContexts(idr() ? 1 : 0, frameQp(), 0);
     cabacInit();
 
