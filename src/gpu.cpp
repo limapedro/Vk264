@@ -103,7 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -359,7 +359,7 @@ struct EncoderGpu::Impl {
         // Keep it host-visible so it can be cleared deterministically.
         createBuffer(Rate, 9 * sizeof(std::int32_t), storage, hostMemory);
         // B side channel: 16 config words, host-written per picture.
-        createBuffer(BAux, 16 * sizeof(std::uint32_t), storage | transferDst, deviceMemory);
+        createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
         createBuffer(Vectors, mbCount * 11 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
@@ -447,6 +447,7 @@ struct EncoderGpu::Impl {
             // Parity byte-repack (shaders/repack.comp): removes inter-slot
             // word padding so the stream matches x264 byte-for-byte.
             if ((c.aq & (1u << 22)) != 0u) repack = makePipeline("repack");
+            if ((c.aq & (1u << 22)) != 0u) parityCounts = makePipeline("parity_counts");
             for (int i = 0; i < 3; ++i) {
                 auto name = "slice_epb" + std::to_string(i);
                 sliceEpb[i] = makePipeline(name.c_str());
@@ -648,10 +649,15 @@ struct EncoderGpu::Impl {
     // in waves w-1/w-2/w-3 and topright (x+1,y-1) in wave w-1, so every
     // neighbour is final before the MB runs (plain x+y diagonals would
     // put topright in the same wave).
-    void dispatchParityPWaves(const FrameConfig& c) {
+    void dispatchParityPWaves(const FrameConfig& c, bool secondPass) {
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
+        if (secondPass) {
+            // Re-push the full config (aq bit 23 set by the caller: use the
+            // exact raster intra prefix counts from parity_counts).
+            vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
+        }
         std::uint32_t waves = c.mbWidth + 2u * (c.mbHeight - 1u);
         for (std::uint32_t wave = 0u; wave < waves; ++wave) {
             std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
@@ -770,7 +776,22 @@ struct EncoderGpu::Impl {
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;
-        if (parityP) dispatchParityPWaves(c);
+        if (parityP) {
+            dispatchParityPWaves(c, false);
+            // Exact raster intra-prefix counts for the fast-intra gate need
+            // final types of raster-previous MBs, some in later waves: run
+            // the counts kernel after pass 1 and re-run the waves with the
+            // exact counts (aq bit 23). Two extra passes settle the count
+            // fixed point on all fixtures tested (pass types converge).
+            for (int pass = 0; pass < 2 && parityCounts != VK_NULL_HANDLE; ++pass) {
+                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
+                vkCmdDispatch(commands, 1, 1, 1);
+                barrier(compute, write, compute, read | write);
+                FrameConfig c2 = c;
+                c2.aq |= (1u << 23);
+                dispatchParityPWaves(c2, true);
+            }
+        }
         else {
         dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 9 : 1);
         barrier(compute, write, compute, read | write);

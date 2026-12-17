@@ -468,11 +468,16 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     bool prevP = pc.frameIndex >= 1u && (pc.frameIndex % pc.gop != 1u);
                     bool refIntra = !prevP || (matches[10u * pc.mbWidth * pc.mbHeight + mb].mode & 1u) != 0u;
                     if (!anyIntra && !refIntra) {
-                        uint cnt = 0;
-                        uint my = mb / pc.mbWidth, mx = mb % pc.mbWidth;
-                        for (uint n = 0u; n < mb; ++n) {
-                            if (!isIntraMb(n)) continue;
-                            if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < 2u * my + mx) ++cnt;
+                        uint cnt;
+                        if ((pc.aq & (1u << 23)) != 0u) {
+                            cnt = bWords[16u + mb];
+                        } else {
+                            cnt = 0u;
+                            uint my = mb / pc.mbWidth, mx = mb % pc.mbWidth;
+                            for (uint n = 0u; n < mb; ++n) {
+                                if (!isIntraMb(n)) continue;
+                                if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < 2u * my + mx) ++cnt;
+                            }
                         }
                         fastIntra = !(mb < 3u * cnt);
                     }
@@ -1068,7 +1073,19 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // so swap y/z only around the optimisation.
     if (lane == 16 || lane == 20) {
         int pl = lane == 16 ? 1 : 2;
-        bool dcOnly = (parityMode() || mbIntra) ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
+        bool dcOnly;
+        if (parityMode()) {
+            // master: macroblock.c:431 — decimate branch (drop AC + optimize
+            // DC) runs when score<7 (inter) OR the plane has no AC coeffs
+            // (any MB type, incl. intra where decimation is disabled).
+            bool acEmpty = coefficients[mbBase + 408u + uint(16 + (pl - 1) * 4 + 0)] == 0 &&
+                           coefficients[mbBase + 408u + uint(16 + (pl - 1) * 4 + 1)] == 0 &&
+                           coefficients[mbBase + 408u + uint(16 + (pl - 1) * 4 + 2)] == 0 &&
+                           coefficients[mbBase + 408u + uint(16 + (pl - 1) * 4 + 3)] == 0;
+            dcOnly = dropChromaAc[pl - 1] || acEmpty;
+        } else {
+            dcOnly = mbIntra ? dropChromaAc[pl - 1] : (chromaMode == 1 && !skipMb);
+        }
         if (dcOnly) {
             int off = lane - 16;
             int lv[4];

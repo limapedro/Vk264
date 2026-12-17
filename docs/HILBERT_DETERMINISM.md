@@ -209,6 +209,8 @@ gating, temporal candidates, single-slice P, flat-intra disabled.
 |IDR+119P 120f CAVLC|704,945|yes|528469aa2e79|
 |IDR+119P 120f CABAC|623,502|yes|ea5a22c82213|
 |8f QP38 CAVLC|25,264|yes|031c65f55a34|
+|8f QP22 CAVLC|150,443|yes|f99bdd18bb69|
+|8f QP22 CABAC|134,080|yes|99fdc13770b8|
 
 Recon == independent FFmpeg decode of the x264 stream in all cases.
 Remaining gaps: SEI emission parity, matched presets above ultrafast
