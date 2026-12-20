@@ -217,6 +217,34 @@ Remaining gaps: SEI emission parity, matched presets above ultrafast
 (I4x4/I8x8/RD/subme>0/trellis/B-frames/weighted pred/AQ/ABR), and
 `ctest` packet-parity harness tests.
 
+### Superfast parity (2026-12-20, `--parity 1 --intra46 1 --psubme 1`, SEI-stripped)
+
+Target A: x264 `--preset superfast --no-8x8dct --no-deblock --aq-mode 0
+--scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud
+--qp 30 --fps 24` (+`--cabac` variant) vs Vk264 `--preset fast --ref 1
+--deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 1 [--cabac 1]`.
+Ported decision-exactly: sequential I4x4 analysis (scan-order scoring/coding
+into reconstruction, x3/cat shortcuts, early termination incl. i8-scaled
+thresh when transform8 is on), i16-residue fdec prefill (Plane on IDR,
+DC otherwise), topright splat emulation for not-yet-coded blocks, skewed
+`w=2y+x` IDR waves (topright causality), subme=1 `refine_subpel` (hpel
+diamond + simplified qpel step, direct 6-tap subpel SAD), pre-refine MVs in
+the `mvr[]` neighbour-candidate mirror, fast-intra i16-return gate, CABAC
+I4x4 (pred-mode ctx 68/69, cbp, cat-2 cbf ctx base 93, empty-I4 qpd gate,
+intra16 ctx counts non-I4 neighbours only).
+
+|case|bytes|equal|SHA-256 (prefix)|
+|---|---|---|---|
+|IDR 1f CAVLC|22,375|yes|b14a1b9565a8|
+|IDR+119P 120f CAVLC|495,102|yes|c387a1560fb8|
+|IDR 1f CABAC|19,789|yes|254c3f05257f|
+|IDR+119P 120f CABAC|448,487|yes|ac2ba6d73be0|
+
+Recon == x264 decode, decode-clean, repeated encodes byte-identical.
+Remaining gaps: presets above superfast (veryfast subme=2 next), I8x8
+signalling with transform8 on, RD (`i_mbrd>0`), trellis, B-frames,
+weighted pred, AQ/ABR, SEI emission parity.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours

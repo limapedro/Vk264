@@ -57,6 +57,9 @@ layout(std430, binding=14) buffer BAux { uint bWords[]; };
 bool bEnabled() { return (pc.aq & (1u << 19u)) != 0u; }
 // bit 20: native CABAC entropy (vs CAVLC). Set by the host CLI (--cabac 1).
 bool cabacMode() { return (pc.aq & (1u << 20u)) != 0u; }
+bool transform8Mode() { return (pc.aq & (1u << 24u)) != 0u; } // x264 b_transform_8x8 (never set yet)
+bool intra46Mode() { return (pc.aq & (1u << 25u)) != 0u; } // parity: x264 analyse I4x4/I8x8 flags set
+uint paritySubme() { return (pc.aq >> 26u) & 15u; } // parity: x264 i_subpel_refine
 bool trellisMode() { return (pc.aq & (1u << 21u)) != 0u; }
 bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
 uint bList0() { return bWords[1]; }
@@ -90,6 +93,16 @@ const uint mbIntraMode = 32u;
 // intra prediction syntax value (V=0, H=1, DC=2, Plane=3).  x264 uses the
 // same numbering (common/predict.h:53-60, common/tables.c x264_mb_pred_mode16x16_fix).
 const uint mbIntraModeBits = 6u;
+// Parity I4x4: matches mode bit 14 marks an I_4x4 MB; the 16 block pred
+// modes (syntax values, scan8 order) are packed 4 bits each into the
+// partition-1 match slot mv (x = modes 0..7, y = modes 8..15).
+const uint mbI4x4Flag = 1u << 14;
+bool isI4x4Mb(uint mb) { return (matches[MATCH_STRIDE * mb].mode & mbI4x4Flag) != 0u; }
+int i4x4Mode(uint mb, int sidx) {
+    ivec2 p = matches[MATCH_STRIDE * mb + 1u].mv;
+    uint w = sidx < 8 ? uint(p.x) : uint(p.y);
+    return int((w >> (4 * (sidx & 7))) & 15u);
+}
 
 bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) == 0u; }
 // Parity mode (aq bit 22, --parity): byte-exact x264 stream construction.

@@ -318,6 +318,8 @@ static int runMain(int argc, char** argv) try {
     std::uint32_t bFrames = 0;
     bool cabac = false; // native-backend CABAC entropy (aq bit 20)
     bool parityFlag = false; // x264 byte-parity stream construction (aq bit 22)
+    bool intra46Flag = false; // parity I4x4/I8x8 intra analysis enabled (aq bit 25)
+    std::uint32_t paritySubme = 0; // parity x264 i_subpel_refine (aq bits 26-29)
     bool cabacExplicit = false, sliceRowsExplicit = false;
     bool useVulkanPort = false;
     bool useCavlc = false;
@@ -399,7 +401,8 @@ static int runMain(int argc, char** argv) try {
             option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
             option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
             option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
-            option == "--twopass-dither" || option == "--cabac" || option == "--parity"))
+            option == "--twopass-dither" || option == "--cabac" || option == "--parity" || option == "--intra46" ||
+            option == "--psubme"))
             throw std::runtime_error("The Vulkan port does not support " + std::string(option));
         if (option == "--preset" || option == "--backend") continue;
         if (option == "--entropy") {
@@ -423,6 +426,8 @@ static int runMain(int argc, char** argv) try {
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
         else if (option == "--cabac") { cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u; cabacExplicit = true; }
         else if (option == "--parity") { parityFlag = number(argv[i + 1], 0, 1, "parity flag") != 0u; }
+        else if (option == "--intra46") { intra46Flag = number(argv[i + 1], 0, 1, "parity I4x4/I8x8 flag") != 0u; }
+        else if (option == "--psubme") { paritySubme = number(argv[i + 1], 0, 15, "parity subme") & 15u; }
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
         else if (option == "--twopass") twoPass = number(argv[i + 1], 0, 1, "two-pass flag") != 0u;
         else if (option == "--twopass-alpha") twoPassAlpha = decimal(argv[i + 1], 0.3, 1.0, "two-pass qcomp exponent");
@@ -514,6 +519,8 @@ static int runMain(int argc, char** argv) try {
     }
     if (trellis && !cabac) throw std::runtime_error("--trellis requires CABAC entropy (CAVLC trellis not ported)");
     if (parityFlag) config.aq |= 1u << 22; // parityMode() in layout.glsl
+    if (intra46Flag) config.aq |= 1u << 25; // intra46Mode() in layout.glsl
+    config.aq |= paritySubme << 26; // paritySubme() in layout.glsl
     finalizeFrameConfig(config);
     fs::path inputPath = argvPath(1, argv), outputPath = argvPath(2, argv);
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};

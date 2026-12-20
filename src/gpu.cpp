@@ -622,21 +622,21 @@ struct EncoderGpu::Impl {
 
     // SHADER-ABI: a whole-frame IDR slice keeps intra prediction legal, but
     // one workgroup would serially walk 8160 MBs at 1080p (~60 ms).  Diagonal
-    // waves (x+y=wave) are independent because every MB depends only on the
-    // MBs to its left and above, which the previous wave completed.  Barriers
+    // waves (w=2y+x) are independent because every MB depends on its left,
+    // above, topleft and topright neighbours, all in earlier waves.  Barriers
     // between waves reproduce raster-order reconstruction byte for byte.
     void dispatchIdrWaves(const FrameConfig& c) {
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
-        std::uint32_t waves = c.mbWidth + c.mbHeight - 1u;
+        std::uint32_t waves = c.mbWidth + 2u * (c.mbHeight - 1u);
         for (std::uint32_t wave = 0u; wave < waves; ++wave) {
-            std::uint32_t first = wave >= c.mbHeight ? wave - c.mbHeight + 1u : 0u;
-            std::uint32_t last = std::min(c.mbWidth - 1u, wave);
+            std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
+            std::uint32_t yMax = std::min(c.mbHeight - 1u, wave / 2u);
             vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
-            vkCmdDispatch(commands, last - first + 1u, 1, 1);
+            vkCmdDispatch(commands, yMax - yMin + 1u, 1, 1);
             if (wave + 1u < waves) barrier(compute, write, compute, read | write);
         }
         if (timestamps) vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, Residual + 1);
@@ -772,7 +772,7 @@ struct EncoderGpu::Impl {
         auto mbCount = c.mbWidth * c.mbHeight;
         bool pyramid = !intra && !isB && c.motionRadius >= 4;
         dispatch(Pyramid, pyramid ? (c.mbWidth + 3) / 4 : 0, (c.mbHeight + 1) / 2);
-        bool filter = !intra && !isB && c.subpel && c.motionRadius;
+        bool filter = !intra && !isB && ((c.subpel && c.motionRadius) || (parity && ((c.aq >> 26) & 15u) >= 1u));
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;

@@ -118,6 +118,7 @@ class SliceParser:
         self.dc_nnz = [0]*(mbw*mbh)
         self.cdc_nnz = [[0,0] for _ in range(mbw*mbh)]
         self.slice_first = 0  # first MB of current slice (neighbour availability)
+        self.modes4 = {}      # mb -> 16 intra4x4 block modes (scan8 order, syntax values)
 
     def nC(self, mb, bx, by, plane=0):
         # plane 0 luma (4x4 grid), 1/2 chroma AC (2x2 grid per plane, blocks 0..3)
@@ -238,10 +239,93 @@ def _parse_mb(p, mb):
         rec['cbp_luma'] = 15 if v >= 12 else 0
     elif mb_type == 0:
         rec['type'] = 'I4x4'
-        rec['pred_mode'] = -1
+    elif mb_type == 1:
+        rec['type'] = 'I8x8'
     else:
         rec['type'] = f'other{mb_type}'
         rec['pred_mode'] = -1
+    if rec['type'] in ('I4x4', 'I8x8'):
+        # Pred-mode signalling (cavlc.c:321-330): per block (scan8 order
+        # for I4x4, every 4th for I8x8): 1 bit prev-flag, else 3-bit remap.
+        # Predicted mode (macroblock.h): min(fix[A], fix[B]), <0 -> DC.
+        W = p.mbw; x = mb % W; y = mb // W
+        def fix(t):
+            return -1 if t < 0 else (2 if t >= 9 else t)
+        def block_mode(nmb, bx, by):
+            if nmb < p.slice_first or nmb < 0: return -1
+            if nmb == mb: return modes[SCAN8.index((bx, by))]
+            modes_nb = p.modes4.get(nmb)
+            if modes_nb is None: return 2  # I16 neighbour assumed DC blocks
+            return modes_nb[SCAN8.index((bx, by))]
+        def pred_mode(bx, by):
+            ma = block_mode(mb - 1, 3, by) if bx == 0 and x > 0 else (block_mode(mb, bx - 1, by) if bx > 0 else -1)
+            mbv = block_mode(mb - W, bx, 3) if by == 0 and y > 0 else (block_mode(mb, bx, by - 1) if by > 0 else -1)
+            m = min(fix(ma), fix(mbv))
+            return 2 if m < 0 else m
+        def read_mode(bx, by):
+            pred = pred_mode(bx, by)
+            if br.bit() == 1:
+                return pred
+            v = br.bits(3)
+            return v + 1 if v >= pred else v
+        SCAN8 = [(0,0),(1,0),(0,1),(1,1),(2,0),(3,0),(2,1),(3,1),
+                 (0,2),(1,2),(0,3),(1,3),(2,2),(3,2),(2,3),(3,3)]
+        modes = [2]*16
+        if rec['type'] == 'I4x4':
+            for sidx, (bx, by) in enumerate(SCAN8):
+                modes[sidx] = read_mode(bx, by)
+        else:
+            for i8 in range(4):
+                bx0, by0 = 2*(i8 & 1), 2*(i8 >> 1)
+                m8 = read_mode(bx0, by0)
+                for sidx, (bx, by) in enumerate(SCAN8):
+                    if bx // 2 == bx0 // 2 and by // 2 == by0 // 2:
+                        modes[sidx] = m8
+        p.modes4[mb] = modes
+        rec['block_modes'] = modes
+        rec['chroma_mode'] = br.ue()
+        # intra CBP golomb (cavlc.c cbp_to_golomb[420][intra])
+        TABI = [3,29,30,17,31,18,37,8,32,38,19,9,20,10,11,2,
+                16,33,34,21,35,22,39,4,36,40,23,5,24,6,7,1,
+                41,42,43,25,44,26,46,12,45,47,27,13,28,14,15,0]
+        v = br.ue()
+        inv = {vv: ii for ii, vv in enumerate(TABI)}
+        if v not in inv: raise ValueError(f"bad intra cbp golomb {v} at MB {mb}")
+        idx = inv[v]
+        rec['cbp_chroma'] = idx >> 4
+        rec['cbp_luma'] = idx & 15
+        rec['qp_delta'] = br.se() if (rec['cbp_chroma'] or rec['cbp_luma']) else 0
+        ac = [None]*16
+        if rec['cbp_luma']:
+            for i8x8 in range(4):
+                if not (rec['cbp_luma'] >> i8x8) & 1: continue
+                for i4x4 in range(4):
+                    bx = 2*(i8x8 & 1) + (i4x4 & 1)
+                    by = 2*(i8x8 >> 1) + (i4x4 >> 1)
+                    c = p.residual(mb, 'luma', bx, by, max_coeff=16)
+                    raster = [0]*16
+                    for si, val in enumerate(c):
+                        raster[ZIG[si]] = val
+                    ac[by*4+bx] = raster
+        rec['dc'] = []
+        rec['ac'] = ac
+        cdc = []
+        if rec['cbp_chroma']:
+            for pl in (1, 2):
+                cdc.append(p.residual(mb, 'chroma_dc', plane=pl, max_coeff=4))
+        rec['cdc'] = cdc
+        cac = []
+        if rec['cbp_chroma'] == 2:
+            for pl in (1, 2):
+                for by in range(2):
+                    for bx in range(2):
+                        c = p.residual(mb, 'chroma_ac', bx, by, plane=pl, max_coeff=15)
+                        raster = [0]*16
+                        for si, val in enumerate(c):
+                            raster[ZIG[si+1]] = val
+                        cac.append(raster)
+        rec['cac'] = cac
+        return rec
     if rec['type'] == 'I16':
         rec['chroma_mode'] = br.ue()
         rec['qp_delta'] = br.se()
@@ -376,7 +460,44 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
             elif mb_type == 5:
                 rec['type'] = 'I4x4'
                 rec['pred_mode'] = -1
-                raise ValueError("I4x4 in P not supported by parser")
+                # Pred-mode signalling (same as I-slice _parse_mb) +
+                # chroma_mode + intra CBP golomb (cavlc_mb_header_i/report).
+                W = p.mbw; x = mb % W; y = mb // W
+                def fix(t):
+                    return -1 if t < 0 else (2 if t >= 9 else t)
+                SCAN8 = [(0,0),(1,0),(0,1),(1,1),(2,0),(3,0),(2,1),(3,1),
+                         (0,2),(1,2),(0,3),(1,3),(2,2),(3,2),(2,3),(3,3)]
+                modes = [2]*16
+                def block_mode(nmb, bx, by):
+                    if nmb < p.slice_first or nmb < 0: return -1
+                    if nmb == mb: return modes[SCAN8.index((bx, by))]
+                    modes_nb = p.modes4.get(nmb)
+                    if modes_nb is None: return 2
+                    return modes_nb[SCAN8.index((bx, by))]
+                def pred_mode(bx, by):
+                    ma = block_mode(mb - 1, 3, by) if bx == 0 and x > 0 else (block_mode(mb, bx - 1, by) if bx > 0 else -1)
+                    mbv = block_mode(mb - W, bx, 3) if by == 0 and y > 0 else (block_mode(mb, bx, by - 1) if by > 0 else -1)
+                    m = min(fix(ma), fix(mbv))
+                    return 2 if m < 0 else m
+                for (bx, by) in SCAN8:
+                    pred = pred_mode(bx, by)
+                    if br.bit() == 1:
+                        modes[SCAN8.index((bx, by))] = pred
+                    else:
+                        v = br.bits(3)
+                        modes[SCAN8.index((bx, by))] = v + 1 if v >= pred else v
+                p.modes4[mb] = modes
+                rec['block_modes'] = modes
+                rec['chroma_mode'] = br.ue()
+                TABI = [3,29,30,17,31,18,37,8,32,38,19,9,20,10,11,2,
+                        16,33,34,21,35,22,39,4,36,40,23,5,24,6,7,1,
+                        41,42,43,25,44,26,46,12,45,47,27,13,28,14,15,0]
+                v = br.ue()
+                inv = {vv: ii for ii, vv in enumerate(TABI)}
+                if v not in inv: raise ValueError(f"bad intra cbp golomb {v} at MB {mb}")
+                idx = inv[v]
+                rec['cbp_chroma'] = idx >> 4
+                rec['cbp_luma'] = idx & 15
             else:
                 rec['type'] = f'other{mb_type}'
                 raise ValueError(f"unsupported P mb_type {mb_type} at MB {mb}")
