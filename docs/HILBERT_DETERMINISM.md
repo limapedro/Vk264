@@ -137,6 +137,30 @@ deblock mode 1), is wavefront-scheduled with dispatch barriers
 verification depth (targeted repeat-hash tests per configuration class),
 not rewrites.
 
+## Preset-by-preset parity progress
+
+Current state (2026-12-20, branch `hilbert`, SEI-stripped byte compare on the
+120f 720x1280@24 fixture unless noted). Each row is gated: a preset counts as
+done only when IDR 1f and IDR+119P/120f are byte-identical in **both** CAVLC
+and CABAC, recon == x264 decode, decode-clean, repeated encodes identical.
+
+|preset|x264 target|Vk264 flags|status|commit|
+|---|---|---|---|---|
+|ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**done** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
+|superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**done** (CAVLC+CABAC)|e4ed1d9|
+|veryfast|preset + isolation overrides TBD|TBD|next: subme=2 (SATD EPZS-lite refine, qpel iters)|—|
+|faster|TBD|TBD|pending: subme=4, ref=2|—|
+|fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
+|medium|TBD|TBD|pending: subme=7 default|—|
+|slow|TBD|TBD|pending: subme=8, trellis=2, ref=5|—|
+|slower|TBD|TBD|pending: UMH, PSUB8x8, ref=8|—|
+|veryslow|TBD|TBD|pending: UMH/subme=10/QPRD/ref=16/bframes=8|—|
+|placebo|TBD|TBD|pending: TESA/subme=11/bframes=16|—|
+
+Cross-cutting gaps (all presets): SEI emission parity; I8x8 signalling with
+transform8 on; RD (`i_mbrd>0`); trellis; B-frames; weighted pred; AQ/ABR;
+`ctest` packet-parity harness tests (3 pre-existing failures).
+
 ## x264 parity baseline (the actual Hilbert goal)
 
 Determinism is necessary but not sufficient: the end goal is **byte-exact
@@ -215,7 +239,8 @@ gating, temporal candidates, single-slice P, flat-intra disabled.
 Recon == independent FFmpeg decode of the x264 stream in all cases.
 Remaining gaps: SEI emission parity, matched presets above ultrafast
 (I4x4/I8x8/RD/subme>0/trellis/B-frames/weighted pred/AQ/ABR), and
-`ctest` packet-parity harness tests.
+`ctest` packet-parity harness tests. (I4x4 and subme=1 landed with superfast
+below.)
 
 ### Superfast parity (2026-12-20, `--parity 1 --intra46 1 --psubme 1`, SEI-stripped)
 
@@ -243,7 +268,8 @@ intra16 ctx counts non-I4 neighbours only).
 Recon == x264 decode, decode-clean, repeated encodes byte-identical.
 Remaining gaps: presets above superfast (veryfast subme=2 next), I8x8
 signalling with transform8 on, RD (`i_mbrd>0`), trellis, B-frames,
-weighted pred, AQ/ABR, SEI emission parity.
+weighted pred, AQ/ABR, SEI emission parity. See the preset progress table
+above for the tracked queue.
 
 ## Fixed in Hilbert phase 1
 
