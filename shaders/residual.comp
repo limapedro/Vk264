@@ -6,7 +6,9 @@
 #include "cabac_tables.glsl"
 #include "trellis.glsl"
 
+#ifndef VK264_PARITY_SERIAL_INCLUDE
 layout(local_size_x=32) in;
+#endif
 shared int dc[24];
 // SHADER: reconstructed neighbour samples for IDR intra prediction are read
 // straight from the reconstruction buffer (previous MB rows are complete in
@@ -680,7 +682,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     bool refIntra = !prevP || (matches[10u * pc.mbWidth * pc.mbHeight + mb].mode & 1u) != 0u;
                     if (!anyIntra && !refIntra) {
                         uint cnt;
-                        if ((pc.aq & (1u << 23)) != 0u) {
+                        if (paritySerialMode()) {
+                            // Combined parity shader: every raster-previous MB
+                            // is final, so this is x264's exact cumulative count.
+                            cnt = 0u;
+                            for (uint n = 0u; n < mb; ++n) {
+                                if (isIntraMb(n)) ++cnt;
+                            }
+                        } else if ((pc.aq & (1u << 23)) != 0u) {
                             cnt = bWords[16u + mb];
                         } else {
                             cnt = 0u;
@@ -1827,13 +1836,18 @@ void main() {
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, true, x != 0u, qp);
     } else if (parityMode() && !idr() && !bFrame()) {
-        // Parity P: host interleaves Motion/Residual diagonal waves so
-        // neighbour final MVs/types are visible (x264 raster-causal order).
-        uint wave = residualWave();
-        uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
-        uint y = yMin + index;
-        uint x = wave - 2u * y;
-        processMb(y * pc.mbWidth + x, false, x != 0u, qp);
+        // Parity P: the combined shader supplies a raster MB index; the
+        // wave path remains available for the original parallel scheduler.
+        uint mb;
+        if (paritySerialMode()) {
+            mb = paritySerialMb;
+        } else {
+            uint wave = residualWave();
+            uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
+            uint y = yMin + index;
+            mb = y * pc.mbWidth + (wave - 2u * y);
+        }
+        processMb(mb, false, mb % pc.mbWidth != 0u, qp);
     } else {
         // One workgroup owns a complete slice and walks it in raster order.
         // Slices are independent (prediction and entropy contexts never cross

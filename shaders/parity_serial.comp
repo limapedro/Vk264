@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// correctness-first parity P scheduler: reuse the exact motion and residual
+// implementations, but invoke them in raster order in one workgroup. This
+// makes every raster-previous MB final when the fast-intra count is read.
+#define VK264_PARITY_SERIAL_INCLUDE
+#define main parityMotionMain
+#include "motion.inc"
+#undef main
+#define main parityResidualMain
+#include "residual.inc"
+#undef main
+#undef VK264_PARITY_SERIAL_INCLUDE
+
+layout(local_size_x=32) in;
+
+void main() {
+    const uint count = pc.mbWidth * pc.mbHeight;
+    // The host supplies the first raster MB in idrWave and bounds each
+    // invocation to 64 MBs to avoid long-running GPU workgroups.
+    const uint first = pc.idrWave;
+    const uint last = min(first + 64u, count);
+    for (uint mb = first; mb < last; ++mb) {
+        if (gl_LocalInvocationID.x == 0u) paritySerialMb = mb;
+        memoryBarrierBuffer();
+        barrier();
+        parityMotionMain();
+        memoryBarrierBuffer();
+        barrier();
+        parityResidualMain();
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

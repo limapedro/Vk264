@@ -1,3 +1,5 @@
+#ifndef VK264_LAYOUT_GLSL
+#define VK264_LAYOUT_GLSL
 // Shared CPU/GPU ABI. Buffers use packed little-endian bytes where indicated.
 layout(push_constant) uniform Frame {
     uint width, height, mbWidth, mbHeight;
@@ -109,6 +111,10 @@ bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) 
 // Header fields and IDR QP follow x264 set.c/ratecontrol.c exactly instead
 // of Vk264 defaults. Default (bit clear) streams are unchanged.
 bool parityMode() { return (pc.aq & (1u << 22u)) != 0u; }
+// Bit 30 is free; bits 26..29 carry paritySubme(). The combined parity
+// shader uses this flag and a shared MB index for true raster-order execution.
+shared uint paritySerialMb;
+bool paritySerialMode() { return (pc.aq & (1u << 30u)) != 0u; }
 // SHADER: IDR pictures use one entire-frame slice (gpu.cpp sets sliceCount=1)
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:
@@ -344,3 +350,4 @@ int prediction(int plane, ivec2 xy, ivec2 mv, uint address) {
     return ((8 - frac.x) * ((8 - frac.y) * a + frac.y * c) +
             frac.x * ((8 - frac.y) * b + frac.y * d) + 32) >> 6;
 }
+#endif

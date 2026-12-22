@@ -1,4 +1,6 @@
 // RD cost tables — generated verbatim from x264-master, do not edit by hand.
+#ifndef VK264_RCOST_GLSL
+#define VK264_RCOST_GLSL
 // Regenerate: python byteexact/rdo-costs/gen_rdcost.py
 // Sources: common/tables.c (lambda/lambda2/chroma-offset),
 // common/bitstream.h (ue_size_tab), encoder/analyse.c (mb-type cost tables).
@@ -197,3 +199,4 @@ float x264Log2(uint x) {
     uint idx = (x << uint(lz) >> 24u) & 0x7fu;
     return log2Lut[idx] + float(log2LzLut[lz]);
 }
+#endif
