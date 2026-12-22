@@ -92,7 +92,7 @@ inline std::vector<char> makeParitySeiNal(const ParitySeiOptions& p) {
     return nal;
 }
 
-// x264 does not write access unit delimiters in these parity streams.  The
+// x264-default parity streams do not write access unit delimiters.  The
 // GPU entropy writer still emits them because its word-aligned slots rely on
 // the prefix bytes when choosing Annex-B start-code lengths.  Remove complete
 // AUD records here, after assembly, rather than changing the shader's byte

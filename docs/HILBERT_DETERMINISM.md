@@ -151,7 +151,7 @@ CI reference regeneration remain separate gates.
 |---|---|---|---|---|
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC)|e4ed1d9|
-|veryfast|preset + isolation overrides TBD|TBD|next: subme=2 (SATD EPZS-lite refine, qpel iters)|—|
+|veryfast|preset + isolation overrides TBD|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2 --partitions 1 --cabac 0`|partitioned CAVLC byte-exact at 1/2/3/8/120 frames; CABAC and broader verification pending|`0536ff8`|
 |faster|TBD|TBD|pending: subme=4, ref=2|—|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|

@@ -456,11 +456,12 @@ struct EncoderGpu::Impl {
                 sliceEpb[i] = makePipeline(name.c_str());
             }
         }
-        // The combined shader is deliberately kept off the partitioned path:
-        // its monolithic veryfast expansion makes driver pipeline creation
-        // impractically slow.  Partitioned P frames use the raster wave
-        // scheduler with the standalone Motion/Residual pipelines instead.
-        if ((c.aq & (1u << 22)) != 0u && c.partitions == 0u) paritySerial = makePipeline("parity_serial");
+        // The combined shader can stall driver pipeline creation on the
+        // nonpartitioned parity path.  Use the standalone Motion/Residual
+        // raster scheduler by default; retain the combined shader as an
+        // opt-in for drivers where it is reliable.
+        if ((c.aq & (1u << 22)) != 0u && c.partitions == 0u && envFlag("VK264_PARITY_SERIAL"))
+            paritySerial = makePipeline("parity_serial");
 
         RT("init: pipelines done");
         auto commandPoolInfo = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);

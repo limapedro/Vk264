@@ -224,6 +224,10 @@ void testParitySei() {
           "SEI follows PPS");
     const auto duplicate = insertParitySei(output.data(), static_cast<std::uint32_t>(output.size()), sei);
     check(duplicate.size() == output.size(), "existing SEI is not duplicated");
+    const auto withoutAud = stripParityAud(input.data(), static_cast<std::uint32_t>(input.size()));
+    check(withoutAud.size() == input.size() - 6, "AUD removal size");
+    check(withoutAud.size() >= 5 && static_cast<unsigned char>(withoutAud[4]) == 0x67,
+          "AUD removal preserves the following SPS start code");
 }
 } // namespace
 

@@ -38,7 +38,7 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 |---|---|---|---|
 | ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Parity mode and core-164 SEI integrated; four full local golden cases pass | in progress; broader QP/corpus verification pending |
 | superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Parity mode, I4x4 analysis, subme=1 refinement and core-164 SEI integrated | in progress; broader QP/corpus verification pending |
-| veryfast | subme 2, lookahead 10, CABAC and default feature set | Not implemented as a preset | not started |
+| veryfast | subme 2, lookahead 10, CABAC and default feature set | subme=2 HEX and partitioned CAVLC analysis integrated; 1/2/3/8/120-frame byte-exact checkpoints pass | in progress; CABAC and broader QP/corpus verification pending |
 | faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
 | fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |
 | medium | x264 defaults: 3 refs, subme 7, B3, lookahead 40, trellis 1, AQ, MB-tree | Vk264 `medium` has refs 3 and restricted CABAC | in progress, not parity-verified |

@@ -280,6 +280,7 @@ void usage() {
               << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
               << "             [--cabac 0|1] (native backend CABAC entropy; default on medium/slow/veryslow, I/P, 16x16 only)\n"
               << "             [--parity 0|1] (x264 byte-parity stream construction: SPS/PPS headers, IDR QP offset; aq bit 22)\n"
+              << "             [--parity-default 0|1] (force x264-default AUD/level handling; auto for partitioned veryfast)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
 }
@@ -319,6 +320,7 @@ static int runMain(int argc, char** argv) try {
     std::uint32_t bFrames = 0;
     bool cabac = false; // native-backend CABAC entropy (aq bit 20)
     bool parityFlag = false; // x264 byte-parity stream construction (aq bit 22)
+    int parityDefaultMode = -1; // -1=auto, 0=legacy AUD/level, 1=x264 default
     bool intra46Flag = false; // parity I4x4/I8x8 intra analysis enabled (aq bit 25)
     std::uint32_t paritySubme = 0; // parity x264 i_subpel_refine (aq bits 26-29)
     bool cabacExplicit = false, sliceRowsExplicit = false;
@@ -402,8 +404,8 @@ static int runMain(int argc, char** argv) try {
             option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
             option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
             option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
-            option == "--twopass-dither" || option == "--cabac" || option == "--parity" || option == "--intra46" ||
-            option == "--psubme"))
+            option == "--twopass-dither" || option == "--cabac" || option == "--parity" ||
+            option == "--parity-default" || option == "--intra46" || option == "--psubme"))
             throw std::runtime_error("The Vulkan port does not support " + std::string(option));
         if (option == "--preset" || option == "--backend") continue;
         if (option == "--entropy") {
@@ -427,6 +429,7 @@ static int runMain(int argc, char** argv) try {
         else if (option == "--aq") config.aq = number(argv[i + 1], 0, 1, "adaptive quantization flag");
         else if (option == "--cabac") { cabac = number(argv[i + 1], 0, 1, "CABAC entropy flag") != 0u; cabacExplicit = true; }
         else if (option == "--parity") { parityFlag = number(argv[i + 1], 0, 1, "parity flag") != 0u; }
+        else if (option == "--parity-default") { parityDefaultMode = int(number(argv[i + 1], 0, 1, "parity default-stream flag")); }
         else if (option == "--intra46") { intra46Flag = number(argv[i + 1], 0, 1, "parity I4x4/I8x8 flag") != 0u; }
         else if (option == "--psubme") { paritySubme = number(argv[i + 1], 0, 15, "parity subme") & 15u; }
         else if (option == "--smooth-abr") smoothAbr = number(argv[i + 1], 0, 1, "smoothed ABR flag") != 0u;
@@ -522,9 +525,11 @@ static int runMain(int argc, char** argv) try {
     if (parityFlag) config.aq |= 1u << 22; // parityMode() in layout.glsl
     if (intra46Flag) config.aq |= 1u << 25; // intra46Mode() in layout.glsl
     config.aq |= paritySubme << 26; // paritySubme() in layout.glsl
-    // Veryfast subme=2 uses x264's default AUD/level behavior.  Older
-    // constrained parity profiles keep their explicit AUD + level 4.2 mode.
-    const bool parityDefaultStream = parityFlag && intra46Flag && paritySubme == 2u;
+    // Partitioned veryfast is the new x264-default profile.  Existing
+    // constrained profiles stay on their explicit AUD + level 4.2 behavior;
+    // --parity-default can force either convention for any parity profile.
+    const bool parityDefaultStream = parityFlag && (parityDefaultMode == 1 ||
+        (parityDefaultMode < 0 && intra46Flag && paritySubme == 2u && config.partitions != 0u));
     if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
     std::vector<char> paritySei;
