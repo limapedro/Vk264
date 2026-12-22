@@ -201,6 +201,12 @@ void testParitySei() {
     check(superfast.find("analyse=0x1:0x1") != std::string::npos, "superfast analyse flags");
     check(superfast.find("keyint=250 keyint_min=24") != std::string::npos, "x264 keyint_min rounding");
     check(superfast.find("cabac=1") == 0, "CABAC option string");
+    options.superfast = false;
+    options.veryfast = true;
+    options.subme = 2;
+    const std::string veryfast = parityOptionString(options);
+    check(veryfast.find("analyse=0x1:0x111") != std::string::npos, "veryfast analyse flags");
+    check(veryfast.find("me=hex subme=2") != std::string::npos, "veryfast HEX and subme option string");
 
     const auto sei = makeParitySeiNal(ParitySeiOptions{});
     check(sei.size() > 16 && static_cast<unsigned char>(sei[3]) == 6, "SEI NAL header");
