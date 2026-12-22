@@ -11,7 +11,7 @@ Tables copied from FFmpeg h264_cavlc.c (public spec tables).
 import sys
 from pathlib import Path
 
-# --- tables (generated from x264-master/common/tables.c by gen_cavlc_tables.py) ---
+# --- tables (generated from the pinned x264 common/tables.c by gen_cavlc_tables.py) ---
 import cavlc_tables as _T
 CTX_TABLE_INDEX = [0,0,1,1,2,2,2,2,3,3,3,3,3,3,3,3,3]
 ZIG = [0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15]

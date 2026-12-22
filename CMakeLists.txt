@@ -68,6 +68,10 @@ if(BUILD_TESTING)
              WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
     find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME parity_stream_comparator
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/parity_selftest.py")
+    endif()
     find_program(FFMPEG ffmpeg)
     find_program(FFPROBE ffprobe)
     if(NOT Python3_FOUND OR NOT FFMPEG OR NOT FFPROBE)

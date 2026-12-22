@@ -8,11 +8,13 @@
     "total_presets": 10,
     "verified_work_packages": 0,
     "total_work_packages": 11,
+    "sei_stripped_verified_cases": 8,
+    "full_byte_identical_cases": 0,
     "corpus_selected": 7
   },
   "presets": [
-    {"name": "ultrafast", "status": "foundation", "verified": false, "note": "Reported on unmerged origin/hilbert; must be rerun here"},
-    {"name": "superfast", "status": "foundation", "verified": false, "note": "Reported on unmerged origin/hilbert; must be rerun here"},
+    {"name": "ultrafast", "status": "in_progress", "verified": false, "note": "4/4 cases match x264 after SEI stripping; settings SEI and canonical reference pin pending"},
+    {"name": "superfast", "status": "in_progress", "verified": false, "note": "4/4 cases match x264 after SEI stripping; settings SEI and canonical reference pin pending"},
     {"name": "veryfast", "status": "not_started", "verified": false, "note": "Next early-tier target"},
     {"name": "faster", "status": "not_started", "verified": false, "note": "Requires refs=2 and subme=4"},
     {"name": "fast", "status": "in_progress", "verified": false, "note": "Existing Vk264 fast is not x264-fast equivalent"},
@@ -24,8 +26,8 @@
   ],
   "work_packages": [
     {"id": "P0", "name": "Reference contract + golden harness", "status": "in_progress", "verified": false},
-    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "not_started", "verified": false},
-    {"id": "P2", "name": "Early preset ladder", "status": "foundation", "verified": false},
+    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "in_progress", "verified": false, "note": "Parity SPS/PPS/AUD paths integrated; x264 settings SEI is the remaining first difference"},
+    {"id": "P2", "name": "Early preset ladder", "status": "in_progress", "verified": false, "note": "Ultrafast/superfast SEI-stripped matrix passes; veryfast is next"},
     {"id": "P3", "name": "Intra/transform/partitions", "status": "in_progress", "verified": false},
     {"id": "P4", "name": "Motion estimation + RD", "status": "in_progress", "verified": false},
     {"id": "P5", "name": "B-frames + lookahead", "status": "not_started", "verified": false},
@@ -43,5 +45,6 @@
     "outputs": "build/parity (E:)"
   },
   "gates": ["decode_clean", "reconstruction_equal", "deterministic", "byte_identical"],
-  "note": "No preset is counted as verified. Unmerged branch reports are shown as foundation only."
+  "evidence": "docs/parity-evidence.json",
+  "note": "No preset is counted as fully verified. The integrated early matrix is exact after SEI stripping; full streams still differ by the missing x264 settings SEI."
 }
