@@ -77,6 +77,47 @@ void main() {
             // the intra syntax path here too, not just IDR slices.
             bool mbIntra = intra || isIntraMb(mb);
             if (!mbIntra) {
+                if (parityWholeFrame()) {
+                    uint matchBase = MATCH_STRIDE * mb;
+                    ivec2 mv = matches[matchBase].mv;
+                    bool skip = (matches[matchBase].mode & 0x80000000u) != 0u;
+                    if (skip) {
+                        ++skipRun;
+                        leftTop = leftBottom = mv;
+                        continue;
+                    }
+                    ue(skipRun);
+                    skipRun = 0u;
+                    uint shape = partitionShape(mb);
+                    ue(shape == 1u ? 4u : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u)));
+                    if (shape == 1u) {
+                        bits(15u, 4); // P_8x8, all ref0, 8x8 subpartitions
+                        for (int p = 0; p < 4; ++p) {
+                            ivec2 predictor;
+                            vfPredictFinal(mb, 4 * p, 2, 1, predictor);
+                            writeMvd(matches[matchBase + 1u + uint(p)].mv, predictor);
+                        }
+                    } else if (shape == 2u) {
+                        for (int p = 0; p < 2; ++p) {
+                            ivec2 predictor;
+                            vfPredictFinal(mb, 8 * p, 4, 2, predictor);
+                            writeMvd(matches[matchBase + 5u + uint(p)].mv, predictor);
+                        }
+                    } else if (shape == 3u) {
+                        for (int p = 0; p < 2; ++p) {
+                            ivec2 predictor;
+                            vfPredictFinal(mb, 4 * p, 2, 3, predictor);
+                            writeMvd(matches[matchBase + 7u + uint(p)].mv, predictor);
+                        }
+                    } else {
+                        ivec2 predictor;
+                        vfPredict16Final(mb, predictor);
+                        writeMvd(mv, predictor);
+                    }
+                    leftTop = leftBottom = mv;
+                    writeMacroblock(base, pattern, false, left, top, 5u, 0);
+                    continue;
+                }
                 if (!left) leftTop = leftBottom = ivec2(0);
                 uint matchBase = MATCH_STRIDE * mb;
                 ivec2 mv = matches[matchBase].mv;
@@ -91,9 +132,10 @@ void main() {
                 ue(skipRun);
                 skipRun = 0u;
                 uint shape = partitionShape(mb);
-                ue(shape == 1u ? 3u : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u))); // P_8x8 / P_L0_16x8 / P_L0_8x16 / P_L0_16x16, one implicit reference
+                ue(shape == 1u ? (parityMode() ? 4u : 3u) : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u))); // one implicit reference
                 if (shape == 1u) {
-                    for (int p = 0; p < 4; ++p) ue(0u); // P_L0_8x8 sub_mb_type
+                    if (parityMode()) bits(15u, 4); // P_8x8, all ref0, 8x8 subpartitions
+                    else for (int p = 0; p < 4; ++p) ue(0u); // legacy non-parity syntax
                     ivec2 p0 = matches[matchBase + 1u].mv, p1 = matches[matchBase + 2u].mv;
                     ivec2 p2 = matches[matchBase + 3u].mv, p3 = matches[matchBase + 4u].mv;
                     writeMvd(p0, leftTop);

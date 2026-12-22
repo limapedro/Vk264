@@ -119,6 +119,7 @@ class SliceParser:
         self.cdc_nnz = [[0,0] for _ in range(mbw*mbh)]
         self.slice_first = 0  # first MB of current slice (neighbour availability)
         self.modes4 = {}      # mb -> 16 intra4x4 block modes (scan8 order, syntax values)
+        self.__init_p_state()
 
     def nC(self, mb, bx, by, plane=0):
         # plane 0 luma (4x4 grid), 1/2 chroma AC (2x2 grid per plane, blocks 0..3)
@@ -141,6 +142,112 @@ class SliceParser:
         B = self.nnz_luma[mb-W][3*4+0] if y > 0 and mb-W >= self.slice_first else 64   # cache[scan8[0]-8] = top MB block (0,3)
         s = A + B
         return ((s + 1) >> 1) if s < 64 else s
+
+    # Final P-picture MV cache.  Each MB stores its selected partition shape
+    # and a 4x4 grid of ((mvx, mvy), ref), matching x264's scan8 cache.
+    P_SCAN8 = [(0,0),(1,0),(0,1),(1,1),(2,0),(3,0),(2,1),(3,1),
+               (0,2),(1,2),(0,3),(1,3),(2,2),(3,2),(2,3),(3,3)]
+
+    def __init_p_state(self):
+        self.p_final = {}
+        self.work_mb = -1
+        self.work_shape = 0
+        self.work_grid = []
+
+    @staticmethod
+    def _floor4(v):
+        return v // 4 if v >= 0 else -((-v + 3) // 4)
+
+    @staticmethod
+    def _mod4(v):
+        return v - 4 * SliceParser._floor4(v)
+
+    def p_value(self, mb, nx, ny):
+        W = self.mbw
+        mbx, mby = mb % W, mb // W
+        nmbx, nmby = mbx + self._floor4(nx), mby + self._floor4(ny)
+        if nmbx < 0 or nmby < 0 or nmbx >= W or nmby >= self.mbh:
+            return (0, 0), -2
+        nmb = nmbx + nmby * W
+        rx, ry = self._mod4(nx), self._mod4(ny)
+        if nmb == self.work_mb:
+            return self.work_grid[ry * 4 + rx]
+        state = self.p_final.get(nmb)
+        if state is None:
+            return (0, 0), -2
+        return state[1][ry * 4 + rx]
+
+    def p_begin_inter(self, mb, shape):
+        self.work_mb = mb
+        self.work_shape = shape
+        # Refs for the selected partition are known from mb_type.  MVs are
+        # filled in syntax order; predictors only read already coded blocks.
+        self.work_grid = [((0, 0), 0) for _ in range(16)]
+
+    def p_set_partition(self, shape, part, mv):
+        if shape == 0:
+            x0, y0, w, h = 0, 0, 4, 4
+        elif shape == 1:
+            x0, y0, w, h = 2 * (part & 1), 2 * (part >> 1), 2, 2
+        elif shape == 2:
+            x0, y0, w, h = 0, 2 * part, 4, 2
+        else:
+            x0, y0, w, h = 2 * part, 0, 2, 4
+        for y in range(y0, y0 + h):
+            for x in range(x0, x0 + w):
+                self.work_grid[y * 4 + x] = (mv, 0)
+
+    @staticmethod
+    def _p_median(a, b, c):
+        return tuple(min(max(a[i], b[i]), max(min(a[i], b[i]), c[i])) for i in (0, 1))
+
+    def _p_predict_values(self, a, ra, b, rb, c, rc, ref, idx, width, kind):
+        if kind == 2:  # D_16x8
+            if idx == 0 and rb == ref:
+                return b
+            if idx != 0 and ra == ref:
+                return a
+        elif kind == 3:  # D_8x16
+            if idx == 0 and ra == ref:
+                return a
+            if idx != 0 and rc == ref:
+                return c
+        count = int(ra == ref) + int(rb == ref) + int(rc == ref)
+        if count > 1:
+            return self._p_median(a, b, c)
+        if count == 1:
+            return a if ra == ref else (b if rb == ref else c)
+        if rb == -2 and rc == -2 and ra != -2:
+            return a
+        return self._p_median(a, b, c)
+
+    def p_predict(self, mb, idx, width, kind):
+        x, y = self.P_SCAN8[idx]
+        a, ra = self.p_value(mb, x - 1, y)
+        b, rb = self.p_value(mb, x, y - 1)
+        c, rc = self.p_value(mb, x + width, y - 1)
+        if (idx & 3) >= 2 + (width & 1) or rc == -2:
+            c, rc = self.p_value(mb, x - 1, y - 1)
+        return self._p_predict_values(a, ra, b, rb, c, rc, 0, idx, width, kind)
+
+    def p_finish_skip(self, mb):
+        a, ra = self.p_value(mb, -1, 0)
+        b, rb = self.p_value(mb, 0, -1)
+        if ra == -2 or rb == -2 or (ra == 0 and a == (0, 0)) or (rb == 0 and b == (0, 0)):
+            mv = (0, 0)
+        else:
+            c, rc = self.p_value(mb, 1, -1)
+            if rc == -2:
+                c, rc = self.p_value(mb, -1, -1)
+            mv = self._p_predict_values(a, ra, b, rb, c, rc, 0, 0, 4, 0)
+        self.p_final[mb] = (0, [(mv, 0) for _ in range(16)])
+
+    def p_finish_mb(self, mb, rec):
+        if rec.get('type') in ('I16', 'I4x4', 'I8x8'):
+            self.p_final[mb] = (0, [((0, 0), -1) for _ in range(16)])
+        elif rec.get('type') != 'P_Skip':
+            self.p_final[mb] = (self.work_shape, self.work_grid)
+            self.work_mb = -1
 
     def residual(self, mb, kind, bx=0, by=0, plane=0, max_coeff=16, is_dc=False):
         br = self.br
@@ -429,6 +536,7 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
             records.append({'error': str(e)}); break
         for _ in range(skip_run):
             if mb >= n: break
+            p.p_finish_skip(mb)
             records.append({'type': 'P_Skip', 'mb_type': -1})
             mb += 1
         if mb >= n: break
@@ -436,9 +544,35 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
         try:
             mb_type = br.ue()
             rec['mb_type'] = mb_type
-            if mb_type == 0:
-                rec['type'] = 'P_L0'
-                rec['mvd'] = (br.se(), br.se())
+            if mb_type in (0, 1, 2, 4):
+                # One-reference CAVLC P partitions.  mb_type 4 is P_8x8
+                # with all ref0 flags implicit; sub-8x8 syntax is not used
+                # by the current veryfast target (the 4-bit mask is 0xf).
+                shape = {0: 0, 1: 2, 2: 3, 4: 1}[mb_type]
+                rec['type'] = {0: 'P_L0', 1: 'P_L0_16x8', 2: 'P_L0_8x16', 4: 'P_8x8'}[mb_type]
+                rec['partition'] = {0: '16x16', 1: '16x8', 2: '8x16', 4: '8x8'}[mb_type]
+                rec['mvd'] = []
+                rec['mv'] = []
+                p.p_begin_inter(mb, shape)
+                if mb_type == 4:
+                    sub = br.bits(4)
+                    rec['subpartition'] = sub
+                    if sub != 15:
+                        raise ValueError(f"unsupported P8x8 subpartition {sub} at MB {mb}")
+                    specs = [(4*i, 2, 1, i) for i in range(4)]
+                elif mb_type == 1:
+                    specs = [(8*i, 4, 2, i) for i in range(2)]
+                elif mb_type == 2:
+                    specs = [(4*i, 2, 3, i) for i in range(2)]
+                else:
+                    specs = [(0, 4, 0, 0)]
+                for idx, width, kind, part in specs:
+                    mvd = (br.se(), br.se())
+                    pred = p.p_predict(mb, idx, width, kind)
+                    mv = (pred[0] + mvd[0], pred[1] + mvd[1])
+                    p.p_set_partition(shape, part, mv)
+                    rec['mvd'].append(mvd)
+                    rec['mv'].append(mv)
                 # CAVLC cbp is a single ue via x264 cbp_to_golomb[420][inter]
                 # (encoder/cavlc.c:36), inverted here.
                 _cbp_v = br.ue()
@@ -563,6 +697,7 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
             rec['error'] = str(e)
             records.append(rec)
             break
+        p.p_finish_mb(mb, rec)
         records.append(rec)
         mb += 1
     return hdr, records

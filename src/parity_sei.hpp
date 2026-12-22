@@ -92,6 +92,45 @@ inline std::vector<char> makeParitySeiNal(const ParitySeiOptions& p) {
     return nal;
 }
 
+// x264 does not write access unit delimiters in these parity streams.  The
+// GPU entropy writer still emits them because its word-aligned slots rely on
+// the prefix bytes when choosing Annex-B start-code lengths.  Remove complete
+// AUD records here, after assembly, rather than changing the shader's byte
+// packing.  Record boundaries deliberately include any zero padding between
+// slots, just like insertParitySei() below.
+inline std::vector<char> stripParityAud(const char* data, std::uint32_t size) {
+    if (!size) return {};
+    struct Record { std::size_t start, payload, end; unsigned type; };
+    std::vector<Record> records;
+    std::size_t index = 0;
+    while (index + 3 <= size) {
+        std::size_t prefix = 0;
+        if (index + 4 <= size && data[index] == 0 && data[index + 1] == 0 &&
+            data[index + 2] == 0 && data[index + 3] == 1) prefix = 4;
+        else if (data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1) prefix = 3;
+        if (!prefix) { ++index; continue; }
+        records.push_back({index, index + prefix, 0, 0});
+        index += prefix;
+    }
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        records[i].end = i + 1 < records.size() ? records[i + 1].start : size;
+        if (records[i].payload < records[i].end)
+            records[i].type = static_cast<unsigned char>(data[records[i].payload]) & 31u;
+    }
+    std::vector<char> output;
+    std::size_t cursor = 0;
+    bool removed = false;
+    for (const auto& record : records) {
+        if (record.type != 9) continue;
+        output.insert(output.end(), data + cursor, data + record.start);
+        cursor = record.end;
+        removed = true;
+    }
+    if (!removed) return std::vector<char>(data, data + size);
+    output.insert(output.end(), data + cursor, data + size);
+    return output;
+}
+
 inline std::vector<char> insertParitySei(const char* data, std::uint32_t size,
                                          const std::vector<char>& sei) {
     if (!size || sei.empty()) return {};

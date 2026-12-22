@@ -142,6 +142,49 @@ inline std::uint32_t estimateAbrInitialQp(const FrameConfig& config) {
 }
 
 inline void finalizeFrameConfig(FrameConfig& config) {
+    // The subme=2 veryfast parity profile targets x264's default stream
+    // settings: automatic level selection and no AUD NALs.  Bit 31 marks that
+    // profile; the older constrained parity profiles retain their explicit
+    // AUD/level-4.2 golden-stream behavior.  Ordinary streams are unchanged.
+    if ((config.aq & (1u << 22u)) != 0u && (config.aq & (1u << 31u)) != 0u) {
+        struct X264Level { std::uint32_t id, mbps, frameSize, dpb; };
+        // x264-vulkan/common/tables.c: x264_levels[].  The fields here are
+        // level_idc, MaxMBPS, MaxFS and MaxDPB respectively.
+        constexpr X264Level levels[] = {
+            {10, 1485, 99, 396}, {9, 1485, 99, 396},
+            {11, 3000, 396, 900}, {12, 6000, 396, 2376},
+            {13, 11880, 396, 2376}, {20, 11880, 396, 2376},
+            {21, 19800, 792, 4752}, {22, 20250, 1620, 8100},
+            {30, 40500, 1620, 8100}, {31, 108000, 3600, 18000},
+            {32, 216000, 5120, 20480}, {40, 245760, 8192, 32768},
+            {41, 245760, 8192, 32768}, {42, 522240, 8704, 34816},
+            {50, 589824, 22080, 110400}, {51, 983040, 36864, 184320},
+            {52, 2073600, 36864, 184320}, {60, 4177920, 139264, 696320},
+            {61, 8355840, 139264, 696320}, {62, 16711680, 139264, 696320},
+        };
+        const std::uint64_t picture = std::uint64_t(config.mbWidth) * config.mbHeight;
+        // x264_sps_init() sets max_dec_frame_buffering to zero for keyint=1.
+        const std::uint64_t dpb = picture * (config.gop == 1u ? 0u : config.references);
+        const std::uint64_t mbRate = config.fpsDenominator == 0u ? 0u :
+            picture * config.fpsNumerator / config.fpsDenominator;
+        for (const auto& level : levels) {
+            // This is x264_validate_levels(), including its width*width and
+            // height*height checks.  VBV/MV-range checks are not applicable
+            // to the fixed-QP parity path (VBV is disabled and MV range is
+            // assigned from the selected level after automatic selection).
+            const bool valid = picture <= level.frameSize &&
+                std::uint64_t(level.frameSize) * 8u >= std::uint64_t(config.mbWidth) * config.mbWidth &&
+                std::uint64_t(level.frameSize) * 8u >= std::uint64_t(config.mbHeight) * config.mbHeight &&
+                dpb <= level.dpb && mbRate <= level.mbps;
+            if (valid) {
+                // For Baseline/Main, x264 signals level 1b as level 11 with
+                // constraint_set3.  Parity currently uses Baseline/Main.
+                config.levelIdc = level.id == 9u ? 11u : level.id;
+                return;
+            }
+        }
+        throw std::runtime_error("The picture size, frame rate and reference pool exceed H.264 Level 6.2");
+    }
     config.references = std::min(config.references, std::max(1u, config.gop - 1));
     // Annex A bounds the decoded picture buffer in macroblocks.
     auto picture = config.mbWidth * config.mbHeight;

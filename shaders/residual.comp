@@ -121,6 +121,11 @@ int neighbourRefRd(uint nmb) {
     return isIntraMb(nmb) ? -1 : int(referenceIndex(nmb));
 }
 ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
+    if (parityMode() && pc.partitions != 0u && ref == 0) {
+        ivec2 predictor;
+        vfPredict16Final(mb, predictor);
+        return predictor;
+    }
     if (!top) return left ? neighbourMvRd(mb - 1u) : ivec2(0);
     uint above = mb - pc.mbWidth;
     ivec2 a = left ? neighbourMvRd(mb - 1u) : ivec2(0);
@@ -145,6 +150,11 @@ ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
 // Neighbour MVs read here belong to this workgroup's slice in raster order
 // (left and the row above inside a paired-row band), so they are final.
 ivec2 skipPredictor(uint mb, bool left, bool top) {
+    if (parityMode() && parityWholeFrame()) {
+        ivec2 predictor;
+        vfPredictSkipFinal(mb, predictor);
+        return predictor;
+    }
     if (!left || !top) return ivec2(0);
     ivec2 a = neighbourMvRd(mb - 1u);
     int aRef = neighbourRefRd(mb - 1u);
@@ -444,7 +454,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // layout.  Whole-frame IDR has the full frame as one slice; paired slices
     // only have a top neighbour on rows after the first row of the slice; the
     // legacy slice grid has no top neighbour inside a slice.
-    const bool haveTop = idrWholeFrame() ? (mb >= pc.mbWidth)
+    const bool haveTop = (idrWholeFrame() || parityWholeFrame()) ? (mb >= pc.mbWidth)
                         : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
     // Wave26: the P-skip candidate copies the *predicted*-MV reference, which
     // is what the decoder reconstructs for a skipped MB.  Computing it once per
@@ -527,6 +537,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (c8 + modePenalty < bestCost) { shape = 1; }
             partShape = shape;
             partitioned = shape != 0;
+        }
+        // Veryfast partition analysis has already selected the exact x264
+        // shape and final costs.  Do not re-run the legacy heuristic over it.
+        if (parityMode() && paritySubme() == 2u && pc.partitions != 0u) {
+            partShape = int(partitionShape(mb));
+            partitioned = partShape != 0;
         }
     }
 
@@ -804,7 +820,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     // macroblock.c macroblock_probe_skip): when any neighbour is P_Skip,
     // quantize the pskip-MV residual; skip iff luma decimate sums < 6 and
     // chroma passes its SSD/DC/AC gates. Runs before the intra escape.
-    if (!intra && !idr() && !bFrame() && pairedRows()) {
+    if (!intra && !idr() && !bFrame() && (pairedRows() || parityWholeFrame())) {
         parityProbeSkip = false;
         if (parityMode() && pc.subpel == 0u) {
             if (lane < 24) {
@@ -891,7 +907,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         i16ReturnSkip = intraBestCost > ((lutV * int(matches[matchBase].cost)) >> 1);
     }
     bool parityIntraSeq = parityMode() && intra46Mode() && pc.subpel == 0u && !bFrame() &&
-                          (intra || !parityProbeSkip) && (intra || pairedRows()) && !i16ReturnSkip;
+                          (intra || !parityProbeSkip) && (intra || pairedRows() || parityWholeFrame()) && !i16ReturnSkip;
     if (parityIntraSeq) {
         int rmode = i16ResidueMode;
         ivec2 morg = mbOrigin(mb, 0);
@@ -1281,7 +1297,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         barrier();
     }
-    if (!intra && !idr() && !bFrame() && pairedRows()) {
+    if (!intra && !idr() && !bFrame() && (pairedRows() || parityWholeFrame())) {
         if (lane < 24) {
             int pl = lane < 16 ? 0 : 1 + (lane - 16) / 4;
             int blk = pl == 0 ? lane : (lane - 16) & 3;
@@ -1799,7 +1815,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     for (int i = 0; i < 4; ++i)
                         if (coefficients[mbBase + 408u + uint(16 + p * 4 + i)] != 0) zero = false;
             }
-            if (zero && referenceIndex(mb) == 0u && all(equal(matches[matchBase].mv, skipMv))) {
+            if (zero && (!parityMode() || !partitioned) && referenceIndex(mb) == 0u && all(equal(matches[matchBase].mv, skipMv))) {
                 skipMb = true;
                 matches[matchBase].mv = skipMv;
                 matches[matchBase].mode = 0x80000000u;

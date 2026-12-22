@@ -522,11 +522,16 @@ static int runMain(int argc, char** argv) try {
     if (parityFlag) config.aq |= 1u << 22; // parityMode() in layout.glsl
     if (intra46Flag) config.aq |= 1u << 25; // intra46Mode() in layout.glsl
     config.aq |= paritySubme << 26; // paritySubme() in layout.glsl
+    // Veryfast subme=2 uses x264's default AUD/level behavior.  Older
+    // constrained parity profiles keep their explicit AUD + level 4.2 mode.
+    const bool parityDefaultStream = parityFlag && intra46Flag && paritySubme == 2u;
+    if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
     std::vector<char> paritySei;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) && config.references == 1u &&
-        config.subpel == 0u && config.partitions == 0u && config.deblock == 0u &&
+        config.subpel == 0u && config.deblock == 0u &&
+        (config.partitions == 0u || (intra46Flag && paritySubme == 2u && !cabac)) &&
         ((!intra46Flag && paritySubme == 0u) || (intra46Flag && (paritySubme == 1u || paritySubme == 2u)));
     if (earlyParitySei) {
         ParitySeiOptions options;
@@ -756,13 +761,23 @@ static int runMain(int argc, char** argv) try {
             std::cerr << "BFRAME display=" << completed.display << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         std::vector<char> framed;
+        bool haveFramed = false;
+        // Parity x264 streams have no AUD NALs.  Strip them after GPU assembly
+        // so the writer's word-aligned slot packing remains intact.
+        if (parityDefaultStream && frame.bytes) {
+            framed = stripParityAud(frame.annexB, frame.bytes);
+            haveFramed = true;
+        }
         // x264 writes its settings SEI once at stream start, not at every IDR.
         if (!paritySei.empty() && frame.bytes && !paritySeiWritten) {
-            framed = insertParitySei(frame.annexB, frame.bytes, paritySei);
+            const char* data = haveFramed ? framed.data() : frame.annexB;
+            const std::uint32_t size = haveFramed ? static_cast<std::uint32_t>(framed.size()) : frame.bytes;
+            framed = insertParitySei(data, size, paritySei);
+            haveFramed = true;
             paritySeiWritten = true;
         }
-        const char* annexB = framed.empty() ? frame.annexB : framed.data();
-        const std::uint32_t annexBSize = framed.empty() ? frame.bytes : static_cast<std::uint32_t>(framed.size());
+        const char* annexB = haveFramed ? framed.data() : frame.annexB;
+        const std::uint32_t annexBSize = haveFramed ? static_cast<std::uint32_t>(framed.size()) : frame.bytes;
         WX_PROF_START(h264Write);
         if (frame.bytes && !output.write(annexB, annexBSize)) throw std::runtime_error("Could not write H.264 frame");
         WX_PROF_ADD(h264Write);

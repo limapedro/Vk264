@@ -181,6 +181,8 @@ int paritySatd16(ivec2 origin, ivec2 mvQ) {
     return total;
 }
 
+#include "veryfast.glsl"
+
 void main() {
     uint part0 = gl_WorkGroupID.y;
     // Parity P: x264 ultrafast ME = dia search (encoder/me.c
@@ -206,16 +208,16 @@ void main() {
             bool hasL = mbx > 0u, hasT = mby > 0u;
             bool hasTR = hasT && mbx + 1u < pc.mbWidth;
             bool hasTL = hasT && hasL;
-            ivec2 mvL = hasL ? matches[(mb - 1u) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvT = hasT ? matches[(mb - pc.mbWidth) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvTR = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvTL = hasTL ? matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE].mv : ivec2(0);
+            // The cache edge of a partitioned neighbour is its selected
+            // partition MV, not slot 0's unrefined P16 search MV.
+            ivec2 mvL, mvT, mvTR, mvTL;
+            int refL, refT, refTR, refTL;
+            vfFinalValue(mb, -1, 0, mvL, refL);
+            vfFinalValue(mb, 0, -1, mvT, refT);
+            vfFinalValue(mb, 4, -1, mvTR, refTR);
+            vfFinalValue(mb, -1, -1, mvTL, refTL);
             // x264 cache refs: intra neighbour = -1, frame-border = -2
             // (only -2 triggers the topright->topleft fallback below).
-            int refL = !hasL ? -2 : (isIntraMb(mb - 1u) ? -1 : 0);
-            int refT = !hasT ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
-            int refTR = !hasTR ? -2 : (isIntraMb(mb - pc.mbWidth + 1u) ? -1 : 0);
-            int refTL = !hasTL ? -2 : (isIntraMb(mb - pc.mbWidth - 1u) ? -1 : 0);
             if (refTR == -2) { refTR = refTL; mvTR = mvTL; }
             // x264_mb_predict_mv_16x16 (common/mvpred.c)
             ivec2 mvp;
@@ -233,6 +235,11 @@ void main() {
             int limX0 = (mnx >> 2) + 6, limX1 = (mxx >> 2) - 6;
             int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
             int qp = frameQp();
+            if (pc.partitions != 0u && paritySubme() == 2u) {
+                vfPartitions(mb, origin, mvp, qp, mnx, mxx, mny, mxy,
+                             limX0, limX1, limY0, limY1);
+                return;
+            }
             // SAD at fullpel candidate (fpelcmp PIXEL_16x16 = SAD at subme<=1)
             // (lambda-defined via costMv table below as a captured function is
             // not possible in GLSL; inline loop via a macro-free pattern.)

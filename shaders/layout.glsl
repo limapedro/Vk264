@@ -126,6 +126,9 @@ bool paritySerialMode() { return (pc.aq & (1u << 30u)) != 0u; }
 // slices) so the serial CABAC chains run in parallel; prediction/context
 // neighbours then follow the same slice boundaries as a decoder sees.
 bool idrWholeFrame() { return idr() && (parityMode() || (pc.gop > 1u && !cabacMode())); }
+// Partitioned parity P pictures are assembled as one whole-frame CAVLC slice.
+// This keeps all neighbour lookups in the same slice, as in the x264 reference.
+bool parityWholeFrame() { return parityMode() && !bFrame() && pc.partitions != 0u; }
 bool separateIdrBudget() { return idr() && pc.gop > 1u; }
 int frameQp() {
     // SHADER-ABI: the offline planner pushes every frame's QP up front, so no
@@ -173,19 +176,19 @@ int log2MaxPocLsb() { // bframe=1 in ours: max_delta_poc=(1+2)*1*2=6
 // x264 uses avg-qp heuristics we do not port yet).
 int picInitQp() { return pc.targetBits == 0u ? int(pc.initialQp) : 26; }
 uint firstMb(uint slice) {
-    if (idrWholeFrame()) return 0u;
+    if (idrWholeFrame() || parityWholeFrame()) return 0u;
     if (pairedRows()) return slice * pc.sliceRows * pc.mbWidth;
     return (slice / pc.slicesPerRow) * pc.mbWidth + (slice % pc.slicesPerRow) * sliceWidth;
 }
 uint sliceLength(uint slice) {
-    if (idrWholeFrame()) return pc.mbWidth * pc.mbHeight;
+    if (idrWholeFrame() || parityWholeFrame()) return pc.mbWidth * pc.mbHeight;
     if (pairedRows()) return pc.mbWidth * min(pc.sliceRows, pc.mbHeight - pc.sliceRows * slice);
     return min(sliceWidth, pc.mbWidth - (slice % pc.slicesPerRow) * sliceWidth);
 }
 bool leftAvailable(uint mb, uint inSlice) { return inSlice != 0u && mb % pc.mbWidth != 0u; }
 // SHADER: CAVLC nC uses the above neighbour whenever it is in the same slice.
 // IDR whole-frame slices make the row above available too.
-bool topAvailable(uint inSlice) { return (pairedRows() || idrWholeFrame()) && inSlice >= pc.mbWidth; }
+bool topAvailable(uint inSlice) { return (pairedRows() || idrWholeFrame() || parityWholeFrame()) && inSlice >= pc.mbWidth; }
 uint offsetInPair(uint mb) { return mb % (pc.sliceRows * pc.mbWidth); }
 ivec2 medianMv(ivec2 a, ivec2 b, ivec2 c) { return min(max(a, b), max(min(a, b), c)); }
 bool spatialMotion() { return pc.partitions == 0u && pc.subpel != 0u && pc.motionRadius >= 4u; }
@@ -200,6 +203,8 @@ uint intraModeBits(uint mode) { return mbIntraMode | (mode << mbIntraModeBits); 
 // Chroma pred mode (joint U+V, DC=0/H=1/V=2/Plane=3) in matches.mode bits 10-11.
 uint chromaPredMode(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 10u) & 3u; }
 uint availableReferences() { return min(pc.references, pc.frameIndex % pc.gop); }
+
+#include "parity_cache.glsl"
 
 uint referenceOffset(uint index) {
     uint slots = pc.references + 1u;

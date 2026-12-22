@@ -364,7 +364,7 @@ struct EncoderGpu::Impl {
         // B side channel: 16 config words, host-written per picture.
         createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
-        createBuffer(Vectors, mbCount * 11 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
+        createBuffer(Vectors, mbCount * 11 * 16, storage | transferSrc, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
@@ -456,7 +456,11 @@ struct EncoderGpu::Impl {
                 sliceEpb[i] = makePipeline(name.c_str());
             }
         }
-        if ((c.aq & (1u << 22)) != 0u) paritySerial = makePipeline("parity_serial");
+        // The combined shader is deliberately kept off the partitioned path:
+        // its monolithic veryfast expansion makes driver pipeline creation
+        // impractically slow.  Partitioned P frames use the raster wave
+        // scheduler with the standalone Motion/Residual pipelines instead.
+        if ((c.aq & (1u << 22)) != 0u && c.partitions == 0u) paritySerial = makePipeline("parity_serial");
 
         RT("init: pipelines done");
         auto commandPoolInfo = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -720,6 +724,13 @@ struct EncoderGpu::Impl {
         if (paired || (intra && cabacSlices)) {
             c.slotWords = pairedSlotWords(c);
             c.sliceCount = (c.mbHeight + c.sliceRows - 1) / c.sliceRows;
+        }
+        // Partitioned parity P analysis needs one whole-frame CAVLC slice:
+        // neighbour prediction and entropy coding then see the same MB order
+        // as the x264 reference instead of artificial slice boundaries.
+        if (parity && !isB && !intra && c.partitions != 0u) {
+            c.sliceCount = 1u;
+            c.slotWords = idrSlotWords(c);
         }
 #ifdef WX_RING
         if (ringActive) RT("encode: ring selected");
