@@ -101,8 +101,9 @@ def main():
     cards = [
         ("Verified presets", f"{summary['verified_presets']} / {summary['total_presets']}", "Only fully gated presets count", GREEN),
         ("Work packages", f"{summary['verified_work_packages']} / {summary['total_work_packages']}", "P0–P10 delivery map", GREEN),
-        ("Test corpus", f"{summary['corpus_selected']} selected", data["corpus"]["source"], AMBER),
-        ("Reference", "PIN PENDING", data["reference"], AMBER),
+        ("Full golden cases", f"{summary.get('full_byte_identical_cases', 0)} / {summary.get('golden_cases', 0)}",
+         "Full Annex-B; decode/recon/repeat gates", GREEN),
+        ("Reference", data.get("reference_label", "PIN PENDING"), data["reference"], AMBER),
     ]
     for i, (title, value, note, accent) in enumerate(cards):
         x0 = margin + i * (card_width + gap)

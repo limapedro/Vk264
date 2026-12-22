@@ -25,9 +25,9 @@ A decode-clean stream or a matching average bitrate is **not** sufficient for by
 - PR base: `v0.3-asuka`.
 - Integration branch for this effort: `vibe/x264-parity`.
 - Vendored reference snapshot in this tree: `c24e06c2e184345ceb33eb20a15d1024d9fd3497` (`x264-vulkan/UPSTREAM-REVISION`).
-- The experimental Asuka/Hilbert documents also refer to a separate `x264-master` tree. Before golden-stream comparisons, choose one canonical reference and record its exact commit and build options.
+- Canonical reference for this effort: the vendored `x264-vulkan` snapshot at `c24e06c2e184345ceb33eb20a15d1024d9fd3497`, which identifies itself as x264 core 164. The installed FFmpeg uses core 165 and is not substituted for this reference. CI golden regeneration remains a separate gate.
 - Each increment gets its own branch and PR. Merge only after the relevant build, unit, reconstruction, determinism, and golden-stream checks pass.
-- The Hilbert parity implementation is integrated on `vibe/hilbert-parity-integration` and has been rerun here. Its ultrafast/superfast results are **SEI-stripped** evidence only; they do not count as full bitstream verification until the settings SEI and a canonical reference revision are pinned.
+- The Hilbert parity implementation and core-164 settings SEI are integrated on `vibe/hilbert-parity-integration` and have been rerun here. All eight early ultrafast/superfast cases match the retained full x264 streams; broader QP/corpus and CI reference regeneration are still required before marking the presets verified.
 - `harness/parity.py` is the reusable fixed-QP matrix runner and Annex-B comparator. It reports full and SEI-stripped hashes, first byte/NAL differences, clean decode, reconstruction, and deterministic repeats. `docs/parity-evidence.json` records the eight locally rerun early cases.
 
 ## 3. Preset matrix
@@ -36,8 +36,8 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 
 | Preset | Required x264 behaviors to mirror | Current Vk264 starting point | Initial status |
 |---|---|---|---|
-| ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Parity mode integrated; constrained early matrix is SEI-stripped exact | in progress; settings SEI/full stream pending |
-| superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Parity mode integrated with I4x4 analysis and subme=1 refinement | in progress; settings SEI/full stream pending |
+| ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Parity mode and core-164 SEI integrated; four full local golden cases pass | in progress; broader QP/corpus verification pending |
+| superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Parity mode, I4x4 analysis, subme=1 refinement and core-164 SEI integrated | in progress; broader QP/corpus verification pending |
 | veryfast | subme 2, lookahead 10, CABAC and default feature set | Not implemented as a preset | not started |
 | faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
 | fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |

@@ -2,19 +2,21 @@
   "schema": 1,
   "updated_utc": "2026-12-22",
   "base_branch": "v0.3-asuka",
-  "reference": "Vendored x264 c24e06c2; canonical golden-reference choice pending",
+  "reference": "Vendored x264 c24e06c2 (core 164); CI golden regeneration pending",
+  "reference_label": "CORE 164",
   "summary": {
     "verified_presets": 0,
     "total_presets": 10,
     "verified_work_packages": 0,
     "total_work_packages": 11,
+    "golden_cases": 8,
     "sei_stripped_verified_cases": 8,
-    "full_byte_identical_cases": 0,
+    "full_byte_identical_cases": 8,
     "corpus_selected": 7
   },
   "presets": [
-    {"name": "ultrafast", "status": "in_progress", "verified": false, "note": "4/4 cases match x264 after SEI stripping; settings SEI and canonical reference pin pending"},
-    {"name": "superfast", "status": "in_progress", "verified": false, "note": "4/4 cases match x264 after SEI stripping; settings SEI and canonical reference pin pending"},
+    {"name": "ultrafast", "status": "in_progress", "verified": false, "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"},
+    {"name": "superfast", "status": "in_progress", "verified": false, "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"},
     {"name": "veryfast", "status": "not_started", "verified": false, "note": "Next early-tier target"},
     {"name": "faster", "status": "not_started", "verified": false, "note": "Requires refs=2 and subme=4"},
     {"name": "fast", "status": "in_progress", "verified": false, "note": "Existing Vk264 fast is not x264-fast equivalent"},
@@ -26,8 +28,8 @@
   ],
   "work_packages": [
     {"id": "P0", "name": "Reference contract + golden harness", "status": "in_progress", "verified": false},
-    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "in_progress", "verified": false, "note": "Parity SPS/PPS/AUD paths integrated; x264 settings SEI is the remaining first difference"},
-    {"id": "P2", "name": "Early preset ladder", "status": "in_progress", "verified": false, "note": "Ultrafast/superfast SEI-stripped matrix passes; veryfast is next"},
+    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "in_progress", "verified": false, "note": "Core-164 settings SEI implemented; early full golden matrix passes"},
+    {"id": "P2", "name": "Early preset ladder", "status": "in_progress", "verified": false, "note": "Ultrafast/superfast full local golden matrix passes; veryfast is next"},
     {"id": "P3", "name": "Intra/transform/partitions", "status": "in_progress", "verified": false},
     {"id": "P4", "name": "Motion estimation + RD", "status": "in_progress", "verified": false},
     {"id": "P5", "name": "B-frames + lookahead", "status": "not_started", "verified": false},
@@ -46,5 +48,5 @@
   },
   "gates": ["decode_clean", "reconstruction_equal", "deterministic", "byte_identical"],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified. The integrated early matrix is exact after SEI stripping; full streams still differ by the missing x264 settings SEI."
+  "note": "No preset is counted as fully verified yet. The early matrix now matches full x264 streams locally; broader QP/corpus coverage and CI reference regeneration remain open."
 }
