@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "layout.glsl"
+
+// Parity only: raster prefix counts of intra MBs (x264 analyse.c
+// i_mb_count[I_16x16] term in the fast-intra gate), computed between
+// residual passes into BAux words [16+mb) (B-picture config uses [0..16)).
+layout(local_size_x=1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    uint cnt = 0u;
+    uint n = pc.mbWidth * pc.mbHeight;
+    for (uint mb = 0u; mb < n; ++mb) {
+        bWords[16u + mb] = cnt;
+        if (isIntraMb(mb)) ++cnt;
+    }
+}

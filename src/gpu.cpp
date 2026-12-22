@@ -103,7 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -298,20 +298,20 @@ struct EncoderGpu::Impl {
         VkDeviceSize sourceSize = (VkDeviceSize(c.width) * c.height * 3 / 2 + 3) & ~VkDeviceSize(3);
         VkDeviceSize mbCount = VkDeviceSize(c.mbWidth) * c.mbHeight;
         VkDeviceSize scratchSize = VkDeviceSize(c.slotWords) * 4 * (c.sliceCount + 1);
-        bool paired = c.sliceRows >= 2 && c.partitions == 0 && c.gop > 1;
+        bool paired = c.sliceRows >= 2 && c.partitions == 0 && (c.gop > 1 || (c.aq & (1u << 22)) != 0u);
         parallelCapable = paired;
         if (paired)
             scratchSize = std::max(scratchSize, VkDeviceSize(pairedSlotWords(c)) * 4 * ((c.mbHeight + c.sliceRows - 1) / c.sliceRows + 1));
         // SHADER-ABI: IDR frames collapse to one slice; reserve enough scratch
         // words for the whole frame in that one slot (two records: AUD/SPS/PPS
         // plus the picture slice).
-        if (c.gop > 1u)
+        if (c.gop > 1u || (c.aq & (1u << 22)) != 0u)
             scratchSize = std::max(scratchSize, VkDeviceSize(idrSlotWords(c)) * 4 * 2);
         if (parallelCapable) {
             scratchSize = std::max(scratchSize, parallelBytes(c, c.slotWords, c.sliceCount));
             if (paired)
                 scratchSize = std::max(scratchSize, parallelBytes(c, pairedSlotWords(c), (c.mbHeight + c.sliceRows - 1) / c.sliceRows));
-            if (c.gop > 1u) scratchSize = std::max(scratchSize, parallelBytes(c, idrSlotWords(c), 1));
+            if (c.gop > 1u || (c.aq & (1u << 22)) != 0u) scratchSize = std::max(scratchSize, parallelBytes(c, idrSlotWords(c), 1));
         }
 #ifdef WX_RING
         auto createRing = [&](Resource r, std::vector<Buffer>& out, VkDeviceSize size,
@@ -359,9 +359,9 @@ struct EncoderGpu::Impl {
         // Keep it host-visible so it can be cleared deterministically.
         createBuffer(Rate, 9 * sizeof(std::int32_t), storage, hostMemory);
         // B side channel: 16 config words, host-written per picture.
-        createBuffer(BAux, 16 * sizeof(std::uint32_t), storage | transferDst, deviceMemory);
+        createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
-        createBuffer(Vectors, mbCount * 10 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region, 16B/entry
+        createBuffer(Vectors, mbCount * 11 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
@@ -444,6 +444,10 @@ struct EncoderGpu::Impl {
         if (parallelCapable) {
             sliceOffsets = makePipeline("slice_offsets");
             sliceBodies = makePipeline("slice_bodies");
+            // Parity byte-repack (shaders/repack.comp): removes inter-slot
+            // word padding so the stream matches x264 byte-for-byte.
+            if ((c.aq & (1u << 22)) != 0u) repack = makePipeline("repack");
+            if ((c.aq & (1u << 22)) != 0u) parityCounts = makePipeline("parity_counts");
             for (int i = 0; i < 3; ++i) {
                 auto name = "slice_epb" + std::to_string(i);
                 sliceEpb[i] = makePipeline(name.c_str());
@@ -618,24 +622,58 @@ struct EncoderGpu::Impl {
 
     // SHADER-ABI: a whole-frame IDR slice keeps intra prediction legal, but
     // one workgroup would serially walk 8160 MBs at 1080p (~60 ms).  Diagonal
-    // waves (x+y=wave) are independent because every MB depends only on the
-    // MBs to its left and above, which the previous wave completed.  Barriers
+    // waves (w=2y+x) are independent because every MB depends on its left,
+    // above, topleft and topright neighbours, all in earlier waves.  Barriers
     // between waves reproduce raster-order reconstruction byte for byte.
     void dispatchIdrWaves(const FrameConfig& c) {
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
-        std::uint32_t waves = c.mbWidth + c.mbHeight - 1u;
+        std::uint32_t waves = c.mbWidth + 2u * (c.mbHeight - 1u);
         for (std::uint32_t wave = 0u; wave < waves; ++wave) {
-            std::uint32_t first = wave >= c.mbHeight ? wave - c.mbHeight + 1u : 0u;
-            std::uint32_t last = std::min(c.mbWidth - 1u, wave);
+            std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
+            std::uint32_t yMax = std::min(c.mbHeight - 1u, wave / 2u);
             vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
-            vkCmdDispatch(commands, last - first + 1u, 1, 1);
+            vkCmdDispatch(commands, yMax - yMin + 1u, 1, 1);
             if (wave + 1u < waves) barrier(compute, write, compute, read | write);
         }
         if (timestamps) vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, Residual + 1);
+    }
+
+    // Parity P frames: x264's raster-causal analyse/encode order means an
+    // MB's dia search and probe/intra decisions read neighbours' FINAL
+    // MVs/types. Interleave Motion and Residual waves with pc.idrWave as
+    // the wave index. Wavefront w = 2*y + x (skewed): left/top/topleft are
+    // in waves w-1/w-2/w-3 and topright (x+1,y-1) in wave w-1, so every
+    // neighbour is final before the MB runs (plain x+y diagonals would
+    // put topright in the same wave).
+    void dispatchParityPWaves(const FrameConfig& c, bool secondPass) {
+        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
+        constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
+        if (secondPass) {
+            // Re-push the full config (aq bit 23 set by the caller: use the
+            // exact raster intra prefix counts from parity_counts).
+            vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
+        }
+        std::uint32_t waves = c.mbWidth + 2u * (c.mbHeight - 1u);
+        for (std::uint32_t wave = 0u; wave < waves; ++wave) {
+            std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
+            std::uint32_t yMax = std::min(c.mbHeight - 1u, wave / 2u);
+            std::uint32_t count = yMax - yMin + 1u;
+            vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                               offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Motion]);
+            vkCmdDispatch(commands, count, 1, 1);
+            barrier(compute, write, compute, read | write);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
+            vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                               offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
+            vkCmdDispatch(commands, count, 1, 1);
+            barrier(compute, write, compute, read | write);
+        }
     }
 
     EncodedFrame encode(FrameConfig c, const PictureInfo& pic = {}) {
@@ -660,11 +698,18 @@ struct EncoderGpu::Impl {
         bool intra = !isB && (bEnabled ? c.frameIndex == 0u
                                        : c.frameIndex % c.gop == 0u);
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
-        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u));
+        bool parity = (c.aq & (1u << 22)) != 0u;
+        // Parity: x264 ultrafast writes one slice per picture; collapse the
+        // P slice layout to the whole frame (buffer reservations for the
+        // whole-frame slot already exist for parity IDR).
+        if (parity && !isB) c.sliceRows = c.mbHeight;
+        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u) || (parity && intra));
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
         // keeps intra prediction within the slice boundary (H.264 8.3.1).
-        const bool cabacSlices = (c.aq & (1u << 20)) != 0u && c.sliceRows >= 2u && c.partitions == 0u;
-        if (intra && c.gop > 1u && !cabacSlices) {
+        // Parity mode: IDR is one whole-frame slice even in CABAC mode
+        // (x264 sliced_threads=0 equivalent), regardless of GOP length.
+        const bool cabacSlices = (c.aq & (1u << 20)) != 0u && c.sliceRows >= 2u && c.partitions == 0u && !(parity && intra);
+        if (intra && (c.gop > 1u || parity) && !cabacSlices) {
             c.sliceCount = 1u;
             c.slotWords = idrSlotWords(c);
         }
@@ -727,9 +772,27 @@ struct EncoderGpu::Impl {
         auto mbCount = c.mbWidth * c.mbHeight;
         bool pyramid = !intra && !isB && c.motionRadius >= 4;
         dispatch(Pyramid, pyramid ? (c.mbWidth + 3) / 4 : 0, (c.mbHeight + 1) / 2);
-        bool filter = !intra && !isB && c.subpel && c.motionRadius;
+        bool filter = !intra && !isB && ((c.subpel && c.motionRadius) || (parity && ((c.aq >> 26) & 15u) >= 1u));
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
+        bool parityP = parity && !intra && !isB;
+        if (parityP) {
+            dispatchParityPWaves(c, false);
+            // Exact raster intra-prefix counts for the fast-intra gate need
+            // final types of raster-previous MBs, some in later waves: run
+            // the counts kernel after pass 1 and re-run the waves with the
+            // exact counts (aq bit 23). Two extra passes settle the count
+            // fixed point on all fixtures tested (pass types converge).
+            for (int pass = 0; pass < 2 && parityCounts != VK_NULL_HANDLE; ++pass) {
+                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
+                vkCmdDispatch(commands, 1, 1, 1);
+                barrier(compute, write, compute, read | write);
+                FrameConfig c2 = c;
+                c2.aq |= (1u << 23);
+                dispatchParityPWaves(c2, true);
+            }
+        }
+        else {
         dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 9 : 1);
         barrier(compute, write, compute, read | write);
         bool spatial = pyramid && c.partitions == 0 && c.subpel;
@@ -743,10 +806,11 @@ struct EncoderGpu::Impl {
         // CAVLC nC context, and the motion predictor).  One workgroup per
         // slice keeps slices parallel while removing cross-workgroup races;
         // the shader emits a buffer memory barrier between consecutive MBs.
-        if (intra && c.gop > 1u && !cabacSlices) dispatchIdrWaves(c);
+        if (intra && (c.gop > 1u || parity) && !cabacSlices) dispatchIdrWaves(c);
         else dispatch(Residual, c.sliceCount);
+        }
         barrier(compute, write, compute, read | write);
-        bool flatIntra = paired && c.flatIntra;
+        bool flatIntra = paired && c.flatIntra && !parity; // parity: x264 has no flat-intra conversion stage
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
         if (flatIntra) barrier(compute, write, compute, read | write);
         bool mbFlags = paired || isB;
@@ -781,9 +845,23 @@ struct EncoderGpu::Impl {
         dispatch(Scan, 1);
         barrier(compute, write, compute, read | write);
         dispatch(Assemble, c.sliceCount + 1);
+        if (parity && parallelSlices && repack != VK_NULL_HANDLE) {
+            barrier(compute, write, compute, read | write);
+            dispatchPipeline(repack, 1, 1);
+            barrier(compute, write, compute, read | write);
+        }
         if (buffers[ReadRecon].mapped) {
             barrier(compute, write, transfer, VK_ACCESS_TRANSFER_READ_BIT);
             copy(Recon, ReadRecon, slot * referenceStride);
+        }
+        if (parityP) {
+            // Parity: snapshot this frame's mvr mirror (seed region) as the
+            // previous frame's temporal-candidate source for the next frame.
+            barrier(compute, write, transfer, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferCopy region{VkDeviceSize(9) * mbCount * 16, VkDeviceSize(10) * mbCount * 16,
+                                VkDeviceSize(mbCount) * 16};
+            vkCmdCopyBuffer(commands, buffers[Vectors].handle, buffers[Vectors].handle, 1, &region);
+            barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
         }
         barrier(compute | transfer, write | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         check(vkEndCommandBuffer(commands), "vkEndCommandBuffer");
@@ -816,6 +894,12 @@ struct EncoderGpu::Impl {
         EncodedFrame result{reinterpret_cast<const char*>(output + 4), output[0], output[2] & 255u,
                             output[3] & 65535u, output[2] >> 8u, output[3] >> 16u,
                             static_cast<const char*>(buffers[ReadRecon].mapped), {}};
+        if ((c.aq & (1u << 22)) != 0u) {
+            // Parity: scan reports word-granular length; x264 streams end at
+            // the last RBSP byte. Trailing zero bytes are never RBSP content
+            // (the stop bit is set in the final byte), so trim them.
+            while (result.bytes > 0 && result.annexB[result.bytes - 1] == 0) --result.bytes;
+        }
         WX_PROF_ADD(outParse);
         WX_PROF_START(query);
         if (timestamps) {

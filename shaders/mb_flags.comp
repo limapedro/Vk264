@@ -18,8 +18,9 @@ void main() {
         uint ref = referenceIndex(mb);
         uint pattern = patterns(mb * mbCoefficients);
         bool intra = isIntraMb(mb);
-        bool isSkip = !bFrame() && !intra && ref == 0u && pattern == 0u &&
-            all(equal(matches[mb * MATCH_STRIDE].mv, pairedPredictor(mb, local, 0, true)));
+        bool isSkip = parityMode() ? ((matches[mb * MATCH_STRIDE].mode & 0x80000000u) != 0u)
+                                   : (!bFrame() && !intra && ref == 0u && pattern == 0u &&
+             all(equal(matches[mb * MATCH_STRIDE].mv, pairedPredictor(mb, local, 0, true))));
         mbSyntax[mb].x = pattern | (isSkip ? mbSkipFlag : 0u);
         // Intra MBs reaching this pass are flat-intra conversions in P/B
         // slices: residual ran the inter AQ branch for them and wrote the

@@ -27,7 +27,8 @@ A decode-clean stream or a matching average bitrate is **not** sufficient for by
 - Vendored reference snapshot in this tree: `c24e06c2e184345ceb33eb20a15d1024d9fd3497` (`x264-vulkan/UPSTREAM-REVISION`).
 - The experimental Asuka/Hilbert documents also refer to a separate `x264-master` tree. Before golden-stream comparisons, choose one canonical reference and record its exact commit and build options.
 - Each increment gets its own branch and PR. Merge only after the relevant build, unit, reconstruction, determinism, and golden-stream checks pass.
-- Do not count the reported ultrafast/superfast results on `origin/hilbert` as verified until they are integrated and rerun here.
+- The Hilbert parity implementation is integrated on `vibe/hilbert-parity-integration` and has been rerun here. Its ultrafast/superfast results are **SEI-stripped** evidence only; they do not count as full bitstream verification until the settings SEI and a canonical reference revision are pinned.
+- `harness/parity.py` is the reusable fixed-QP matrix runner and Annex-B comparator. It reports full and SEI-stripped hashes, first byte/NAL differences, clean decode, reconstruction, and deterministic repeats. `docs/parity-evidence.json` records the eight locally rerun early cases.
 
 ## 3. Preset matrix
 
@@ -35,8 +36,8 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 
 | Preset | Required x264 behaviors to mirror | Current Vk264 starting point | Initial status |
 |---|---|---|---|
-| ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Vk264 `fast` can be constrained, but no parity mode in this branch | foundation only; unmerged Hilbert report not counted |
-| superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Partial I4x4/RD infrastructure exists in Asuka/Hilbert history | foundation only |
+| ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Parity mode integrated; constrained early matrix is SEI-stripped exact | in progress; settings SEI/full stream pending |
+| superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Parity mode integrated with I4x4 analysis and subme=1 refinement | in progress; settings SEI/full stream pending |
 | veryfast | subme 2, lookahead 10, CABAC and default feature set | Not implemented as a preset | not started |
 | faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
 | fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |
@@ -159,7 +160,23 @@ For golden comparisons, additionally run the parity harness for every applicable
 - identical repeated-encode hashes;
 - no previously passing test regressions.
 
-## 7. Dashboard maintenance
+## 7. Golden-stream matrix runner
+
+```powershell
+python harness/parity.py `
+  --encoder build/Release/vk264.exe --reference /path/to/pinned/x264.exe `
+  --input D:\Videos\clip.yuv --out build/parity/run `
+  --width 720 --height 1280 --frames 1 120 --fps 24 --qp 30 --gop 120 `
+  --presets ultrafast superfast --entropies cavlc cabac --check-recon
+```
+
+Use `--require full` for the acceptance gate (the default). `--require
+sei-stripped` is only a diagnostic mode and must not be used to mark a preset
+verified. A local golden manifest can be supplied with repeated
+`--golden preset:entropy:frames[:sei-stripped]=path` arguments when the
+reference executable is not available.
+
+## 8. Dashboard maintenance
 
 Edit `docs/parity_progress.json` with verified counts and statuses, then run:
 
@@ -169,7 +186,7 @@ python tools/render_parity_dashboard.py
 
 The script uses Pillow and writes `docs/parity-progress.png`. Do not mark a preset verified from a branch report alone; record the commit and test evidence in the JSON note.
 
-## 8. PR sequence
+## 9. PR sequence
 
 1. P0 harness/map/dashboard.
 2. P1 header and early-tier increments.
