@@ -7,7 +7,7 @@ const int chromaMap[22] = int[22](29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,3
 // PPS signals chroma_qp_index_offset = -2 (as x264 does), so the decoder
 // derives qPC from clip(slice_qp - 2) through the chroma QP table; the
 // encoder must quantize chroma with exactly that effective QP.
-int chromaQp(int qp) { int q = clamp(qp - 2, 0, 51); return q < 30 ? q : chromaMap[q - 30]; }
+int chromaQp(int qp) { int q = clamp(qp - (parityMode() ? 0 : 2), 0, 51); return q < 30 ? q : chromaMap[q - 30]; }
 int category(int index) { return (index & 1) + ((index >> 2) & 1); }
 
 // master: common/set.c:28-29 SHIFT/DIV macros; :81-83 deadzone factors;

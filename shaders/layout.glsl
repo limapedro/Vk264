@@ -57,6 +57,9 @@ layout(std430, binding=14) buffer BAux { uint bWords[]; };
 bool bEnabled() { return (pc.aq & (1u << 19u)) != 0u; }
 // bit 20: native CABAC entropy (vs CAVLC). Set by the host CLI (--cabac 1).
 bool cabacMode() { return (pc.aq & (1u << 20u)) != 0u; }
+bool transform8Mode() { return (pc.aq & (1u << 24u)) != 0u; } // x264 b_transform_8x8 (never set yet)
+bool intra46Mode() { return (pc.aq & (1u << 25u)) != 0u; } // parity: x264 analyse I4x4/I8x8 flags set
+uint paritySubme() { return (pc.aq >> 26u) & 15u; } // parity: x264 i_subpel_refine
 bool trellisMode() { return (pc.aq & (1u << 21u)) != 0u; }
 bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
 uint bList0() { return bWords[1]; }
@@ -90,8 +93,22 @@ const uint mbIntraMode = 32u;
 // intra prediction syntax value (V=0, H=1, DC=2, Plane=3).  x264 uses the
 // same numbering (common/predict.h:53-60, common/tables.c x264_mb_pred_mode16x16_fix).
 const uint mbIntraModeBits = 6u;
+// Parity I4x4: matches mode bit 14 marks an I_4x4 MB; the 16 block pred
+// modes (syntax values, scan8 order) are packed 4 bits each into the
+// partition-1 match slot mv (x = modes 0..7, y = modes 8..15).
+const uint mbI4x4Flag = 1u << 14;
+bool isI4x4Mb(uint mb) { return (matches[MATCH_STRIDE * mb].mode & mbI4x4Flag) != 0u; }
+int i4x4Mode(uint mb, int sidx) {
+    ivec2 p = matches[MATCH_STRIDE * mb + 1u].mv;
+    uint w = sidx < 8 ? uint(p.x) : uint(p.y);
+    return int((w >> (4 * (sidx & 7))) & 15u);
+}
 
 bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) == 0u; }
+// Parity mode (aq bit 22, --parity): byte-exact x264 stream construction.
+// Header fields and IDR QP follow x264 set.c/ratecontrol.c exactly instead
+// of Vk264 defaults. Default (bit clear) streams are unchanged.
+bool parityMode() { return (pc.aq & (1u << 22u)) != 0u; }
 // SHADER: IDR pictures use one entire-frame slice (gpu.cpp sets sliceCount=1)
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:
@@ -99,14 +116,21 @@ bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) 
 // Exception: CABAC mode slices IDR pictures into paired rows (like P
 // slices) so the serial CABAC chains run in parallel; prediction/context
 // neighbours then follow the same slice boundaries as a decoder sees.
-bool idrWholeFrame() { return idr() && pc.gop > 1u && !cabacMode(); }
+bool idrWholeFrame() { return idr() && (parityMode() || (pc.gop > 1u && !cabacMode())); }
 bool separateIdrBudget() { return idr() && pc.gop > 1u; }
 int frameQp() {
     // SHADER-ABI: the offline planner pushes every frame's QP up front, so no
     // feedback between frames is needed (and the host ring may stay enabled).
     if (pc.twoPass != 0u && pc.plannedQp != 0u)
         return clamp(int(pc.plannedQp) - 1, 0, 51);
-    if (pc.targetBits == 0u) return int(pc.initialQp);
+    if (pc.targetBits == 0u) {
+        int q = int(pc.initialQp);
+        // Parity (x264 ratecontrol.c:821-824, CQP): ip_offset =
+        // 6*log2(f_ip_factor=1.4) = 2.907; IDR qp = clip(qp - ip_offset + 0.5)
+        // truncates to qp-3 for every qp >= 0 (clamped at 0).
+        if (parityMode() && idr()) q = max(q - 3, 0);
+        return q;
+    }
     int offset = separateIdrBudget() ? rc.idrQpOffset : rc.interQpOffset;
     return clamp(int(pc.initialQp) + offset, 0, 51);
 }

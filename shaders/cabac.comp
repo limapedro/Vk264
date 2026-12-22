@@ -47,10 +47,11 @@ int packedNeighbourCbp(uint nmb) {
     // four groups set when any AC block is coded, not the per-group pattern.
     // The following MB's cbp_luma/chroma contexts read bits1-3 of this word;
     // per-group bits desynchronise CABAC after an intra MB in a P slice.
-    if (isIntraMb(nmb)) packed = (packed & ~15) | ((packed & 15) != 0 ? 15 : 0);
+    if (isIntraMb(nmb) && !isI4x4Mb(nmb)) packed = (packed & ~15) | ((packed & 15) != 0 ? 15 : 0);
     // Bit8 is the luma-DC nnz flag: only intra16 neighbours decode a DC
-    // block (FFmpeg cbp_table bit8 stays 0 for inter neighbours).
-    bool dc = isIntraMb(nmb) && dcBlockNz(base);
+    // block (FFmpeg cbp_table bit8 stays 0 for inter/I4x4 neighbours;
+    // I4x4 DC slots hold stale data from previous frames in Vk's buffer).
+    bool dc = isIntraMb(nmb) && !isI4x4Mb(nmb) && dcBlockNz(base);
     if (dc) packed |= 256;
     if (chromaDcNz(base, 0)) packed |= 512;
     if (chromaDcNz(base, 1)) packed |= 1024;
@@ -128,6 +129,12 @@ void main() {
     uint rawBase = parallelRawBase(slot);
     uint headerBits = scratchWords[meta + 2u];
     uint byteStart = (headerBits + 7u) / 8u; // alignment padding bits remain zero (buffer is zero-filled)
+    if (parityMode()) {
+        // Parity: x264 pads CABAC alignment with one bits
+        // (cabac_byte_alignment). IDR at matched params is already aligned.
+        for (uint b = headerBits; b < byteStart * 8u; ++b)
+            scratchWords[rawBase + (b >> 5u)] |= 1u << (31u - (b & 31u));
+    }
     cabacInitContexts(idr() ? 1 : 0, frameQp(), 0);
     cabacInit();
 
@@ -173,17 +180,46 @@ void main() {
             }
         }
 
+        bool mbI4 = mbIntra && isI4x4Mb(mb);
         if (mbIntra) {
             int predMode = int(intra16Mode(mb));
             int chromaMode = int(chromaPredMode(mb));
             int chromaCtx = 64 + (left && chromaPredMode(mb - 1u) != 0u ? 1 : 0) +
                              (top && chromaPredMode(mb - pc.mbWidth) != 0u ? 1 : 0);
-            if (intraSlice) {
+            if (mbI4) {
+                // x264 cabac_mb_header_i: ctx0 bin 0 (no terminal), then
+                // 16 pred modes in scan8 order, then chroma pred mode.
+                if (intraSlice) {
+                    int ctxOff = (left && isIntraMb(mb - 1u) && !isI4x4Mb(mb - 1u) ? 1 : 0) +
+                                 (top && isIntraMb(mb - pc.mbWidth) && !isI4x4Mb(mb - pc.mbWidth) ? 1 : 0);
+                    cabacDecision(3 + ctxOff, 0);
+                } else {
+                    cabacDecision(14, 1);
+                    cabacDecision(17, 0);
+                }
+                const int scan8x[16] = int[16](0,1,0,1,2,3,2,3,0,1,0,1,2,3,2,3);
+                const int scan8y[16] = int[16](0,0,1,1,0,0,1,1,2,2,3,3,2,2,3,3);
+                for (int s = 0; s < 16; ++s) {
+                    int bx = scan8x[s], by = scan8y[s];
+                    int ma = bx > 0 ? i4x4Mode(mb, (by >> 1) * 8 + ((bx - 1) >> 1) * 4 + (by & 1) * 2 + ((bx - 1) & 1))
+                                    : (left ? (isI4x4Mb(mb - 1u) ? i4x4Mode(mb - 1u, (by >> 1) * 8 + 4 + (by & 1) * 2 + 1) : 2) : -1);
+                    int mbv = by > 0 ? i4x4Mode(mb, ((by - 1) >> 1) * 8 + (bx >> 1) * 4 + ((by - 1) & 1) * 2 + (bx & 1))
+                                     : (top ? (isI4x4Mb(mb - pc.mbWidth) ? i4x4Mode(mb - pc.mbWidth, 8 + (bx >> 1) * 4 + 2 + (bx & 1)) : 2) : -1);
+                    int pred = min(ma, mbv);
+                    if (pred < 0) pred = 2;
+                    cabacIntra4x4PredMode(pred, i4x4Mode(mb, s));
+                }
+                cabacIntraChromaPredMode(chromaCtx, chromaMode);
+                cabacCbpLuma(cbpLuma, cbpLft, cbpTop);
+                cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
+            } else if (intraSlice) {
                 // FFmpeg/x264 decode_cabac_intra_mb_type: the first bin's
                 // ctx counts intra16x16 neighbours; following mb_type ctxs
                 // are fixed (state += 2 is from ctx_base, not ctx_base+ctx).
-                int ctxOff = (left && isIntraMb(mb - 1u) ? 1 : 0) +
-                             (top && isIntraMb(mb - pc.mbWidth) ? 1 : 0);
+                // x264 cabac_mb_header_i: ctx counts neighbours that are
+                // intra16 (i.e. intra and not I_4x4).
+                int ctxOff = (left && isIntraMb(mb - 1u) && !isI4x4Mb(mb - 1u) ? 1 : 0) +
+                             (top && isIntraMb(mb - pc.mbWidth) && !isI4x4Mb(mb - pc.mbWidth) ? 1 : 0);
                 cabacMbTypeIntraI16(3 + ctxOff, 6, 7, 8, 9, 10, predMode, cbpLuma, cbpChroma, chromaMode, chromaCtx);
             } else {
                 cabacDecision(14, 1);
@@ -207,7 +243,9 @@ void main() {
             cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
         }
 
-        if (cbpLuma != 0 || cbpChroma != 0 || mbIntra) {
+        // x264 macroblock_write_cabac_internal gate: qpd+residual only when
+        // cbp nonzero or I_16x16 (empty I4x4 skips qpd entirely).
+        if (cbpLuma != 0 || cbpChroma != 0 || (mbIntra && !mbI4)) {
             // master: encoder/cabac.c:150-186 cabac_qp_delta.
             // MbFlags (which packs per-MB QP) is not dispatched for IDR
             // slices, so the pack is stale there and intra quantizes at
@@ -217,7 +255,10 @@ void main() {
             int dqp = mbQpVal - lastQp;
             // master: cabac.c:158 uses cbp[] incl. DC-nnz bits 8/9/10
             // (macroblock.c:947-951) — suppress only when truly empty.
-            bool suppressed = mbIntra && pattern == 0u && !dcNz
+            // x264 cabac_qp_delta (encoder/cabac.c): empty I16 (cbp[]==0
+            // incl. DC bits) with i_qp>i_last_qp forces dqp=0 and keeps
+            // i_last_qp; the terminator bin is always written.
+            bool suppressed = mbIntra && !mbI4 && pattern == 0u && !dcNz
                 && !chromaDcNz(base, 0) && !chromaDcNz(base, 1) && mbQpVal > lastQp;
             if (suppressed) dqp = 0;
             int ctx = (lastDqp != 0 && (prevIntra || (prevPattern & 63u) != 0u)) ? 1 : 0;
@@ -235,7 +276,50 @@ void main() {
             cabacDecision(60 + ctx, 0);
             lastDqp = dqp;
             if (!suppressed) lastQp = mbQpVal;
-            if (mbIntra) {
+            if (mbIntra && mbI4) {
+                // I4x4: no DC block; per-8x8-group cbf flags over cat-2
+                // blocks (cabac_block_residual_cbf ... DCT_LUMA_4x4, b_intra=1).
+                if (cbpLuma != 0) {
+                    for (int b = 0; b < 16; ++b) {
+                        if ((cbpLuma & (1 << (b >> 2))) == 0) continue;
+                        int nza = nnzLeftLuma(base, b, left, 64);
+                        int nzb = nnzTopLuma(base, b, top, 64);
+                        int ctx = 93 + 2 * (nzb != 0 ? 1 : 0) + (nza != 0 ? 1 : 0); // cat2 base (cabac.c base_ctx)
+                        if (nz(base, lumaOrder[b]) != 0) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(2, ibase + 16 * lumaOrder[b], 16);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                }
+                if (cbpChroma != 0) {
+                    for (int j = 0; j < 2; ++j) {
+                        int nza = cbpLft != -1 ? ((cbpLft >> (9 + j)) & 1) : 1;
+                        int nzb = cbpTop != -1 ? ((cbpTop >> (9 + j)) & 1) : 1;
+                        int ctx = 97 + 2 * nzb + nza;
+                        if (chromaDcNz(base, j)) {
+                            cabacDecision(ctx, 1);
+                            cabacResidualBlock(3, ibase + 400 + 4 * j, 4);
+                        } else {
+                            cabacDecision(ctx, 0);
+                        }
+                    }
+                    if (cbpChroma == 2) {
+                        for (int b = 16; b < 24; ++b) {
+                            int nza = nnzLeftChroma(base, b, left, 64);
+                            int nzb = nnzTopChroma(base, b, top, 64);
+                            int ctx = 101 + 2 * (nzb != 0 ? 1 : 0) + (nza != 0 ? 1 : 0);
+                            if (nz(base, b) != 0) {
+                                cabacDecision(ctx, 1);
+                                cabacResidualBlock(4, ibase + 16 * b, 15);
+                            } else {
+                                cabacDecision(ctx, 0);
+                            }
+                        }
+                    }
+                }
+            } else if (mbIntra) {
                 int dcCtx = 85 + 2 * ((cbpTop >> 8) & 1) + ((cbpLft >> 8) & 1);
                 cabacDecision(dcCtx, dcNz ? 1 : 0);
                 if (dcNz) cabacResidualBlock(0, ibase + 384, 16);

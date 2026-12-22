@@ -183,13 +183,16 @@ void main() {
     // (DC-only) would change that prediction for a right/below/below-right
     // RD-intra neighbour in the decoder.  Skip conversions on or adjacent
     // to residual-stage intra MBs.
+    // Hilbert (determinism): guard reads are scoped to neighbours inside
+    // THIS slice (local index i).  Cross-slice neighbours never predict
+    // from this MB (top/left are unavailable across slices), and reading
+    // their mode here would race with their own workgroup's writes.
     for (uint i = lane; i < count; i += 32u) {
         uint mb = first + i;
-        uint col = mb % pc.mbWidth, row = mb / pc.mbWidth;
         bool nearIntra = isIntraMb(mb)
-            || (col + 1u < pc.mbWidth && isIntraMb(mb + 1u))
-            || (row + 1u < pc.mbHeight && isIntraMb(mb + pc.mbWidth))
-            || (col + 1u < pc.mbWidth && row + 1u < pc.mbHeight && isIntraMb(mb + pc.mbWidth + 1u));
+            || (i + 1u < count && isIntraMb(mb + 1u))
+            || (i + pc.mbWidth < count && isIntraMb(mb + pc.mbWidth))
+            || (i + pc.mbWidth + 1u < count && isIntraMb(mb + pc.mbWidth + 1u));
         work[i] = uint(!nearIntra && candidate(mb));
     }
     barrier();

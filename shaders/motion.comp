@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #include "layout.glsl"
+#include "rdcost.glsl"
 
 layout(local_size_x=32) in;
 shared uint costs[32];
@@ -88,7 +89,271 @@ ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int gw, int 
     return clamp(candidate, -limit, limit);
 }
 
+// x264 common/mc.c hpel_filter (6-tap (1,-5,20,20,-5,1)/32) sample at a
+// fullpel ref position; htype 0=full, 1=h-half, 2=v-half, 3=diag-half.
+int parityHalfRef(ivec2 xy, int htype) {
+    if (htype == 0) return refPixelAt(0, xy, pc.previousWords);
+    const int tap[6] = int[6](1, -5, 20, 20, -5, 1);
+    if (htype == 1 || htype == 2) {
+        int s = 0;
+        for (int i = 0; i < 6; ++i)
+            s += tap[i] * refPixelAt(0, xy + (htype == 1 ? ivec2(i - 2, 0) : ivec2(0, i - 2)), pc.previousWords);
+        return clamp((s + 16) >> 5, 0, 255);
+    }
+    int s = 0;
+    for (int j = 0; j < 6; ++j) {
+        int row = 0;
+        for (int i = 0; i < 6; ++i) row += tap[i] * refPixelAt(0, xy + ivec2(i - 2, j - 2), pc.previousWords);
+        s += tap[j] * row;
+    }
+    return clamp((s + 512) >> 10, 0, 255);
+}
+
+// Quarterpel sample: average of two halfpel samples (x264 mc_luma get_ref).
+int paritySubpelRef(ivec2 xy, ivec2 mv) {
+    ivec2 base = xy + (mv >> 2), frac = mv & 3;
+    bool oddX = (frac.x & 1) != 0, oddY = (frac.y & 1) != 0;
+    int horizontal = frac.x >> 1, vertical = (frac.y >> 1) * 2;
+    if (!oddX && !oddY) return parityHalfRef(base, horizontal + vertical);
+    int a, b;
+    if (oddX && oddY) {
+        a = parityHalfRef(base + ivec2(0, frac.y == 3 ? 1 : 0), 1);
+        b = parityHalfRef(base + ivec2(frac.x == 3 ? 1 : 0, 0), 2);
+    } else if (oddX) {
+        a = parityHalfRef(base, horizontal + vertical);
+        b = parityHalfRef(base + ivec2(horizontal, 0), (1 - horizontal) + vertical);
+    } else {
+        a = parityHalfRef(base, horizontal + vertical);
+        b = parityHalfRef(base + ivec2(0, vertical / 2), horizontal + (2 - vertical));
+    }
+    return (a + b + 1) >> 1;
+}
+
+int paritySad16(ivec2 origin, ivec2 mvQ) {
+    int s = 0;
+    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+        ivec2 xy = origin + ivec2(xx, yy);
+        s += abs(srcPixel(0, xy) - paritySubpelRef(xy, mvQ));
+    }
+    return s;
+}
+
 void main() {
+    uint part0 = gl_WorkGroupID.y;
+    // Parity P: x264 ultrafast ME = dia search (encoder/me.c
+    // x264_me_search_ref, X264_ME_DIA) over final neighbour MVs. One lane
+    // runs the candidate loop; the host dispatches diagonal Motion+Residual
+    // waves so neighbour matches are final (see gpu.cpp dispatchParityPWaves).
+    if (parityMode() && !idr() && !bFrame() && part0 == 0u) {
+        if (gl_LocalInvocationID.x == 0u) {
+            uint wave = pc.idrWave;
+            uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
+            uint mby = yMin + gl_WorkGroupID.x;
+            uint mbx = wave - 2u * mby;
+            uint mb = mby * pc.mbWidth + mbx;
+            ivec2 origin = mbOrigin(mb, 0);
+            // Final neighbour MV/type (cache semantics: skip -> its pskip MV
+            // stored in matches.mv; intra -> (0,0) stored, ref -2).
+            bool hasL = mbx > 0u, hasT = mby > 0u;
+            bool hasTR = hasT && mbx + 1u < pc.mbWidth;
+            bool hasTL = hasT && hasL;
+            ivec2 mvL = hasL ? matches[(mb - 1u) * MATCH_STRIDE].mv : ivec2(0);
+            ivec2 mvT = hasT ? matches[(mb - pc.mbWidth) * MATCH_STRIDE].mv : ivec2(0);
+            ivec2 mvTR = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE].mv : ivec2(0);
+            ivec2 mvTL = hasTL ? matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE].mv : ivec2(0);
+            // x264 cache refs: intra neighbour = -1, frame-border = -2
+            // (only -2 triggers the topright->topleft fallback below).
+            int refL = !hasL ? -2 : (isIntraMb(mb - 1u) ? -1 : 0);
+            int refT = !hasT ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
+            int refTR = !hasTR ? -2 : (isIntraMb(mb - pc.mbWidth + 1u) ? -1 : 0);
+            int refTL = !hasTL ? -2 : (isIntraMb(mb - pc.mbWidth - 1u) ? -1 : 0);
+            if (refTR == -2) { refTR = refTL; mvTR = mvTL; }
+            // x264_mb_predict_mv_16x16 (common/mvpred.c)
+            ivec2 mvp;
+            int cnt = int(refL == 0) + int(refT == 0) + int(refTR == 0);
+            if (cnt > 1) mvp = medianMv(mvL, mvT, mvTR);
+            else if (cnt == 1) mvp = refL == 0 ? mvL : (refT == 0 ? mvT : mvTR);
+            else if (refT == -2 && refTR == -2 && refL != -2) mvp = mvL;
+            else mvp = medianMv(mvL, mvT, mvTR);
+            // MV limits (encoder/analyse.c:330-396, i_mv_range=512, border 6)
+            int fmv = 4 * 512;
+            int mnx = max(4 * (-16 * int(mbx) - 24), -fmv);
+            int mxx = min(4 * (16 * (int(pc.mbWidth - mbx - 1u) + 24)), fmv - 1);
+            int mny = max(4 * (-16 * int(mby) - 24), -fmv);
+            int mxy = min(4 * (16 * (int(pc.mbHeight - mby - 1u) + 24)), fmv - 1);
+            int limX0 = (mnx >> 2) + 6, limX1 = (mxx >> 2) - 6;
+            int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
+            int qp = frameQp();
+            // SAD at fullpel candidate (fpelcmp PIXEL_16x16 = SAD at subme<=1)
+            // (lambda-defined via costMv table below as a captured function is
+            // not possible in GLSL; inline loop via a macro-free pattern.)
+            int bx = clamp((mvp.x + 2) >> 2, limX0, limX1);
+            int by = clamp((mvp.y + 2) >> 2, limY0, limY1);
+            int bcost = 0;
+            for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                ivec2 xy = origin + ivec2(xx, yy);
+                bcost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(bx, by), pc.previousWords));
+            }
+            // Spatial candidates (mvr semantics: skip/intra neighbour -> 0),
+            // predictor_roundclip: round to fullpel, drop (0,0) and predictor.
+            // Spatial candidates from mvr[] (encoder/mvpred.c SET_MVP reads):
+            // neighbours' ME MVs regardless of final type (intra keeps its
+            // discarded ME MV; probe-skip neighbours were zeroed in residual).
+            ivec2 candQ[4];
+            candQ[0] = hasL ? matches[motionSeedIndex(mb - 1u)].mv : ivec2(0);
+            candQ[1] = hasT ? matches[motionSeedIndex(mb - pc.mbWidth)].mv : ivec2(0);
+            candQ[2] = hasTL ? matches[motionSeedIndex(mb - pc.mbWidth - 1u)].mv : ivec2(0);
+            candQ[3] = hasTR ? matches[motionSeedIndex(mb - pc.mbWidth + 1u)].mv : ivec2(0);
+            for (int ci = 0; ci < 4; ++ci) {
+                int cx = (candQ[ci].x + 2) >> 2;
+                int cy = (candQ[ci].y + 2) >> 2;
+                if ((cx == 0 && cy == 0) || (cx == bx && cy == by)) continue;
+                cx = clamp(cx, limX0, limX1);
+                cy = clamp(cy, limY0, limY1);
+                int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                    ivec2 xy = origin + ivec2(xx, yy);
+                    cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                }
+                if (cost < bcost) { bcost = cost; bx = cx; by = cy; }
+            }
+            // Temporal candidates (mvpred.c SET_TMVP): previous frame's mvr
+            // at (0,0),(1,0),(0,1), scaled by (poc delta)*inv_ref_poc = 256
+            // (identity) for the no-B parity stream. Skipped when the
+            // reference is an IDR (its i_ref[0] == 0 in x264): frameIndex%gop
+            // == 1 means the previous frame was intra.
+            if (pc.frameIndex >= 1u && pc.frameIndex % pc.gop != 1u) {
+                ivec2 tof[3] = ivec2[3](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1));
+                for (int ti = 0; ti < 3; ++ti) {
+                    if (ti == 1 && mbx + 1u >= pc.mbWidth) continue;
+                    if (ti == 2 && mby + 1u >= pc.mbHeight) continue;
+                    uint ridx = mb + uint(tof[ti].x) + uint(tof[ti].y) * pc.mbWidth;
+                    ivec2 q = matches[10u * pc.mbWidth * pc.mbHeight + ridx].mv;
+                    int cx = (q.x + 2) >> 2;
+                    int cy = (q.y + 2) >> 2;
+                    if ((cx == 0 && cy == 0) || (cx == bx && cy == by)) continue;
+                    cx = clamp(cx, limX0, limX1);
+                    cy = clamp(cy, limY0, limY1);
+                    int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                    }
+                    if (cost < bcost) { bcost = cost; bx = cx; by = cy; }
+                }
+            }
+            if (bx != 0 || by != 0) {
+                // COST_MV(0,0) only when the predictor start was not (0,0);
+                // x264 tests it whenever pmv != 0 (packed start != zero).
+                // (bx,by) may already be (0,0) via a candidate: then re-test
+                // is a no-op strict-<. Guard on the original start instead:
+                int sx = clamp((mvp.x + 2) >> 2, limX0, limX1);
+                int sy = clamp((mvp.y + 2) >> 2, limY0, limY1);
+                if (sx != 0 || sy != 0) {
+                    int cost = costMv(qp, -mvp.x) + costMv(qp, -mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy, pc.previousWords));
+                    }
+                    if (cost < bcost) { bcost = cost; bx = 0; by = 0; }
+                }
+            }
+            // Dia loop (me.c X264_ME_DIA): tags (0,-1)=1,(0,1)=3,(-1,0)=4,(1,0)=12
+            int dirsX[4] = int[4](0, 0, -1, 1);
+            int dirsY[4] = int[4](-1, 1, 0, 0);
+            int tags[4] = int[4](1, 3, 4, 12);
+            int packed = bcost << 4;
+            int iters = 16; // i_me_range
+            do {
+                int bestPacked = packed;
+                int bestDir = -1;
+                for (int d = 0; d < 4; ++d) {
+                    int cx = bx + dirsX[d], cy = by + dirsY[d];
+                    int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                    }
+                    if ((cost << 4) + tags[d] < bestPacked) { bestPacked = (cost << 4) + tags[d]; bestDir = d; }
+                }
+                if (bestDir < 0) break;
+                bx += dirsX[bestDir];
+                by += dirsY[bestDir];
+                packed = bestPacked & ~15;
+                bcost = packed >> 4;
+            } while (--iters > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1);
+            // master: me.c epilogue — if the winner is the rounded predictor
+            // itself, its MV cost (omitted during search) is added back.
+            {
+                int sx2 = clamp((mvp.x + 2) >> 2, limX0, limX1);
+                int sy2 = clamp((mvp.y + 2) >> 2, limY0, limY1);
+                if (bx == sx2 && by == sy2)
+                    bcost += costMv(qp, 4 * bx - mvp.x) + costMv(qp, 4 * by - mvp.y);
+            }
+            int qx = bx * 4, qy = by * 4;
+            ivec2 preMv = ivec2(qx, qy); // x264 mvr[] holds the pre-refine MV
+            if (paritySubme() == 1u) {
+                // x264_me_refine_qpel -> refine_subpel(hpel=1, qpel=1),
+                // subme==1 simplified qpel step (encoder/me.c). bcost is
+                // m->cost (SAD + mv cost); candidates add mv cost.
+                int bc = bcost;
+                {
+                    int mx = clamp(mvp.x, mnx + 2, mxx - 2);
+                    int my = clamp(mvp.y, mny + 2, mxy - 2);
+                    if (((mx - qx) | (my - qy)) != 0) {
+                        int c = paritySad16(origin, ivec2(mx, my)) + costMv(qp, mx - mvp.x) + costMv(qp, my - mvp.y);
+                        if (c < bc) { bc = c; qx = mx; qy = my; }
+                    }
+                }
+                bc <<= 6;
+                {
+                    int omx = qx, omy = qy;
+                    int ddx[4] = int[4](0, 0, -2, 2);
+                    int ddy[4] = int[4](-2, 2, 0, 0);
+                    int tags[4] = int[4](2, 6, 16, 48);
+                    for (int d = 0; d < 4; ++d) {
+                        int cx = omx + ddx[d], cy = omy + ddy[d];
+                        int c = paritySad16(origin, ivec2(cx, cy)) + costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+                        int packed = (c << 6) + tags[d];
+                        if (packed < bc) bc = packed;
+                    }
+                    if ((bc & 63) != 0) {
+                        uint ub = uint(bc);
+                        qx -= int(ub << 26) >> 29;
+                        qy -= int(ub << 29) >> 29;
+                        bc &= ~63;
+                    }
+                }
+                bc >>= 6;
+                if (qy > mny && qy < mxy && qx > mnx && qx < mxx) {
+                    int omx = qx, omy = qy;
+                    int ddx[4] = int[4](0, 0, -1, 1);
+                    int ddy[4] = int[4](-1, 1, 0, 0);
+                    int tags[4] = int[4](1, 3, 4, 12);
+                    bc <<= 4;
+                    for (int d = 0; d < 4; ++d) {
+                        int cx = omx + ddx[d], cy = omy + ddy[d];
+                        int c = paritySad16(origin, ivec2(cx, cy)) + costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+                        int packed = (c << 4) + tags[d];
+                        if (packed < bc) bc = packed;
+                    }
+                    uint ub = uint(bc);
+                    qx -= int(ub << 28) >> 30;
+                    qy -= int(ub << 30) >> 30;
+                    bc >>= 4;
+                }
+                bcost = bc;
+                bx = qx; by = qy; // qpel units from here on
+            }
+            matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * (paritySubme() == 1u ? 1 : 4), by * (paritySubme() == 1u ? 1 : 4)), uint(bcost), 0u);
+            // x264 mvr[] mirror (common/macroblock.c: mvr[0][0] aliases the
+            // frame mv16x16 array): ME candidates read neighbours' mvr MVs,
+            // which for intra MBs is their (discarded) ME MV, not zero. The
+            // seed slot is unused in parity (spatialMotion() is false).
+            matches[motionSeedIndex(mb)] = MotionMatch(preMv, uint(bcost), 0u);
+        }
+        return;
+    }
     uint mb = gl_WorkGroupID.x;
     uint part = gl_WorkGroupID.y;
     uint matchIndex = spatialMotion() ? motionSeedIndex(mb) : MATCH_STRIDE * mb + part;

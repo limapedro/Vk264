@@ -67,6 +67,15 @@ void nal(uint header) {
     zeroBytes = 0u;
 }
 
+// Parity: x264 writes slice NALs with 3-byte start codes (encoder.c
+// bs_write24 for slices; SPS/PPS/SEI use 4-byte). Non-parity keeps 4-byte.
+void nalSlice(uint header) {
+    if (parityMode()) { byteOut(0u); byteOut(0u); }
+    else { byteOut(0u); byteOut(0u); byteOut(0u); }
+    byteOut(1u); byteOut(header);
+    zeroBytes = 0u;
+}
+
 void finishRbsp() {
     bits(1u, 1);
     bits(0u, int((8u - pendingBits) & 7u));
@@ -79,14 +88,25 @@ void prefix(bool intra) {
     if (!intra) return;
 
     nal(0x67u);
-    bits(100u, 8); bits(0u, 8); bits(pc.levelIdc, 8);
-    ue(0u); ue(1u); ue(0u); ue(0u); bits(0u, 2); // 4:2:0 8-bit, default scaling
+    // Parity profile selection mirrors x264 set.c:116-132 (Vk264 never uses
+    // 8x8 transform or non-flat CQM, so High is unreachable in parity mode):
+    // Main (77) when CABAC or B-frames are in use, else Baseline (66).
+    // Constraint bytes: set0 = (profile == Baseline), set1 = (profile <= Main).
+    uint parityProfile = (cabacMode() || bEnabled()) ? 77u : 66u;
+    if (!parityMode()) parityProfile = 100u;
+    bits(parityProfile, 8);
+    bits(parityProfile == 66u ? 192u : (parityProfile == 77u ? 64u : 0u), 8);
+    bits(pc.levelIdc, 8);
+    ue(0u); // sps id
+    if (parityProfile >= 100u) { ue(1u); ue(0u); ue(0u); bits(0u, 2); } // chroma, bitdepths, qpprime, scaling (High only)
     if (bEnabled()) {
         // B pictures require explicit POC type 0 (set.c:173-180).
         ue(uint(log2MaxFrameNum() - 4)); ue(0u); ue(uint(log2MaxPocLsb() - 4));
         ue(numRefFramesSps()); bits(0u, 1);
     } else {
-        ue(uint(log2MaxFrameNum() - 4)); ue(2u); ue(numRefFramesSps()); bits(0u, 1);
+        // Parity + keyint_max==1 (set.c:154-158): refs and buffering go to 0.
+        uint refsSps = (parityMode() && pc.gop == 1u) ? 0u : numRefFramesSps();
+        ue(uint(log2MaxFrameNum() - 4)); ue(2u); ue(refsSps); bits(0u, 1);
     }
     ue(pc.mbWidth - 1u); ue(pc.mbHeight - 1u);
     bits(1u, 1); bits(1u, 1); // progressive, direct_8x8_inference
@@ -131,6 +151,16 @@ void prefix(bool intra) {
         ue(0u); ue(0u); ue(pc.levelIdc > 40u ? 16u : 8u); ue(pc.levelIdc > 40u ? 16u : 8u);
         ue(1u); // max_num_reorder_frames = 1
         ue(max(pc.references, 2u));
+    } else if (parityMode()) {
+        // Parity restriction VUI (set.c:234-242,462-472): mv lengths use
+        // x264's default i_mv_range=512: (int)(log2f(512*4-1))+1 = 11.
+        // Reorder follows set.c:147 (no B here); buffering = num_ref_frames
+        // (0 when keyint_max==1, set.c:154-158).
+        bits(0u, 3); bits(1u, 1); // no HRD/pic_struct, bitstream_restriction present
+        bits(1u, 1); // motion_vectors_over_pic_boundaries_flag
+        ue(0u); ue(0u); ue(11u); ue(11u);
+        ue(0u); // max_num_reorder_frames
+        ue(pc.gop == 1u ? 0u : numRefFramesSps());
     } else {
         bits(0u, 4); // HRD, pic_struct and bitstream restrictions absent
     }
@@ -139,14 +169,14 @@ void prefix(bool intra) {
     nal(0x68u);
     ue(0u); ue(0u); bits(cabacMode() ? 2u : 0u, 2); // PPS/SPS IDs, entropy_coding_mode, no bottom field order
     ue(0u); ue(bEnabled() ? 0u : max(pc.references, 1u) - 1u); ue(0u); bits(0u, 3); // slice groups, ref L0 default = param refs (set.c:488; B-mode keeps 1, B slice signalling predates override support), L1 = 1, no weighting
-    se(picInitQp() - 26); se(0); se(-2); // pic_init_qp/qs, chroma_qp_index_offset = -2 (ours, documented divergence)
+    se(picInitQp() - 26); se(0); se(parityMode() ? 0 : -2); // pic_init_qp/qs; chroma offset: parity matches x264 --psy-rd 0 (default param 0), else vk264's documented -2 divergence
     bits(1u, 1); bits(0u, 1); bits(0u, 1); // deblock control, constrained intra = 0 (Wave27: RD P-intra predicts from inter neighbours; flat_intra now does too)
     finishRbsp();
 }
 
 void sliceHeader(uint first, bool intra, uint activeRefs) {
     bool isB = bFrame();
-    nal(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
+    nalSlice(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
     ue(first); ue(isB ? 6u : (intra ? 7u : 5u)); ue(0u);
     bits(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), log2MaxFrameNum());
     if (intra) ue((pc.frameIndex / pc.gop) & 1u);

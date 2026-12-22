@@ -238,6 +238,29 @@ void cabacMbTypeIntraI16(int c0, int c1, int c2, int c3, int c4, int c5,
     }
 }
 
+// x264 encoder/cabac.c:82-96 cabac_intra4x4_pred_mode (ctx 68/69).
+void cabacIntra4x4PredMode(int pred, int mode) {
+    if (pred == mode) {
+        cabacDecision(68, 1);
+    } else {
+        cabacDecision(68, 0);
+        int m = mode > pred ? mode - 1 : mode;
+        cabacDecision(69, m & 1);
+        cabacDecision(69, (m >> 1) & 1);
+        cabacDecision(69, (m >> 2) & 1);
+    }
+}
+
+// cabac_intra_chroma_pred_mode (cabac.c:98-116); chromaCtx counts
+// neighbours with chroma pred mode != DC.
+void cabacIntraChromaPredMode(int chromaCtx, int chromaMode) {
+    cabacDecision(chromaCtx, chromaMode > 0 ? 1 : 0);
+    if (chromaMode > 0) {
+        cabacDecision(67, chromaMode > 1 ? 1 : 0);
+        if (chromaMode > 1) cabacDecision(67, chromaMode > 2 ? 1 : 0);
+    }
+}
+
 // cabac_ref_internal for list 0 (x264 encoder/cabac.c): neighbour refs are
 // -1 when unavailable or intra.
 void cabacRefP(int ref, int refL, int refT) {

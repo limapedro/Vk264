@@ -50,7 +50,8 @@ uint summarize(uint base, uint begin, uint end) {
 
 void indexChunks(uint slot, uint bytes, uint chunks) {
     uint base = parallelSummaryBase(slot);
-    uint offset = 5u, zeros = 0u; // 4-byte start code plus one NAL header byte
+    // Parity: x264 slice NALs use 3-byte start codes (header inside word 0).
+    uint offset = parityMode() ? 4u : 5u, zeros = 0u;
     for (uint chunk = 0u; chunk < chunks; ++chunk) {
         uint entry = (scratchWords[base + chunk] >> (10u * zeros)) & 1023u;
         scratchWords[base + chunk] = offset | (zeros << 24u);
@@ -58,10 +59,15 @@ void indexChunks(uint slot, uint bytes, uint chunks) {
         zeros = entry >> 8u;
     }
     uint finalBase = slot * pc.slotWords;
-    scratchWords[finalBase] = 0x01000000u; // 00 00 00 01
     uint metaFlags = scratchWords[parallelMetaBase(slot) + 4u];
-    scratchWords[finalBase + 1u] = (metaFlags & parallelFlagB) != 0u ? 0x01u
-                                 : (metaFlags & parallelFlagIntra) != 0u ? 0x65u : 0x41u;
+    uint headerByte = (metaFlags & parallelFlagB) != 0u ? 0x01u
+                     : (metaFlags & parallelFlagIntra) != 0u ? 0x65u : 0x41u;
+    if (parityMode()) {
+        scratchWords[finalBase] = (headerByte << 24u) | 0x00010000u; // 00 00 01 <hdr>
+    } else {
+        scratchWords[finalBase] = 0x01000000u; // 00 00 00 01
+        scratchWords[finalBase + 1u] = headerByte;
+    }
     scratchWords[parallelMetaBase(slot) + 10u] = offset;
     slices[slot].x = offset > pc.slotWords * 4u ? 0xffffffffu : (offset + 3u) / 4u;
 }
