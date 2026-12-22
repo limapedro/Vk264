@@ -683,6 +683,7 @@ static int runMain(int argc, char** argv) try {
     }
 
     std::uint64_t bytes = 0, olderReferenceBlocks = 0, flatIntraBlocks = 0;
+    bool paritySeiWritten = false;
     std::array<double, 13> stageMs{};
     std::vector<double> frameMs;
     frameMs.reserve(frameCount);
@@ -754,7 +755,11 @@ static int runMain(int argc, char** argv) try {
             std::cerr << "BFRAME display=" << completed.display << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
         std::vector<char> framed;
-        if (!paritySei.empty() && frame.bytes) framed = insertParitySei(frame.annexB, frame.bytes, paritySei);
+        // x264 writes its settings SEI once at stream start, not at every IDR.
+        if (!paritySei.empty() && frame.bytes && !paritySeiWritten) {
+            framed = insertParitySei(frame.annexB, frame.bytes, paritySei);
+            paritySeiWritten = true;
+        }
         const char* annexB = framed.empty() ? frame.annexB : framed.data();
         const std::uint32_t annexBSize = framed.empty() ? frame.bytes : static_cast<std::uint32_t>(framed.size());
         WX_PROF_START(h264Write);

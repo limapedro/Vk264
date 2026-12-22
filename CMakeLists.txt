@@ -21,6 +21,38 @@ foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual
         VERBATIM)
     list(APPEND shaders "${output}")
 endforeach()
+
+# parity_serial includes the motion and residual implementations as source
+# copies with their individual #version directives removed. GLSL permits only
+# one #version in the final translation unit; the originals remain unchanged.
+set(parity_serial_include_dir "${CMAKE_CURRENT_BINARY_DIR}/parity_serial_include")
+add_custom_command(
+    OUTPUT "${parity_serial_include_dir}/motion.inc" "${parity_serial_include_dir}/residual.inc"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${parity_serial_include_dir}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/shaders/motion.comp"
+            "-DOUTPUT=${parity_serial_include_dir}/motion.inc"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StripShaderVersion.cmake"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/shaders/residual.comp"
+            "-DOUTPUT=${parity_serial_include_dir}/residual.inc"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StripShaderVersion.cmake"
+    DEPENDS "shaders/motion.comp" "shaders/residual.comp"
+            "cmake/StripShaderVersion.cmake"
+    VERBATIM)
+set(output "${shader_dir}/parity_serial.spv")
+add_custom_command(
+    OUTPUT "${output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O
+            "-I${parity_serial_include_dir}" "-I${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/parity_serial.comp" -o "${output}"
+    DEPENDS "shaders/parity_serial.comp"
+            "${parity_serial_include_dir}/motion.inc" "${parity_serial_include_dir}/residual.inc"
+            ${shader_dependencies}
+    VERBATIM)
+list(APPEND shaders "${output}")
+
 foreach(pass RANGE 0 2)
     set(output "${shader_dir}/slice_epb${pass}.spv")
     add_custom_command(OUTPUT "${output}"
@@ -97,6 +129,9 @@ if(BUILD_TESTING)
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
         add_test(NAME deterministic_output
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/determinism_check.py"
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
+        add_test(NAME parity_serial_golden
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/parity_serial_golden.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
     endif()
 endif()

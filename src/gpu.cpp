@@ -103,7 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{}, paritySerial{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -142,6 +142,9 @@ struct EncoderGpu::Impl {
             for (auto pipeline : sliceEpb) if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
+            if (repack) vkDestroyPipeline(device, repack, nullptr);
+            if (parityCounts) vkDestroyPipeline(device, parityCounts, nullptr);
+            if (paritySerial) vkDestroyPipeline(device, paritySerial, nullptr);
             if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -453,6 +456,7 @@ struct EncoderGpu::Impl {
                 sliceEpb[i] = makePipeline(name.c_str());
             }
         }
+        if ((c.aq & (1u << 22)) != 0u) paritySerial = makePipeline("parity_serial");
 
         RT("init: pipelines done");
         auto commandPoolInfo = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -777,19 +781,34 @@ struct EncoderGpu::Impl {
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;
         if (parityP) {
-            dispatchParityPWaves(c, false);
-            // Exact raster intra-prefix counts for the fast-intra gate need
-            // final types of raster-previous MBs, some in later waves: run
-            // the counts kernel after pass 1 and re-run the waves with the
-            // exact counts (aq bit 23). Two extra passes settle the count
-            // fixed point on all fixtures tested (pass types converge).
-            for (int pass = 0; pass < 2 && parityCounts != VK_NULL_HANDLE; ++pass) {
-                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
-                vkCmdDispatch(commands, 1, 1, 1);
-                barrier(compute, write, compute, read | write);
-                FrameConfig c2 = c;
-                c2.aq |= (1u << 23);
-                dispatchParityPWaves(c2, true);
+            if (paritySerial != VK_NULL_HANDLE) {
+                // Correctness-first raster scheduler. The combined shader
+                // finishes each MB before starting the next, so the fast-intra
+                // prefix count is exact without a fixed-point iteration.
+                constexpr std::uint32_t serialChunk = 64;
+                for (std::uint32_t first = 0; first < mbCount; first += serialChunk) {
+                    FrameConfig serial = c;
+                    serial.aq |= (1u << 30);
+                    serial.idrWave = first;
+                    vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                       0, sizeof(serial), &serial);
+                    dispatchPipeline(paritySerial, 1);
+                    // Keep raster order across chunk boundaries and make all
+                    // coefficient, match and reconstruction writes visible.
+                    barrier(compute, write, compute, read | write);
+                }
+            } else {
+                // Legacy wave scheduler fallback. Unlike the combined shader,
+                // this bounded iteration is only a heuristic on new content.
+                dispatchParityPWaves(c, false);
+                for (int pass = 0; pass < 4 && parityCounts != VK_NULL_HANDLE; ++pass) {
+                    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
+                    vkCmdDispatch(commands, 1, 1, 1);
+                    barrier(compute, write, compute, read | write);
+                    FrameConfig c2 = c;
+                    c2.aq |= (1u << 23);
+                    dispatchParityPWaves(c2, true);
+                }
             }
         }
         else {

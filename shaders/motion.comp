@@ -5,7 +5,9 @@
 #include "layout.glsl"
 #include "rdcost.glsl"
 
+#ifndef VK264_PARITY_SERIAL_INCLUDE
 layout(local_size_x=32) in;
+#endif
 shared uint costs[32];
 shared int samples[64];
 shared int lowSamples[16];
@@ -146,11 +148,17 @@ void main() {
     // waves so neighbour matches are final (see gpu.cpp dispatchParityPWaves).
     if (parityMode() && !idr() && !bFrame() && part0 == 0u) {
         if (gl_LocalInvocationID.x == 0u) {
-            uint wave = pc.idrWave;
-            uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
-            uint mby = yMin + gl_WorkGroupID.x;
-            uint mbx = wave - 2u * mby;
-            uint mb = mby * pc.mbWidth + mbx;
+            uint mb;
+            if (paritySerialMode()) {
+                mb = paritySerialMb;
+            } else {
+                uint wave = pc.idrWave;
+                uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
+                uint mby = yMin + gl_WorkGroupID.x;
+                mb = mby * pc.mbWidth + (wave - 2u * mby);
+            }
+            uint mbx = mb % pc.mbWidth;
+            uint mby = mb / pc.mbWidth;
             ivec2 origin = mbOrigin(mb, 0);
             // Final neighbour MV/type (cache semantics: skip -> its pskip MV
             // stored in matches.mv; intra -> (0,0) stored, ref -2).
@@ -178,9 +186,9 @@ void main() {
             // MV limits (encoder/analyse.c:330-396, i_mv_range=512, border 6)
             int fmv = 4 * 512;
             int mnx = max(4 * (-16 * int(mbx) - 24), -fmv);
-            int mxx = min(4 * (16 * (int(pc.mbWidth - mbx - 1u) + 24)), fmv - 1);
+            int mxx = min(4 * (16 * int(pc.mbWidth - mbx - 1u) + 24), fmv - 1);
             int mny = max(4 * (-16 * int(mby) - 24), -fmv);
-            int mxy = min(4 * (16 * (int(pc.mbHeight - mby - 1u) + 24)), fmv - 1);
+            int mxy = min(4 * (16 * int(pc.mbHeight - mby - 1u) + 24), fmv - 1);
             int limX0 = (mnx >> 2) + 6, limX1 = (mxx >> 2) - 6;
             int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
             int qp = frameQp();
