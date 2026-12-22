@@ -25,7 +25,7 @@ jobs:
             $glslc = Get-Command glslc
           }
           if (-not $glslc) {
-            choco install vulkansdk -y --no-progress
+            choco install vulkan-sdk -y --no-progress
             $env:VULKAN_SDK = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
             $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
           }
