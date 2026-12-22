@@ -140,6 +140,47 @@ int paritySad16(ivec2 origin, ivec2 mvQ) {
     return s;
 }
 
+// Local copies keep motion.comp standalone; parity_serial includes this file
+// before residual.comp, which already owns transform.glsl.
+ivec4 parityHad4(ivec4 v) {
+    int a = v.x + v.w, b = v.y + v.z;
+    int c = v.y - v.z, d = v.x - v.w;
+    return ivec4(a + b, d + c, a - b, d - c);
+}
+
+int paritySatd4(ivec4 block[4]) {
+    for (int y = 0; y < 4; ++y) block[y] = parityHad4(block[y]);
+    int total = 0;
+    for (int x = 0; x < 4; ++x) {
+        ivec4 column = parityHad4(ivec4(block[0][x], block[1][x], block[2][x], block[3][x]));
+        total += abs(column.x) + abs(column.y) + abs(column.z) + abs(column.w);
+    }
+    return total;
+}
+
+// x264 pixel_satd_16x16: eight 8x4 blocks.  Each 8x4 block is two
+// independent 4x4 Hadamards whose raw sums are rounded once together.
+int paritySatd16(ivec2 origin, ivec2 mvQ) {
+    int total = 0;
+    for (int by = 0; by < 16; by += 4) {
+        for (int bx = 0; bx < 16; bx += 8) {
+            int pair = 0;
+            for (int side = 0; side < 2; ++side) {
+                ivec4 block[4];
+                for (int y = 0; y < 4; ++y) {
+                    for (int x = 0; x < 4; ++x) {
+                        ivec2 xy = origin + ivec2(bx + side * 4 + x, by + y);
+                        block[y][x] = srcPixel(0, xy) - paritySubpelRef(xy, mvQ);
+                    }
+                }
+                pair += paritySatd4(block);
+            }
+            total += pair >> 1;
+        }
+    }
+    return total;
+}
+
 void main() {
     uint part0 = gl_WorkGroupID.y;
     // Parity P: x264 ultrafast ME = dia search (encoder/me.c
@@ -266,6 +307,78 @@ void main() {
                     if (cost < bcost) { bcost = cost; bx = 0; by = 0; }
                 }
             }
+            if (paritySubme() == 2u) {
+                // x264_me_search_ref X264_ME_HEX (encoder/me.c:344-418):
+                // radius-2 hexagon, half-hexagon walk, then square refine.
+                int hexX[8] = int[8](-1, -2, -1, 1, 2, 1, -1, -2);
+                int hexY[8] = int[8](-2, 0, 2, 2, 0, -2, -2, 0);
+                int mod6m1[8] = int[8](5, 0, 1, 2, 3, 4, 5, 0);
+                int squareX[9] = int[9](0, 0, 0, -1, 1, -1, -1, 1, 1);
+                int squareY[9] = int[9](0, -1, 1, 0, 0, -1, 1, -1, 1);
+                int centerX = bx, centerY = by;
+                int packed = bcost << 3;
+                for (int d = 0; d < 6; ++d) {
+                    int cx = centerX + hexX[d + 1], cy = centerY + hexY[d + 1];
+                    int c = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        c += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                    }
+                    int candidate = (c << 3) + d + 2;
+                    if (candidate < packed) packed = candidate;
+                }
+                if ((packed & 7) != 0) {
+                    int dir = (packed & 7) - 2;
+                    bx = centerX + hexX[dir + 1];
+                    by = centerY + hexY[dir + 1];
+                    for (int i = 7; i > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1; --i) {
+                        packed &= ~7;
+                        int ox = bx, oy = by;
+                        for (int d = 0; d < 3; ++d) {
+                            int cx = ox + hexX[dir + d], cy = oy + hexY[dir + d];
+                            int c = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                            for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                                ivec2 xy = origin + ivec2(xx, yy);
+                                c += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                            }
+                            int candidate = (c << 3) + d + 1;
+                            if (candidate < packed) packed = candidate;
+                        }
+                        if ((packed & 7) == 0) break;
+                        dir += (packed & 7) - 2;
+                        dir = mod6m1[dir + 1];
+                        bx += hexX[dir + 1];
+                        by += hexY[dir + 1];
+                    }
+                }
+                bcost = packed >> 3;
+                int sx = bx, sy = by;
+                packed = bcost << 4;
+                for (int d = 0; d < 4; ++d) {
+                    int cx = sx + squareX[d + 1], cy = sy + squareY[d + 1];
+                    int c = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        c += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                    }
+                    int candidate = (c << 4) + d + 1;
+                    if (candidate < packed) packed = candidate;
+                }
+                for (int d = 0; d < 4; ++d) {
+                    int cx = sx + squareX[d + 5], cy = sy + squareY[d + 5];
+                    int c = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+                        ivec2 xy = origin + ivec2(xx, yy);
+                        c += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
+                    }
+                    int candidate = (c << 4) + d + 5;
+                    if (candidate < packed) packed = candidate;
+                }
+                int square = packed & 15;
+                bx = sx + squareX[square];
+                by = sy + squareY[square];
+                bcost = packed >> 4;
+            } else {
             // Dia loop (me.c X264_ME_DIA): tags (0,-1)=1,(0,1)=3,(-1,0)=4,(1,0)=12
             int dirsX[4] = int[4](0, 0, -1, 1);
             int dirsY[4] = int[4](-1, 1, 0, 0);
@@ -290,6 +403,7 @@ void main() {
                 packed = bestPacked & ~15;
                 bcost = packed >> 4;
             } while (--iters > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1);
+            }
             // master: me.c epilogue — if the winner is the rounded predictor
             // itself, its MV cost (omitted during search) is added back.
             {
@@ -300,7 +414,67 @@ void main() {
             }
             int qx = bx * 4, qy = by * 4;
             ivec2 preMv = ivec2(qx, qy); // x264 mvr[] holds the pre-refine MV
-            if (paritySubme() == 1u) {
+            if (paritySubme() == 2u) {
+                // In-search refine_subpel for subme=2: hpel=1, qpel=0.
+                // The full-pel search uses SAD; this pass tries the predictor's
+                // fractional component and one half-pel diamond with SAD.
+                int bc = bcost;
+                {
+                    int mx = clamp(mvp.x, mnx + 2, mxx - 2);
+                    int my = clamp(mvp.y, mny + 2, mxy - 2);
+                    if (((mx - qx) | (my - qy)) != 0) {
+                        int c = paritySad16(origin, ivec2(mx, my)) +
+                                costMv(qp, mx - mvp.x) + costMv(qp, my - mvp.y);
+                        if (c < bc) { bc = c; qx = mx; qy = my; }
+                    }
+                }
+                bc <<= 6;
+                {
+                    int omx = qx, omy = qy;
+                    int ddx[4] = int[4](0, 0, -2, 2);
+                    int ddy[4] = int[4](-2, 2, 0, 0);
+                    int tags[4] = int[4](2, 6, 16, 48);
+                    for (int d = 0; d < 4; ++d) {
+                        int cx = omx + ddx[d], cy = omy + ddy[d];
+                        int c = paritySad16(origin, ivec2(cx, cy)) +
+                                costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+                        int candidate = (c << 6) + tags[d];
+                        if (candidate < bc) bc = candidate;
+                    }
+                    if ((bc & 63) != 0) {
+                        uint ub = uint(bc);
+                        qx -= int(ub << 26) >> 29;
+                        qy -= int(ub << 29) >> 29;
+                        bc &= ~63;
+                    }
+                }
+                bc >>= 6;
+                // mbcmp_unaligned is SATD while fpelcmp is SAD for HEX.
+                // x264 therefore reseeds the cost at the half-pel winner.
+                bc = paritySatd16(origin, ivec2(qx, qy)) +
+                     costMv(qp, qx - mvp.x) + costMv(qp, qy - mvp.y);
+                // mvr[] is saved before the later x264_me_refine_qpel call.
+                preMv = ivec2(qx, qy);
+                // Final winner refinement: hpel=0, qpel=1, b_refine_qpel=1.
+                // All four SATD candidates are evaluated in x264's order.
+                if (qy > mny && qy < mxy && qx > mnx && qx < mxx) {
+                    int omx = qx, omy = qy;
+                    int bestX = omx, bestY = omy;
+                    int ddx[4] = int[4](0, 0, -1, 1);
+                    int ddy[4] = int[4](-1, 1, 0, 0);
+                    for (int d = 0; d < 4; ++d) {
+                        int cx = omx + ddx[d], cy = omy + ddy[d];
+                        int c = paritySatd16(origin, ivec2(cx, cy)) +
+                                costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+                        if (c < bc) { bc = c; bestX = cx; bestY = cy; }
+                    }
+                    qx = bestX;
+                    qy = bestY;
+                }
+                bcost = bc;
+                bx = qx;
+                by = qy;
+            } else if (paritySubme() == 1u) {
                 // x264_me_refine_qpel -> refine_subpel(hpel=1, qpel=1),
                 // subme==1 simplified qpel step (encoder/me.c). bcost is
                 // m->cost (SAD + mv cost); candidates add mv cost.
@@ -353,7 +527,7 @@ void main() {
                 bcost = bc;
                 bx = qx; by = qy; // qpel units from here on
             }
-            matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * (paritySubme() == 1u ? 1 : 4), by * (paritySubme() == 1u ? 1 : 4)), uint(bcost), 0u);
+            matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * ((paritySubme() == 1u || paritySubme() == 2u) ? 1 : 4), by * ((paritySubme() == 1u || paritySubme() == 2u) ? 1 : 4)), uint(bcost), 0u);
             // x264 mvr[] mirror (common/macroblock.c: mvr[0][0] aliases the
             // frame mv16x16 array): ME candidates read neighbours' mvr MVs,
             // which for intra MBs is their (discarded) ME MV, not zero. The

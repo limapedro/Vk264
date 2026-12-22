@@ -111,6 +111,9 @@ bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) 
 // Header fields and IDR QP follow x264 set.c/ratecontrol.c exactly instead
 // of Vk264 defaults. Default (bit clear) streams are unchanged.
 bool parityMode() { return (pc.aq & (1u << 22u)) != 0u; }
+// x264 uses SATD rather than SAD for intra metrics once subme exceeds 1.
+// Keep this independent of the general spatial-subpel pipeline flag.
+bool paritySatdMetric() { return parityMode() && paritySubme() >= 2u; }
 // Bit 30 is free; bits 26..29 carry paritySubme(). The combined parity
 // shader uses this flag and a shared MB index for true raster-order execution.
 shared uint paritySerialMb;

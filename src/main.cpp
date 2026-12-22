@@ -527,11 +527,12 @@ static int runMain(int argc, char** argv) try {
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) && config.references == 1u &&
         config.subpel == 0u && config.partitions == 0u && config.deblock == 0u &&
-        ((!intra46Flag && paritySubme == 0u) || (intra46Flag && paritySubme == 1u));
+        ((!intra46Flag && paritySubme == 0u) || (intra46Flag && (paritySubme == 1u || paritySubme == 2u)));
     if (earlyParitySei) {
         ParitySeiOptions options;
         options.cabac = cabac;
-        options.superfast = intra46Flag;
+        options.superfast = intra46Flag && paritySubme == 1u;
+        options.veryfast = intra46Flag && paritySubme == 2u;
         options.references = config.references;
         options.deblock = config.deblock;
         options.subme = paritySubme;

@@ -706,12 +706,18 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     int mode = plist[pi];
                     if (fastIntra && mode == 3) continue;
                     int total = 0;
-                    if (pc.subpel == 0u) {
+                    if (pc.subpel == 0u && !paritySatdMetric()) {
                         // x264 mbcmp_init (encoder.c:1411): subme<=1 -> SAD metric.
                         for (int i = 0; i < 16; ++i) total += sadModeCost[mode][i];
                     } else {
-                        for (int i = 0; i < 16; ++i) total += modeCost[mode][i];
-                        total >>= 1;
+                        // x264_pixel_satd_16x16 sums eight independently
+                        // rounded 8x4 SATDs, not one shift over sixteen blocks.
+                        for (int by = 0; by < 4; ++by) {
+                            for (int bx = 0; bx < 4; bx += 2) {
+                                int i = by * 4 + bx;
+                                total += (modeCost[mode][i] + modeCost[mode][i + 1]) >> 1;
+                            }
+                        }
                     }
                     int cost = total + lambda * bsSizeUe(mode);
                     if (cost < bestCost) { bestCost = cost; best = mode; }
@@ -724,11 +730,15 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 i16ResidueMode = np == 4 ? (i16ResiduePlane ? 3 : 2) : plist[np - 1];
                 if (fastIntra && np == 4 && bestCost <= int(matches[matchBase].cost)) {
                     int total = 0;
-                    if (pc.subpel == 0u) {
+                    if (pc.subpel == 0u && !paritySatdMetric()) {
                         for (int i = 0; i < 16; ++i) total += sadModeCost[3][i];
                     } else {
-                        for (int i = 0; i < 16; ++i) total += modeCost[3][i];
-                        total >>= 1;
+                        for (int by = 0; by < 4; ++by) {
+                            for (int bx = 0; bx < 4; bx += 2) {
+                                int i = by * 4 + bx;
+                                total += (modeCost[3][i] + modeCost[3][i + 1]) >> 1;
+                            }
+                        }
                     }
                     int cost = total + lambda * bsSizeUe(3);
                     if (cost < bestCost) { bestCost = cost; best = 3; }
@@ -759,13 +769,16 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (int ci = 0; ci < ncand; ++ci) {
                 int mode = cand[ci];
                 int total = 0;
-                if (parityMode() && pc.subpel == 0u) {
+                if (parityMode() && pc.subpel == 0u && !paritySatdMetric()) {
                     for (int i = 0; i < 8; ++i) total += sadChromaCost[mode][i];
                 } else if (parityMode()) {
-                    int sumCb = 0, sumCr = 0;
-                    for (int i = 0; i < 4; ++i) sumCb += chromaModeCost[mode][i];
-                    for (int i = 4; i < 8; ++i) sumCr += chromaModeCost[mode][i];
-                    total = (sumCb >> 1) + (sumCr >> 1);
+                    // Each chroma plane is two rounded 8x4 SATDs (Cb and Cr).
+                    for (int plane = 0; plane < 2; ++plane) {
+                        for (int row = 0; row < 2; ++row) {
+                            int i = plane * 4 + row * 2;
+                            total += (chromaModeCost[mode][i] + chromaModeCost[mode][i + 1]) >> 1;
+                        }
+                    }
                 } else {
                     for (int i = 0; i < 8; ++i) total += chromaModeCost[mode][i] >> 1;
                 }
@@ -940,12 +953,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             }
             barrier();
             if (lane < 12) {
+                int block[64];
                 int s = 0;
-                for (int idx = lane; idx < 64; idx += 12) {
+                for (int idx = 0; idx < 64; ++idx) {
                     int px = idx & 7, py = idx >> 3;
-                    s += abs(srcPixel(0, org8 + ivec2(px, py)) - predict8x8(lane, px, py));
+                    block[idx] = srcPixel(0, org8 + ivec2(px, py)) - predict8x8(lane, px, py);
+                    s += abs(block[idx]);
                 }
-                i8Sad[lane] = s;
+                i8Sad[lane] = paritySatdMetric() ? sa8d8x8(block) : s;
             }
             barrier();
             if (lane == 0) {
@@ -1121,10 +1136,15 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (lane >= 4 && lane < 8 && noTRflag && availT) eTop[lane] = eTop[3];
             barrier();
             if (lane < 12) {
+                ivec4 block[4];
                 int s = 0;
-                for (int py = 0; py < 4; ++py) for (int px = 0; px < 4; ++px)
-                    s += abs(srcPixel(0, org0 + ivec2(px, py)) - predict4x4(lane, px, py));
-                i4Sad[lane] = s;
+                for (int py = 0; py < 4; ++py) {
+                    for (int px = 0; px < 4; ++px) {
+                        block[py][px] = srcPixel(0, org0 + ivec2(px, py)) - predict4x4(lane, px, py);
+                        s += abs(block[py][px]);
+                    }
+                }
+                i4Sad[lane] = paritySatdMetric() ? (satd4x4(block) >> 1) : s;
             }
             barrier();
             if (lane == 0) {

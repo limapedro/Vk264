@@ -9,12 +9,13 @@
 #include <vector>
 
 // Parameters needed to reproduce x264 core 164's fixed-QP early-preset
-// settings SEI.  The encoder only enables this path for the constrained
-// ultrafast/superfast profiles; other rate-control and preset combinations
-// have different option strings and are deliberately left unchanged.
+// settings SEI.  The encoder enables this path for the constrained
+// ultrafast/superfast/veryfast profiles; other rate-control and preset
+// combinations have different option strings and are deliberately left unchanged.
 struct ParitySeiOptions {
     bool cabac = false;
     bool superfast = false;
+    bool veryfast = false;
     std::uint32_t references = 1;
     std::uint32_t deblock = 0;
     std::uint32_t subme = 0;
@@ -39,8 +40,8 @@ inline std::string parityOptionString(const ParitySeiOptions& p) {
     out << "cabac=" << (p.cabac ? 1 : 0)
         << " ref=" << p.references
         << " deblock=" << (p.deblock ? 1 : 0) << ":0:0"
-        << " analyse=" << (p.superfast ? "0x1:0x1" : "0:0")
-        << " me=dia subme=" << p.subme
+        << " analyse=" << (p.veryfast ? "0x1:0x111" : (p.superfast ? "0x1:0x1" : "0:0"))
+        << " me=" << (p.veryfast ? "hex" : "dia") << " subme=" << p.subme
         << " psy=1 psy_rd=0.00:0.00 mixed_ref=0 me_range=16 chroma_me=1"
         << " trellis=0 8x8dct=0 cqm=0 deadzone=21,11 fast_pskip=1"
         << " chroma_qp_offset=0 threads=1 lookahead_threads=1 sliced_threads=0"

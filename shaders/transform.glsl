@@ -144,6 +144,32 @@ int satd4x4(ivec4 block[4]) {
     return total;
 }
 
+// x264's 8x8 SA8D uses a full 8x8 Hadamard magnitude followed by
+// (sum+2)>>2. Keep the same flattened butterflies as the scalar C port.
+int sa8d8x8(int block[64]) {
+    for (int gap = 1; gap < 8; gap <<= 1) {
+        for (int i = 0; i < 64; ++i) {
+            if ((i & gap) == 0) {
+                int a = block[i], d = block[i + gap];
+                block[i] = a + d;
+                block[i + gap] = a - d;
+            }
+        }
+    }
+    for (int gap = 8; gap < 64; gap <<= 1) {
+        for (int i = 0; i < 64; ++i) {
+            if ((i & gap) == 0) {
+                int a = block[i], d = block[i + gap];
+                block[i] = a + d;
+                block[i + gap] = a - d;
+            }
+        }
+    }
+    int sum = 0;
+    for (int i = 0; i < 64; ++i) sum += abs(block[i]);
+    return (sum + 2) >> 2;
+}
+
 void inverseBlock(inout ivec4 rows[4]) {
     for (int y = 0; y < 4; ++y) rows[y] = inverse4(rows[y]);
     for (int x = 0; x < 4; ++x) {
