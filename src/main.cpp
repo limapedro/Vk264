@@ -4,6 +4,7 @@
 #include "encode_loop.hpp"
 #include "frame_source.hpp"
 #include "profile.hpp"
+#include "parity_sei.hpp"
 #include "schedule.hpp"
 #include "twopass.hpp"
 
@@ -522,6 +523,24 @@ static int runMain(int argc, char** argv) try {
     if (intra46Flag) config.aq |= 1u << 25; // intra46Mode() in layout.glsl
     config.aq |= paritySubme << 26; // paritySubme() in layout.glsl
     finalizeFrameConfig(config);
+    std::vector<char> paritySei;
+    const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
+        config.targetBits == 0u && !(config.aq & 1u) && config.references == 1u &&
+        config.subpel == 0u && config.partitions == 0u && config.deblock == 0u &&
+        ((!intra46Flag && paritySubme == 0u) || (intra46Flag && paritySubme == 1u));
+    if (earlyParitySei) {
+        ParitySeiOptions options;
+        options.cabac = cabac;
+        options.superfast = intra46Flag;
+        options.references = config.references;
+        options.deblock = config.deblock;
+        options.subme = paritySubme;
+        options.gop = config.gop;
+        options.fpsNumerator = config.fpsNumerator;
+        options.fpsDenominator = config.fpsDenominator;
+        options.initialQp = config.initialQp;
+        paritySei = makeParitySeiNal(options);
+    }
     fs::path inputPath = argvPath(1, argv), outputPath = argvPath(2, argv);
     fs::path probePath = twoPass ? fs::path(outputPath.string() + ".probe34.h264") : fs::path{};
     if (samePath(inputPath, outputPath) || (!reconPath.empty() &&
@@ -668,9 +687,9 @@ static int runMain(int argc, char** argv) try {
     std::vector<double> frameMs;
     frameMs.reserve(frameCount);
     unsigned minQp = 51, maxQp = 0, selectedReferenceDepth = 0;
-    auto account = [&](const EncodedFrame& frame) {
+    auto account = [&](const EncodedFrame& frame, std::uint32_t writtenBytes) {
         if (!frame.bytes) return;
-        bytes += frame.bytes;
+        bytes += writtenBytes;
         olderReferenceBlocks += frame.olderReferenceBlocks;
         flatIntraBlocks += frame.flatIntraBlocks;
         selectedReferenceDepth = std::max(selectedReferenceDepth, frame.selectedReferenceDepth);
@@ -734,8 +753,12 @@ static int runMain(int argc, char** argv) try {
         if (completed.b && envFlag("VK264_DEBUG"))
             std::cerr << "BFRAME display=" << completed.display << " bytes=" << frame.bytes << " qp=" << frame.qp << "\n";
         RT("main: encoded");
+        std::vector<char> framed;
+        if (!paritySei.empty() && frame.bytes) framed = insertParitySei(frame.annexB, frame.bytes, paritySei);
+        const char* annexB = framed.empty() ? frame.annexB : framed.data();
+        const std::uint32_t annexBSize = framed.empty() ? frame.bytes : static_cast<std::uint32_t>(framed.size());
         WX_PROF_START(h264Write);
-        if (frame.bytes && !output.write(frame.annexB, frame.bytes)) throw std::runtime_error("Could not write H.264 frame");
+        if (frame.bytes && !output.write(annexB, annexBSize)) throw std::runtime_error("Could not write H.264 frame");
         WX_PROF_ADD(h264Write);
         if (!completed.b) lastAnchorQp = frame.qp;
         WX_PROF_START(reconWrite);
@@ -746,7 +769,7 @@ static int runMain(int argc, char** argv) try {
         } else if (frame.reconstruction && !recon.write(frame.reconstruction, reconBytes))
             throw std::runtime_error("Could not write reconstruction frame");
         WX_PROF_ADD(reconWrite);
-        account(frame);
+        account(frame, annexBSize);
         frameMs.push_back(seconds(start) * 1000);
     };
     runEncodeLoop(gpu, order, hooks, frameCount);

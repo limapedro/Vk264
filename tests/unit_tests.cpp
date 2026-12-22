@@ -4,6 +4,7 @@
 
 #include "../src/color.hpp"
 #include "../src/frame_source.hpp"
+#include "../src/parity_sei.hpp"
 #include "../src/schedule.hpp"
 #include "../src/twopass.hpp"
 
@@ -179,6 +180,45 @@ void testColorVuiRules() {
     }
     check(threw, "unknown primaries name rejected");
 }
+void testParitySei() {
+    ParitySeiOptions options;
+    options.gop = 120;
+    options.fpsNumerator = 24;
+    options.fpsDenominator = 1;
+    options.initialQp = 30;
+    const std::string expected =
+        "cabac=0 ref=1 deblock=0:0:0 analyse=0:0 me=dia subme=0 psy=1 psy_rd=0.00:0.00 "
+        "mixed_ref=0 me_range=16 chroma_me=1 trellis=0 8x8dct=0 cqm=0 deadzone=21,11 "
+        "fast_pskip=1 chroma_qp_offset=0 threads=1 lookahead_threads=1 sliced_threads=0 "
+        "nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0 bframes=0 weightp=0 "
+        "keyint=120 keyint_min=12 scenecut=0 intra_refresh=0 rc=cqp mbtree=0 qp=30 ip_ratio=1.40 aq=0";
+    check(parityOptionString(options) == expected, "x264 core 164 ultrafast option string");
+    options.superfast = true;
+    options.cabac = true;
+    options.subme = 1;
+    options.gop = 250;
+    const std::string superfast = parityOptionString(options);
+    check(superfast.find("analyse=0x1:0x1") != std::string::npos, "superfast analyse flags");
+    check(superfast.find("keyint=250 keyint_min=24") != std::string::npos, "x264 keyint_min rounding");
+    check(superfast.find("cabac=1") == 0, "CABAC option string");
+
+    const auto sei = makeParitySeiNal(ParitySeiOptions{});
+    check(sei.size() > 16 && static_cast<unsigned char>(sei[3]) == 6, "SEI NAL header");
+    const unsigned char inputBytes[] = {
+        0, 0, 0, 1, 9, 16,       // AUD
+        0, 0, 0, 1, 0x67, 0x42, // SPS
+        0, 0, 0, 1, 0x68, 0xce, // PPS
+        0, 0, 1, 0x65, 0x88,    // IDR, short slice start code
+    };
+    const char* inputBegin = reinterpret_cast<const char*>(inputBytes);
+    const std::vector<char> input(inputBegin, inputBegin + sizeof(inputBytes));
+    const auto output = insertParitySei(input.data(), static_cast<std::uint32_t>(input.size()), sei);
+    check(output.size() == input.size() + sei.size(), "SEI insertion size");
+    check(output.size() >= 18 + sei.size() && std::equal(sei.begin(), sei.end(), output.begin() + 18),
+          "SEI follows PPS");
+    const auto duplicate = insertParitySei(output.data(), static_cast<std::uint32_t>(output.size()), sei);
+    check(duplicate.size() == output.size(), "existing SEI is not duplicated");
+}
 } // namespace
 
 int main() {
@@ -190,6 +230,7 @@ int main() {
     testPlannerThrowsOnEmpty();
     testFrameSource();
     testColorVuiRules();
+    testParitySei();
     if (failures) {
         std::cerr << failures << " unit test(s) failed\n";
         return 1;

@@ -19,9 +19,10 @@ Examples:
       --entropies cavlc --require sei-stripped \
       --golden ultrafast:cavlc:120:sei-stripped=/path/to/x264_nosei.h264
 
-Golden arguments use ``preset:entropy:frames[:sei-stripped]=path``.  The
-source media is only read; all generated streams, logs and reconstructions
-are written below ``--out``.
+Golden arguments use ``preset:entropy:frames[:form][:gop]=path`` where
+``form`` is ``full`` or ``sei-stripped`` (either may be omitted).  The source
+media is only read; all generated streams, logs and reconstructions are
+written below ``--out``.
 """
 from __future__ import annotations
 
@@ -131,10 +132,11 @@ def compare_streams(left: bytes, right: bytes, strip: bool = False):
     }
 
 
-def vk_command(args, preset: str, entropy: str, frames: int, output: Path, recon: Path | None = None):
+def vk_command(args, preset: str, entropy: str, frames: int, output: Path, recon: Path | None = None, gop=None):
+    gop = args.gop if gop is None else gop
     command = [args.encoder, args.input, output, args.width, args.height, frames, args.fps,
                "--preset", "fast", "--ref", "1", "--deblock", "0", "--subpel", "0",
-               "--parity", "1", "--qp", args.qp, "--gop", args.gop,
+               "--parity", "1", "--qp", args.qp, "--gop", gop,
                "--cabac", "1" if entropy == "cabac" else "0"]
     if preset == "superfast":
         command += ["--intra46", "1", "--psubme", "1"]
@@ -143,13 +145,14 @@ def vk_command(args, preset: str, entropy: str, frames: int, output: Path, recon
     return command
 
 
-def reference_command(args, preset: str, entropy: str, frames: int, output: Path):
+def reference_command(args, preset: str, entropy: str, frames: int, output: Path, gop=None):
+    gop = args.gop if gop is None else gop
     # These are the constrained reference options used by the Hilbert golden
     # streams.  Keep them explicit: x264 defaults otherwise change with the
     # reference revision and with the host CPU count.
     command = [args.reference, "--preset", preset, "--qp", args.qp,
                "--input-res", f"{args.width}x{args.height}", "--input-csp", "i420",
-               "--fps", args.fps, "--frames", frames, "--keyint", args.gop,
+               "--fps", args.fps, "--frames", frames, "--keyint", gop,
                "--threads", "1", "--lookahead-threads", "1", "--aud",
                "--bframes", "0", "--scenecut", "0", "--aq-mode", "0",
                "--weightp", "0", "--psy-rd", "0:0", "--no-8x8dct", "--no-deblock",
@@ -161,17 +164,26 @@ def reference_command(args, preset: str, entropy: str, frames: int, output: Path
 def parse_golden(value: str):
     left, separator, path = value.partition("=")
     if not separator:
-        raise argparse.ArgumentTypeError("golden must be preset:entropy:frames[:sei-stripped]=path")
+        raise argparse.ArgumentTypeError("golden must be preset:entropy:frames[:form][:gop]=path")
     fields = left.split(":")
-    if len(fields) not in (3, 4):
-        raise argparse.ArgumentTypeError("golden must be preset:entropy:frames[:sei-stripped]=path")
+    if len(fields) not in (3, 4, 5):
+        raise argparse.ArgumentTypeError("golden must be preset:entropy:frames[:form][:gop]=path")
     preset, entropy, frames = fields[:3]
     if preset not in EARLY_PRESETS or entropy not in ENTROPIES:
         raise argparse.ArgumentTypeError(f"unsupported golden case: {left}")
-    form = fields[3] if len(fields) == 4 else "full"
+    form, gop = "full", None
+    if len(fields) == 4:
+        if fields[3] in ("full", "sei-stripped"):
+            form = fields[3]
+        else:
+            gop = int(fields[3])
+    elif len(fields) == 5:
+        form, gop = fields[3], int(fields[4])
     if form not in ("full", "sei-stripped"):
         raise argparse.ArgumentTypeError(f"unknown golden form: {form}")
-    return (preset, entropy, int(frames)), form, Path(path)
+    if gop is not None and gop <= 0:
+        raise argparse.ArgumentTypeError("golden GOP must be positive")
+    return (preset, entropy, int(frames)), form, Path(path), gop
 
 
 def decode_clean(ffmpeg, stream: Path, log: Path):
@@ -213,8 +225,8 @@ def main():
     if not args.reference and not args.golden:
         parser.error("provide --reference or at least one --golden stream")
     golden = {}
-    for key, form, path in args.golden:
-        golden[key] = (form, path.resolve())
+    for key, form, path, gop in args.golden:
+        golden[key] = (form, path.resolve(), gop)
     args.out.mkdir(parents=True, exist_ok=True)
     summary = {"input": str(args.input), "reference": str(args.reference) if args.reference else "golden manifest",
                "require": args.require, "cases": []}
@@ -226,20 +238,23 @@ def main():
                 stem = f"{preset}_{entropy}_{frames}"
                 vk_stream = args.out / f"vk264_{stem}.h264"
                 reference_stream = args.out / f"x264_{stem}.h264"
+                golden_gop = None
                 if key in golden:
-                    reference_form, reference_stream = golden[key]
+                    reference_form, reference_stream, golden_gop = golden[key]
                 elif args.reference:
                     reference_form = "full"
-                    run(reference_command(args, preset, entropy, frames, reference_stream),
-                        args.out / f"x264_{stem}.log")
                 else:
                     raise FileNotFoundError(f"no reference or golden stream for {key}")
-                run(vk_command(args, preset, entropy, frames, vk_stream), args.out / f"vk264_{stem}.log")
+                case_gop = golden_gop or args.gop
+                if key not in golden and args.reference:
+                    run(reference_command(args, preset, entropy, frames, reference_stream, gop=case_gop),
+                        args.out / f"x264_{stem}.log")
+                run(vk_command(args, preset, entropy, frames, vk_stream, gop=case_gop), args.out / f"vk264_{stem}.log")
                 vk_data, reference_data = vk_stream.read_bytes(), reference_stream.read_bytes()
                 full = compare_streams(vk_data, reference_data)
                 stripped = compare_streams(vk_data, reference_data, strip=True)
                 result = {
-                    "preset": preset, "entropy": entropy, "frames": frames,
+                    "preset": preset, "entropy": entropy, "frames": frames, "gop": case_gop,
                     "reference_form": reference_form, "vk264": str(vk_stream), "reference": str(reference_stream),
                     "full": full if reference_form == "full" else None,
                     "sei_stripped": stripped,
@@ -253,7 +268,7 @@ def main():
                 if not args.no_repeat:
                     repeat = args.out / f"vk264_{stem}.repeat.h264"
                     recon = args.out / f"vk264_{stem}.recon.yuv" if args.check_recon else None
-                    run(vk_command(args, preset, entropy, frames, repeat, recon),
+                    run(vk_command(args, preset, entropy, frames, repeat, recon, gop=case_gop),
                         args.out / f"vk264_{stem}.repeat.log")
                     result["deterministic"] = repeat.read_bytes() == vk_data
                     if args.check_recon:

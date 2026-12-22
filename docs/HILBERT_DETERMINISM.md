@@ -139,17 +139,18 @@ not rewrites.
 
 ## Preset-by-preset parity progress
 
-Current state (integrated rerun on 2026-12-22, SEI-stripped byte compare on the
-120f 720x1280@24 fixture unless noted). The integrated branch reproduces the
-reported early hashes, but full Annex-B streams still differ by the missing
-x264 settings SEI. A preset counts as fully done only when IDR 1f and
-IDR+119P/120f are byte-identical in **both** CAVLC and CABAC *including SEI*,
-recon == x264 decode, decode-clean, and repeated encodes identical.
+Current state (integrated rerun on 2026-12-22, full Annex-B comparison on the
+120f 720x1280@24 fixture unless noted). The integrated branch now reproduces
+all eight early full x264 streams, including the core-164 settings SEI. A
+preset counts as fully done only when IDR 1f and IDR+119P/120f are
+byte-identical in **both** CAVLC and CABAC, recon == x264 decode,
+decode-clean, and repeated encodes identical; broader QP/corpus coverage and
+CI reference regeneration remain separate gates.
 
 |preset|x264 target|Vk264 flags|status|commit|
 |---|---|---|---|---|
-|ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**SEI-stripped done; full pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
-|superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**SEI-stripped done; full pending** (CAVLC+CABAC)|e4ed1d9|
+|ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
+|superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC)|e4ed1d9|
 |veryfast|preset + isolation overrides TBD|TBD|next: subme=2 (SATD EPZS-lite refine, qpel iters)|—|
 |faster|TBD|TBD|pending: subme=4, ref=2|—|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
@@ -159,9 +160,9 @@ recon == x264 decode, decode-clean, and repeated encodes identical.
 |veryslow|TBD|TBD|pending: UMH/subme=10/QPRD/ref=16/bframes=8|—|
 |placebo|TBD|TBD|pending: TESA/subme=11/bframes=16|—|
 
-Cross-cutting gaps (all presets): SEI emission parity; I8x8 signalling with
-transform8 on; RD (`i_mbrd>0`); trellis; B-frames; weighted pred; AQ/ABR;
-`ctest` packet-parity harness tests (3 pre-existing failures).
+Cross-cutting gaps (all presets): SEI emission for higher presets and rate-control
+modes; I8x8 signalling with transform8 on; RD (`i_mbrd>0`); trellis; B-frames;
+weighted pred; AQ/ABR; broader QP/corpus and CI reference regeneration.
 
 ## x264 parity baseline (the actual Hilbert goal)
 

@@ -11,18 +11,18 @@
       1,
       120
     ],
-    "qp": 30,
-    "gop": 120
+    "qp": 30
   },
   "reference": {
-    "name": "x264 core 164 retained golden streams",
-    "revision": null,
-    "status": "canonical revision pin pending; golden files are local evidence, not a pinned CI reference"
+    "name": "vendored x264-vulkan snapshot",
+    "revision": "c24e06c2e184345ceb33eb20a15d1024d9fd3497",
+    "build": "x264 core 164",
+    "status": "canonical source revision pinned; retained local core-164 golden streams used for this matrix"
   },
-  "policy": "Full Annex-B comparison and SEI-stripped comparison are reported separately. No preset is marked fully verified while the settings SEI is missing.",
+  "policy": "Full Annex-B and SEI-stripped comparisons are both reported. These eight cases pass full byte identity, clean decode, exact reconstruction, and deterministic repeats; broader QP/corpus and CI reference regeneration remain open.",
   "summary": {
     "cases": 8,
-    "full_byte_identical": 0,
+    "full_byte_identical": 8,
     "sei_stripped_identical": 8,
     "decode_clean": 8,
     "reconstruction_equal": 8,
@@ -33,6 +33,7 @@
       "preset": "ultrafast",
       "entropy": "cavlc",
       "frames": 1,
+      "gop": 120,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -52,16 +53,11 @@
         "0"
       ],
       "x264_golden": "x_idr1u.h264",
-      "x264_sei_stripped_golden": "x_idr1u_nosei.h264",
-      "vk264_sha256": "1375d81d67ed2a8ceb84729d261fff9df8766d1a940c6fb525e2097bd9086f8c",
+      "vk264_sha256": "7031f8e30afe0bda03c6db59ffedaea5e593e39263a14ecdf8fa121532fd5fdf",
       "x264_sha256": "7031f8e30afe0bda03c6db59ffedaea5e593e39263a14ecdf8fa121532fd5fdf",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -71,6 +67,7 @@
       "preset": "ultrafast",
       "entropy": "cabac",
       "frames": 1,
+      "gop": 120,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -90,16 +87,11 @@
         "1"
       ],
       "x264_golden": "x_cab1.h264",
-      "x264_sei_stripped_golden": "x_cab1_nosei.h264",
-      "vk264_sha256": "7884e5678a937186ea593cd49252bb9cb7be1d41f10de1292b4f05a61baeaa99",
+      "vk264_sha256": "43eb775b1a24635912ea428c6899b6fb5d5c9d657354bdc0c35b6165fdc42993",
       "x264_sha256": "43eb775b1a24635912ea428c6899b6fb5d5c9d657354bdc0c35b6165fdc42993",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -109,6 +101,7 @@
       "preset": "superfast",
       "entropy": "cavlc",
       "frames": 1,
+      "gop": 120,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -132,16 +125,11 @@
         "1"
       ],
       "x264_golden": "x_sf1.h264",
-      "x264_sei_stripped_golden": "x_sf1_nosei.h264",
-      "vk264_sha256": "b14a1b9565a8c3bcf7a05f7951d68496c47343f0a525142484399dea58fd66b2",
+      "vk264_sha256": "22dd76a5e7303e2fa2997fcf3b43f29e5413b9e6c357dbfc5af9955760abefc8",
       "x264_sha256": "22dd76a5e7303e2fa2997fcf3b43f29e5413b9e6c357dbfc5af9955760abefc8",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -151,6 +139,7 @@
       "preset": "superfast",
       "entropy": "cabac",
       "frames": 1,
+      "gop": 250,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -165,7 +154,7 @@
         "--qp",
         "30",
         "--gop",
-        "120",
+        "250",
         "--cabac",
         "1",
         "--intra46",
@@ -174,16 +163,11 @@
         "1"
       ],
       "x264_golden": "x_sfcab1.h264",
-      "x264_sei_stripped_golden": "x_sfcab1_nosei.h264",
-      "vk264_sha256": "254c3f05257ff5f614cbd0d923e1d79a9ed65a51cd2cb2644f1867259ba51495",
+      "vk264_sha256": "06f88a5c2fbc9b1abd86ab9cd7fc9b8b0cef8651affbf52c52989ce63aa74f84",
       "x264_sha256": "06f88a5c2fbc9b1abd86ab9cd7fc9b8b0cef8651affbf52c52989ce63aa74f84",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -193,6 +177,7 @@
       "preset": "ultrafast",
       "entropy": "cavlc",
       "frames": 120,
+      "gop": 120,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -212,16 +197,11 @@
         "0"
       ],
       "x264_golden": "x_p120.h264",
-      "x264_sei_stripped_golden": "x_p120_nosei.h264",
-      "vk264_sha256": "528469aa2e79bd113769a9dbb606a5dca274486779c07b69cc3a13cfecf422ae",
+      "vk264_sha256": "82a39cc7ea2e1b5fbebb83f7456e2bd63d7fedd8f99c85e4b05facf2ba461c69",
       "x264_sha256": "82a39cc7ea2e1b5fbebb83f7456e2bd63d7fedd8f99c85e4b05facf2ba461c69",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -231,6 +211,7 @@
       "preset": "ultrafast",
       "entropy": "cabac",
       "frames": 120,
+      "gop": 120,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -250,16 +231,11 @@
         "1"
       ],
       "x264_golden": "x_cab120.h264",
-      "x264_sei_stripped_golden": "x_cab120_nosei.h264",
-      "vk264_sha256": "ea5a22c822130a068787923163356a722905b3b3214e32667f318f5322f146f3",
+      "vk264_sha256": "26a93fccdf0831cb3756cbaca3cfa1e998c9d8a8f488ac758451ccfaf2332f91",
       "x264_sha256": "26a93fccdf0831cb3756cbaca3cfa1e998c9d8a8f488ac758451ccfaf2332f91",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -269,6 +245,7 @@
       "preset": "superfast",
       "entropy": "cavlc",
       "frames": 120,
+      "gop": 250,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -283,7 +260,7 @@
         "--qp",
         "30",
         "--gop",
-        "120",
+        "250",
         "--cabac",
         "0",
         "--intra46",
@@ -292,16 +269,11 @@
         "1"
       ],
       "x264_golden": "x_sf120.h264",
-      "x264_sei_stripped_golden": "x_sf120_nosei.h264",
-      "vk264_sha256": "c387a1560fb8f41db5aadd543396405fe58bef7700283e06480dc990b7fd6eab",
+      "vk264_sha256": "e88d85f700aa5faa831c2606dd5fdd5c6c97a22073c391bece5e412512bfa8cd",
       "x264_sha256": "e88d85f700aa5faa831c2606dd5fdd5c6c97a22073c391bece5e412512bfa8cd",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
@@ -311,6 +283,7 @@
       "preset": "superfast",
       "entropy": "cabac",
       "frames": 120,
+      "gop": 250,
       "vk264_flags": [
         "--preset",
         "fast",
@@ -325,7 +298,7 @@
         "--qp",
         "30",
         "--gop",
-        "120",
+        "250",
         "--cabac",
         "1",
         "--intra46",
@@ -334,16 +307,11 @@
         "1"
       ],
       "x264_golden": "x_sfcab120.h264",
-      "x264_sei_stripped_golden": "x_sfcab120_nosei.h264",
-      "vk264_sha256": "ac2ba6d73be0426415f7853842c5c3bc14e5bdadfe1eefe47aa0dbc0ab143659",
+      "vk264_sha256": "151441f8f8b88aace712b88e2c40022411db906631026c619946fd7338223ce9",
       "x264_sha256": "151441f8f8b88aace712b88e2c40022411db906631026c619946fd7338223ce9",
-      "full_byte_identical": false,
-      "first_full_byte_difference": 43,
-      "first_full_nal_difference": {
-        "index": 3,
-        "left_type": 5,
-        "right_type": 6
-      },
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
       "sei_stripped_identical": true,
       "decode_clean": true,
       "reconstruction_equal": true,
