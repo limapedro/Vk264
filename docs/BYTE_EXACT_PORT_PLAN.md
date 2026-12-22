@@ -153,10 +153,9 @@ self-test) under MSVC:
 
 Open integrator follow-ups (not unit work):
 
-- Graduate shaders into `x264-vulkan/vulkan/` (CMake stage + dispatch
-  case in `dct_parity.cpp`), including the one-line `cavlc_packet`
-  dispatch that closes the "Unknown kernel test" failure, and update
-  `INVENTORY.md` rows.
+- Graduate the remaining shaders into `x264-vulkan/vulkan/` (CMake stage +
+  dispatch case in `dct_parity.cpp`) and update `INVENTORY.md` rows. The
+  `cavlc_packet` dispatch and its 57-fixture main-suite test are now landed.
 - Fix the four `cabac.comp` inter-path defects U08 documented
   (hardcoded decisions 14/15/16, boolean cbf contexts, capped-median
   mvd contexts, no B syntax) — either by adopting U08's sequences or
