@@ -3360,6 +3360,111 @@ void verifyNal(const char* shader) {
     std::cout << cases.size() << " NAL fixtures matched x264 escaping, framing and padding.\n";
 }
 
+void verifyCavlcPacket(const char* shader) {
+    constexpr std::size_t wordBytes = sizeof(std::uint32_t);
+    constexpr std::uint32_t start = 16, scratch = 1024;
+    constexpr std::size_t arenaWords = 4096, packetWords = 1024;
+    constexpr std::size_t arenaBytes = arenaWords*wordBytes, packetBytes = packetWords*wordBytes;
+    auto& context = computeContext();
+    const auto alignment = std::max<std::size_t>(1, context.physical.getProperties().limits.minStorageBufferOffsetAlignment);
+    const auto packetOffset = ((arenaBytes+alignment-1)/alignment)*alignment;
+    context.reserve(packetOffset+packetBytes);
+    const auto device = *context.device;
+    const auto pipeline = context.pipeline(shader);
+    const vk::DescriptorBufferInfo arenaInfo(*context.buffer, 0, arenaBytes);
+    const vk::DescriptorBufferInfo packetInfo(*context.buffer, packetOffset, packetBytes);
+    const auto storage = vk::DescriptorType::eStorageBuffer;
+    const vk::WriteDescriptorSet writes[]{
+        {context.set, 0, 0, storage, {}, arenaInfo},
+        {context.set, 4, 0, storage, {}, packetInfo},
+    };
+    device.updateDescriptorSets(writes, {});
+
+    std::mt19937 random(0xca71c);
+    int passed = 0;
+    auto runPacket = [&](const std::vector<std::uint8_t>& rbsp, std::uint32_t idr) {
+        std::vector<std::uint32_t> arena(arenaWords, 0), packet(packetWords, 0);
+        arena[13] = idr;
+        arena[14] = start;
+        arena[15] = scratch;
+        arena[start] = static_cast<std::uint32_t>(rbsp.size()*8);
+        for (std::size_t i = 0; i < rbsp.size(); ++i)
+            arena[start+1+i/4] |= static_cast<std::uint32_t>(rbsp[i]) << (24-8*(i&3));
+        std::memcpy(context.mapped, arena.data(), arenaBytes);
+        std::memcpy(context.mapped+packetOffset, packet.data(), packetBytes);
+
+        const std::size_t bytes = rbsp.size();
+        const std::uint32_t chunks = bytes ? static_cast<std::uint32_t>((bytes+63)/64) : 1;
+        const std::uint32_t groups = std::max(1u, (chunks+63)/64);
+        device.resetCommandPool(*context.commandPool);
+        const auto cmd = context.cmd;
+        cmd.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *context.pipelineLayout, 0, context.set, {});
+        const vk::MemoryBarrier dependency(vk::AccessFlagBits::eShaderWrite,
+            vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+        for (std::uint32_t pass = 0; pass < 3; ++pass) {
+            cmd.pushConstants<std::uint32_t>(*context.pipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, pass);
+            cmd.dispatch(pass == 1 ? 1 : groups, 1, 1);
+            if (pass != 2) cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                vk::PipelineStageFlagBits::eComputeShader, {}, dependency, {}, {});
+        }
+        const vk::MemoryBarrier readback(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost,
+                            {}, readback, {}, {});
+        cmd.end();
+        context.queue.submit(vk::SubmitInfo({}, {}, cmd, {}));
+        context.queue.waitIdle();
+        std::memcpy(packet.data(), context.mapped+packetOffset, packetBytes);
+
+        std::vector<std::uint32_t> expected(packetWords, 0);
+        if (bytes) {
+            std::vector<std::uint8_t> source = rbsp;
+            std::vector<std::uint8_t> escaped(source.size()*2+16);
+            const auto end = nal_escape_c(escaped.data(), source.data(), source.data()+source.size());
+            const auto count = static_cast<std::size_t>(end-escaped.data());
+            expected[0] = static_cast<std::uint32_t>(4+count);
+            expected[1] = idr ? 0x65010000u : 0x61010000u;
+            for (std::size_t i = 0; i < count; ++i)
+                expected[2+i/4] |= static_cast<std::uint32_t>(escaped[i]) << (8*(i&3));
+        }
+        if (packet != expected) {
+            for (std::size_t i = 0; i < packet.size(); ++i) {
+                if (packet[i] != expected[i])
+                    throw std::runtime_error("CAVLC packet mismatch in fixture " + std::to_string(passed) +
+                        " at word " + std::to_string(i) + ": GPU=" + std::to_string(packet[i]) +
+                        ", expected=" + std::to_string(expected[i]));
+            }
+            throw std::runtime_error("CAVLC packet mismatch in fixture " + std::to_string(passed));
+        }
+        ++passed;
+    };
+
+    runPacket({}, 0); runPacket({}, 1);
+    runPacket({0}, 0); runPacket({0,0,0,0}, 1);
+    runPacket({0,0,1,2,3,0,0,0,3,0,0,4,255}, 0);
+    for (int len : {63,64,65,127,128,129,200}) {
+        std::vector<std::uint8_t> zeros(len, 0); runPacket(zeros, len&1);
+        std::vector<std::uint8_t> pattern(len);
+        for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>(i%5);
+        runPacket(pattern, 0);
+        std::vector<std::uint8_t> small(len);
+        for (auto& byte : small) byte = static_cast<std::uint8_t>(random()%5);
+        runPacket(small, 1);
+        std::vector<std::uint8_t> full(len);
+        for (auto& byte : full) byte = static_cast<std::uint8_t>(random());
+        runPacket(full, 0);
+    }
+    for (int test = 0; test < 24; ++test) {
+        const std::size_t len = random()%190;
+        std::vector<std::uint8_t> bytes(len);
+        for (auto& byte : bytes) byte = static_cast<std::uint8_t>(random()%(test%3 == 0 ? 256 : 5));
+        runPacket(bytes, random()&1);
+    }
+    if (passed != 57) throw std::runtime_error("Incomplete CAVLC packet fixture coverage");
+    std::cout << passed << " CAVLC packet fixtures matched x264 RBSP escaping and NAL framing.\n";
+}
+
 namespace parameterCorpus {
 constexpr std::size_t spsSize = offsetof(x264_sps_t, i_cqm_preset) + sizeof(int);
 constexpr int capacity = 1024;
@@ -5764,6 +5869,7 @@ int runParityTests(int argc, char** argv) try {
     else if (side == "inter4x4") verifyLuma4x4(argv[2], true);
     else if (side == "inter8x8") verifyInter8x8(argv[2]);
     else if (side == "intra_chroma") verifyIntraChroma(argv[2]);
+    else if (side == "cavlc_packet") verifyCavlcPacket(argv[2]);
     else throw std::runtime_error("Unknown kernel test");
     return 0;
 } catch (const std::exception& error) {
