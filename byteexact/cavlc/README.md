@@ -75,17 +75,18 @@ Result: `cavlc_syntax: 1316/1316 passed | cavlc_packet: 57/57 passed | total 137
 ## Integration snippet (integrator-owned files — not edited here)
 
 `cavlc_packet` is already in the `stages` list of `x264-vulkan/vulkan/CMakeLists.txt`
-(line 70) and therefore already gets `x264_cavlc_packet_parity` CTest registration
-(lines 203-206) — **no CMake change needed for the packet shader**. The only missing
-piece is the dispatch case in `x264-vulkan/vulkan/dct_parity.cpp::runParityTests`,
-immediately before line 5765 (`else throw std::runtime_error("Unknown kernel test");`):
+(line 70) and therefore gets `x264_cavlc_packet_parity` CTest registration
+(lines 203-206) — **no CMake change is needed for the packet shader**. The main
+parity executable now contains the integrated `verifyCavlcPacket` driver and its
+dispatch case:
 
 ```cpp
     else if (side == "cavlc_packet") verifyCavlcPacket(argv[2]);
 ```
 
-with a `verifyCavlcPacket` modelled on this unit's packet section (arena layout above,
-3 passes, expected = verbatim `nal_escape_c`).
+The integrated driver uses the arena layout above, runs the same three passes,
+and compares against verbatim `nal_escape_c`. Its 57 packet fixtures pass in the
+main suite, closing the former `Unknown kernel test` failure.
 
 For the new syntax shader (optional graduation):
 

@@ -84,10 +84,13 @@ if probe:
          "-of", "json", output],
     ))
     stream, = properties["streams"]
-    expected_metadata = dict(width=width, height=height, color_range="tv", color_space="bt709",
-                             color_transfer="bt709", color_primaries="bt709")
+    # With no explicit videoSignal, x264's raw I420 default leaves the VUI
+    # colour description absent. Do not require BT.709 for these fixtures.
+    expected_metadata = dict(width=width, height=height)
     if any(stream.get(key) != value for key, value in expected_metadata.items()):
         raise SystemExit(f"Unexpected stream metadata: {stream}")
+    if any(key in stream for key in ("color_range", "color_space", "color_transfer", "color_primaries")):
+        raise SystemExit(f"Unexpected default colour metadata: {stream}")
     durations = [int(packet["duration"]) * Fraction(stream["time_base"]) for packet in properties["packets"]]
     if durations != [Fraction(1, 60)] * pictures:
         raise SystemExit(f"Unexpected packet durations: {durations}")
@@ -98,4 +101,4 @@ if probe:
     types = ["I"] + ["P"] * (pictures - 1) if raw else ["I", "I", "I", "P", "P"]
     if [frame["pict_type"] for frame in frames] != types:
         raise SystemExit(f"Unexpected decoded picture types: {frames}")
-    print(f"FFprobe confirmed {'/'.join(types)}, {width}x{height}, limited-range BT.709, and 60 fps.")
+    print(f"FFprobe confirmed {'/'.join(types)}, {width}x{height}, unspecified colour, and 60 fps.")

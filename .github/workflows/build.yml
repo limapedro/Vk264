@@ -25,14 +25,19 @@ jobs:
             $glslc = Get-Command glslc
           }
           if (-not $glslc) {
-            choco install vulkansdk -y --no-progress
+            choco install vulkan-sdk -y --no-progress
             $env:VULKAN_SDK = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
             $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
           }
           glslc --version
+          if ($env:VULKAN_SDK) {
+            $sdkBin = Join-Path $env:VULKAN_SDK 'Bin'
+            Add-Content $env:GITHUB_ENV "VULKAN_SDK=$env:VULKAN_SDK"
+            Add-Content $env:GITHUB_ENV "PATH=$sdkBin;$env:PATH"
+          }
 
       - name: Python syntax check (harness + tools)
-        run: python -m py_compile harness/benchmark.py harness/check.py harness/matrix.py tools/*.py
+        run: python -c 'import pathlib, py_compile; files = list(pathlib.Path("harness").glob("*.py")) + list(pathlib.Path("tools").glob("*.py")); [py_compile.compile(str(path), doraise=True) for path in files]'
 
       - name: Configure and build (Release)
         run: |
