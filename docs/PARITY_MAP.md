@@ -1,0 +1,182 @@
+# Vk264 → x264 full-preset parity map
+
+## Purpose
+
+Reach byte-exact x264 output for every x264 preset, while preserving decode-clean streams, encoder/decoder reconstruction equality, deterministic repeated encodes, and an explicit throughput budget.
+
+This document is the work map. `docs/parity_progress.json` is the machine-readable status used by `docs/parity-progress.png`. A preset or work package is **verified** only when its gates pass in this repository, not when a result is merely reported on another branch.
+
+## 1. Definition of done
+
+For each preset and each applicable entropy mode (CAVLC and CABAC):
+
+1. The input and all x264 options are pinned to a named reference revision.
+2. The Vk264 stream is byte-identical to the reference stream, including SPS/PPS, SEI/AUD policy, slice headers, syntax, and picture order.
+3. FFmpeg decodes the stream without errors.
+4. Vk264 reconstruction equals an independent decode byte-for-byte.
+5. Repeating the same encode produces identical bytes.
+6. Fixed-QP parity is established before ABR/CRF/VBV parity.
+7. Matched-rate PSNR/SSIM/VMAF and process/loop fps are recorded when quality or throughput parity is part of the goal.
+
+A decode-clean stream or a matching average bitrate is **not** sufficient for byte parity.
+
+## 2. Reference and workflow
+
+- PR base: `v0.3-asuka`.
+- Integration branch for this effort: `vibe/x264-parity`.
+- Vendored reference snapshot in this tree: `c24e06c2e184345ceb33eb20a15d1024d9fd3497` (`x264-vulkan/UPSTREAM-REVISION`).
+- The experimental Asuka/Hilbert documents also refer to a separate `x264-master` tree. Before golden-stream comparisons, choose one canonical reference and record its exact commit and build options.
+- Each increment gets its own branch and PR. Merge only after the relevant build, unit, reconstruction, determinism, and golden-stream checks pass.
+- Do not count the reported ultrafast/superfast results on `origin/hilbert` as verified until they are integrated and rerun here.
+
+## 3. Preset matrix
+
+x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow`, `placebo`.
+
+| Preset | Required x264 behaviors to mirror | Current Vk264 starting point | Initial status |
+|---|---|---|---|
+| ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Vk264 `fast` can be constrained, but no parity mode in this branch | foundation only; unmerged Hilbert report not counted |
+| superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Partial I4x4/RD infrastructure exists in Asuka/Hilbert history | foundation only |
+| veryfast | subme 2, lookahead 10, CABAC and default feature set | Not implemented as a preset | not started |
+| faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
+| fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |
+| medium | x264 defaults: 3 refs, subme 7, B3, lookahead 40, trellis 1, AQ, MB-tree | Vk264 `medium` has refs 3 and restricted CABAC | in progress, not parity-verified |
+| slow | 5 refs, subme 8, direct auto, trellis 2, lookahead 50 | Vk264 `slow` has refs 5 and restricted CABAC | in progress, not parity-verified |
+| slower | 8 refs, UMH, subme 9, PSUB8x8, lookahead 60 | No equivalent preset | not started |
+| veryslow | 16 refs, UMH, subme 10, PSUB8x8, B8, lookahead 60 | Vk264 `veryslow` has refs 16 but lacks most decision features | in progress, not parity-verified |
+| placebo | TESA, subme 11, B16, lookahead 60 | No equivalent preset | not started |
+
+The existing four Vk264 names are not a substitute for this matrix. A same-name comparison is only one part of the work; the final CLI must expose the same preset names and semantics as x264.
+
+## 4. Work packages
+
+```text
+P0  Reference contract and golden-stream harness
+    ├── pin x264 revision and option schema
+    ├── select/read-only video corpus; decode into build/ only
+    ├── stream comparator: first NAL/byte difference, hashes, decode, recon, determinism
+    └── integrate standalone byteexact units into root CTest
+        ├── depends on: none
+        └── unlocks: all golden-stream packages
+
+P1  Headers, SEI/AUD and slice structure
+    ├── SPS/PPS/VUI fields and scaling matrices
+    ├── SEI/AUD policy and IDR QP offsets
+    ├── slice count/layout, frame_num/POC and reference-list headers
+    └── depends on: P0
+        └── unlocks: meaningful first-diff comparisons
+
+P2  Early preset ladder
+    ├── ultrafast constrained profile
+    ├── superfast constrained profile
+    ├── veryfast subme=2 refinement
+    ├── faster refs=2/subme=4
+    └── depends on: P1, P3, P4
+        └── unlocks: fast/medium baseline comparisons
+
+P3  Intra, transform and partition decisions
+    ├── I4x4/I8x8 analysis and neighbour prediction
+    ├── I16/chroma modes and lossless/PCM tails
+    ├── 8x8 transform and transform-size signalling
+    ├── 16x8/8x16/8x8 and sub-8x8 inter partitions
+    └── depends on: P0
+        └── unlocks: P2 and P4
+
+P4  Motion estimation and RD decisions
+    ├── DIA/HEX/UMH/TESA search per preset
+    ├── subme 0–11 refinement and exact costMv/lambda behavior
+    ├── chroma ME, mixed/multi-reference and weighted prediction
+    ├── quantized-residual RD finalists and exact syntax costs
+    ├── trellis/psy-RD integration
+    └── depends on: P0, P3
+        └── unlocks: P2 and all non-early presets
+
+P5  B-frames, slicetype and lookahead
+    ├── DPB/reference lists and decode/display ordering
+    ├── direct and bi-prediction, B-RD and B-pyramid
+    ├── scenecut, slicetype, lowres costs and lookahead
+    ├── MB-tree and adaptive B decisions
+    └── depends on: P3, P4
+        └── unlocks: medium/slow/slower/veryslow/placebo
+
+P6  Complete entropy syntax
+    ├── inter/B CAVLC syntax and packet assembly
+    ├── inter/B CABAC syntax, contexts, MVD/ref/CBP/QP delta
+    ├── CAVLC and CABAC trellis paths
+    └── depends on: P0, P3, P4, P5
+        └── unlocks: byte-exact streams for every picture type
+
+P7  Rate control and VBV
+    ├── fixed-QP/CQP golden paths
+    ├── x264 predictors, complexity trackers and QP clipping
+    ├── VBV/HRD, ABR/CRF, two-pass and filler behavior
+    ├── MB-tree propagation and per-frame QP parity
+    └── depends on: P2, P5, P6
+        └── unlocks: matched-rate and live/OBS parity
+
+P8  Corpus and regression matrix
+    ├── short diverse clips from D:\Videos
+    ├── fixed-QP and matched-rate runs for every preset
+    ├── CAVLC/CABAC, recon, determinism and decode checks
+    ├── first-difference reports and retained golden hashes
+    └── depends on: P0; runs continuously with P1–P7
+
+P9  Throughput and production optimization
+    ├── causal wavefronts/parallel independent MBs
+    ├── subgroup/tiled paths only after parity proof
+    ├── 1080p60 process/loop fps and memory measurements
+    └── depends on: P2–P8; never relax a parity gate for speed
+
+P10 Repository and release hygiene
+    ├── consolidate stale status docs and branches
+    ├── update INVENTORY and parity dashboard
+    ├── decide root license/GPL distribution policy
+    └── depends on: all verified increments
+```
+
+## 5. Test corpus plan
+
+- Treat `D:\Videos` as read-only source media. Do not write decoded YUV, H.264, probe, or temporary outputs there; the D: drive is nearly full.
+- Put generated files under the worktree's ignored `build/parity/` directory on E:.
+- Select a small diverse set first: short duration, different resolutions/frame rates, motion/text/static/duplicate content, and both gameplay and screen-capture material.
+- Record exact source path, width, height, fps, frame count, duration, codec, and SHA-256 in `docs/parity-corpus.json` or the ignored build manifest.
+- Start with fixed QP and a single IDR, then IDR+P, then B/lookahead cases, then longer multi-GOP clips.
+- Keep full-resolution 1080p60 clips for the final throughput and matched-rate gates, not for the first debugging iterations.
+
+## 6. Required checks per increment
+
+```powershell
+cmake -S . -B build -A x64 -DWX_REQUIRE_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+For golden comparisons, additionally run the parity harness for every applicable preset/entropy case and require:
+
+- exact stream hash or an explicitly documented header-only exception;
+- clean `ffmpeg -err_detect explode` decode;
+- byte-exact reconstruction;
+- identical repeated-encode hashes;
+- no previously passing test regressions.
+
+## 7. Dashboard maintenance
+
+Edit `docs/parity_progress.json` with verified counts and statuses, then run:
+
+```powershell
+python tools/render_parity_dashboard.py
+```
+
+The script uses Pillow and writes `docs/parity-progress.png`. Do not mark a preset verified from a branch report alone; record the commit and test evidence in the JSON note.
+
+## 8. PR sequence
+
+1. P0 harness/map/dashboard.
+2. P1 header and early-tier increments.
+3. P3/P4 decision increments, one subsystem per PR.
+4. P5 B/lookahead increments.
+5. P6 entropy completion.
+6. P7 rate control and matched-rate matrix.
+7. P9 optimization and final full-matrix verification.
+
+Each PR should contain a small, reviewable change with its test evidence. Merge after checks pass, then update the dashboard and continue.

@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "updated_utc": "2026-12-22",
+  "base_branch": "v0.3-asuka",
+  "reference": "Vendored x264 c24e06c2; canonical golden-reference choice pending",
+  "summary": {
+    "verified_presets": 0,
+    "total_presets": 10,
+    "verified_work_packages": 0,
+    "total_work_packages": 11,
+    "corpus_selected": 7
+  },
+  "presets": [
+    {"name": "ultrafast", "status": "foundation", "verified": false, "note": "Reported on unmerged origin/hilbert; must be rerun here"},
+    {"name": "superfast", "status": "foundation", "verified": false, "note": "Reported on unmerged origin/hilbert; must be rerun here"},
+    {"name": "veryfast", "status": "not_started", "verified": false, "note": "Next early-tier target"},
+    {"name": "faster", "status": "not_started", "verified": false, "note": "Requires refs=2 and subme=4"},
+    {"name": "fast", "status": "in_progress", "verified": false, "note": "Existing Vk264 fast is not x264-fast equivalent"},
+    {"name": "medium", "status": "in_progress", "verified": false, "note": "Restricted CABAC and missing B/lookahead/MB-tree"},
+    {"name": "slow", "status": "in_progress", "verified": false, "note": "Restricted CABAC and missing full RD/B/lookahead"},
+    {"name": "slower", "status": "not_started", "verified": false, "note": "Requires UMH/subme=9/PSUB8x8"},
+    {"name": "veryslow", "status": "in_progress", "verified": false, "note": "Requires full UMH/subme=10/B8/lookahead"},
+    {"name": "placebo", "status": "not_started", "verified": false, "note": "Requires TESA/subme=11/B16"}
+  ],
+  "work_packages": [
+    {"id": "P0", "name": "Reference contract + golden harness", "status": "in_progress", "verified": false},
+    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "not_started", "verified": false},
+    {"id": "P2", "name": "Early preset ladder", "status": "foundation", "verified": false},
+    {"id": "P3", "name": "Intra/transform/partitions", "status": "in_progress", "verified": false},
+    {"id": "P4", "name": "Motion estimation + RD", "status": "in_progress", "verified": false},
+    {"id": "P5", "name": "B-frames + lookahead", "status": "not_started", "verified": false},
+    {"id": "P6", "name": "Complete entropy syntax", "status": "in_progress", "verified": false},
+    {"id": "P7", "name": "Rate control + VBV", "status": "not_started", "verified": false},
+    {"id": "P8", "name": "Corpus + regression matrix", "status": "in_progress", "verified": false},
+    {"id": "P9", "name": "Throughput + optimization", "status": "not_started", "verified": false},
+    {"id": "P10", "name": "Repository + release hygiene", "status": "not_started", "verified": false}
+  ],
+  "corpus": {
+    "status": "selected",
+    "selected": 7,
+    "manifest": "docs/parity-corpus.json",
+    "source": "D:\\Videos (read-only)",
+    "outputs": "build/parity (E:)"
+  },
+  "gates": ["decode_clean", "reconstruction_equal", "deterministic", "byte_identical"],
+  "note": "No preset is counted as verified. Unmerged branch reports are shown as foundation only."
+}

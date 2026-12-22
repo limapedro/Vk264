@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "root": "D:\\Videos",
+  "access": "read-only source media; generated outputs belong in build/parity on E:",
+  "validated_utc": "2026-12-22",
+  "clips": [
+    {
+      "id": "social-portrait",
+      "path": "ssstwitter.com_1732159620389.mp4",
+      "codec": "h264",
+      "width": 720,
+      "height": 1280,
+      "fps": "24000/1001",
+      "frames": 601,
+      "duration_seconds": 25.025133,
+      "size_bytes": 3591914,
+      "role": "short portrait social clip with existing parity experiments"
+    },
+    {
+      "id": "vertical-shorts",
+      "path": "Porsche #shorts.mp4",
+      "codec": "h264",
+      "width": 1080,
+      "height": 1920,
+      "fps": "50/1",
+      "frames": 3679,
+      "duration_seconds": 73.58,
+      "size_bytes": 40703619,
+      "role": "vertical high-motion clip; use a short prefix for iteration"
+    },
+    {
+      "id": "music-1080p60",
+      "path": "Hangover - We Are Back Baby  ↟Edit↡  ♪Midnight City♪.mp4",
+      "codec": "h264",
+      "width": 1920,
+      "height": 1012,
+      "fps": "60/1",
+      "frames": 2163,
+      "duration_seconds": 36.05,
+      "size_bytes": 16428990,
+      "role": "1080p60 music/edit content"
+    },
+    {
+      "id": "social-720p60",
+      "path": "ssstwitter.com_1732159081050.mp4",
+      "codec": "h264",
+      "width": 1280,
+      "height": 720,
+      "fps": "60/1",
+      "frames": 8251,
+      "duration_seconds": 137.516667,
+      "size_bytes": 30484469,
+      "role": "720p60 social content; use a short prefix"
+    },
+    {
+      "id": "game-1080p30",
+      "path": "ssstwitter.com_1776405664582.mp4",
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "fps": "30/1",
+      "frames": 2949,
+      "duration_seconds": 98.3,
+      "size_bytes": 35160398,
+      "role": "1080p30 game/content clip"
+    },
+    {
+      "id": "low-res-494x480",
+      "path": "Because he’s number one - Funny YouTube Man (480p, h264, youtube).mp4",
+      "codec": "h264",
+      "width": 494,
+      "height": 480,
+      "fps": "30/1",
+      "frames": null,
+      "duration_seconds": 9.3,
+      "size_bytes": 761313,
+      "role": "small low-resolution smoke case; frame count is duration-based"
+    },
+    {
+      "id": "raw-fortnite-1080p",
+      "path": "Wx264-reference/fortnite_prefix128.yuv",
+      "codec": "raw yuv420p",
+      "width": 1920,
+      "height": 1080,
+      "fps": "60/1 (benchmark convention)",
+      "frames": 128,
+      "duration_seconds": null,
+      "size_bytes": 398131200,
+      "role": "raw fixed-QP golden input; no container metadata"
+    }
+  ]
+}
