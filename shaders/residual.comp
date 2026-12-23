@@ -697,7 +697,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     int mode = plist[pi];
                     if (fastIntra && mode == 3) continue;
                     int total = 0;
-                    if (pc.subpel == 0u) {
+                    if (parityMode() ? (paritySubme() <= 1u) : (pc.subpel == 0u)) {
                         // x264 mbcmp_init (encoder.c:1411): subme<=1 -> SAD metric.
                         for (int i = 0; i < 16; ++i) total += sadModeCost[mode][i];
                     } else {
@@ -715,7 +715,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 i16ResidueMode = np == 4 ? (i16ResiduePlane ? 3 : 2) : plist[np - 1];
                 if (fastIntra && np == 4 && bestCost <= int(matches[matchBase].cost)) {
                     int total = 0;
-                    if (pc.subpel == 0u) {
+                    if (parityMode() ? (paritySubme() <= 1u) : (pc.subpel == 0u)) {
                         for (int i = 0; i < 16; ++i) total += sadModeCost[3][i];
                     } else {
                         for (int i = 0; i < 16; ++i) total += modeCost[3][i];
@@ -750,7 +750,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (int ci = 0; ci < ncand; ++ci) {
                 int mode = cand[ci];
                 int total = 0;
-                if (parityMode() && pc.subpel == 0u) {
+                if (parityMode() && paritySubme() <= 1u) {
                     for (int i = 0; i < 8; ++i) total += sadChromaCost[mode][i];
                 } else if (parityMode()) {
                     int sumCb = 0, sumCr = 0;
@@ -868,7 +868,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int lutV = i16ThreshLut[min(int(paritySubme()), 10)];
         i16ReturnSkip = intraBestCost > ((lutV * int(matches[matchBase].cost)) >> 1);
     }
-    bool parityIntraSeq = parityMode() && intra46Mode() && pc.subpel == 0u && !bFrame() &&
+    bool parityIntraSeq = parityMode() && intra46Mode() && !bFrame() &&
                           (intra || !parityProbeSkip) && (intra || pairedRows()) && !i16ReturnSkip;
     if (parityIntraSeq) {
         int rmode = i16ResidueMode;
@@ -1112,10 +1112,24 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             if (lane >= 4 && lane < 8 && noTRflag && availT) eTop[lane] = eTop[3];
             barrier();
             if (lane < 12) {
+                // x264 mbcmp: subme<=1 SAD; subme>=2 SATD (intra_mbcmp_x9 uses
+                // satd at pixel_satd_4x4). Modes 9-11 unused here (lane<9 scored).
+                ivec4 brows2[4];
                 int s = 0;
-                for (int py = 0; py < 4; ++py) for (int px = 0; px < 4; ++px)
-                    s += abs(srcPixel(0, org0 + ivec2(px, py)) - predict4x4(lane, px, py));
-                i4Sad[lane] = s;
+                for (int py = 0; py < 4; ++py) {
+                    ivec4 res;
+                    for (int px = 0; px < 4; ++px) {
+                        int d = srcPixel(0, org0 + ivec2(px, py)) - predict4x4(lane, px, py);
+                        res[px] = d;
+                        s += abs(d);
+                    }
+                    brows2[py] = res;
+                }
+                if (paritySubme() <= 1u) {
+                    i4Sad[lane] = s;
+                } else {
+                    i4Sad[lane] = satd4x4(brows2) >> 1; // x264 pixel_satd_4x4 returns sum>>1
+                }
             }
             barrier();
             if (lane == 0) {

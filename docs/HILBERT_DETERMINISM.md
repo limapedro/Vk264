@@ -148,7 +148,7 @@ and CABAC, recon == x264 decode, decode-clean, repeated encodes identical.
 |---|---|---|---|---|
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**done** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**done** (CAVLC+CABAC)|e4ed1d9|
-|veryfast|preset + isolation overrides TBD|TBD|next: subme=2 (SATD EPZS-lite refine, qpel iters)|—|
+|veryfast|preset + isolation overrides TBD|TBD|in progress: IDR done (SATD intra scoring); P needs sub-partition evaluation (16x8/8x16/8x8)|—|
 |faster|TBD|TBD|pending: subme=4, ref=2|—|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|
@@ -270,6 +270,15 @@ Remaining gaps: presets above superfast (veryfast subme=2 next), I8x8
 signalling with transform8 on, RD (`i_mbrd>0`), trellis, B-frames,
 weighted pred, AQ/ABR, SEI emission parity. See the preset progress table
 above for the tracked queue.
+
+Veryfast progress (2026-12-23): parity metric selection now keys off
+`paritySubme()` (SAD ≤1, SATD ≥2) and the sequential I4x4 pass uses SATD
+(`pixel_satd_4x4`, sum>>1) at subme≥2 — IDR 1f byte-identical in CAVLC
+(`d8e7ff16…`) and CABAC (`ba43f2f6…`). Remaining P blocker: x264 evaluates
+16x8/8x16/8x8 sub-partitions at subme=2 (first divergence MB22 frame2:
+16x8 chosen over 16x16); subme=2 refine plumbing (hpel step in search_ref
+with SAD, SATD re-eval, SATD qpel diamond) is in but partition evaluation
+is not yet ported.
 
 ## Fixed in Hilbert phase 1
 
