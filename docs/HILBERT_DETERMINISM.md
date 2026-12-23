@@ -271,14 +271,16 @@ signalling with transform8 on, RD (`i_mbrd>0`), trellis, B-frames,
 weighted pred, AQ/ABR, SEI emission parity. See the preset progress table
 above for the tracked queue.
 
-Veryfast progress (2026-12-23): parity metric selection now keys off
+Veryfast progress (2026-12-23, commit 2587d24): parity metric selection now keys off
 `paritySubme()` (SAD ≤1, SATD ≥2) and the sequential I4x4 pass uses SATD
 (`pixel_satd_4x4`, sum>>1) at subme≥2 — IDR 1f byte-identical in CAVLC
 (`d8e7ff16…`) and CABAC (`ba43f2f6…`). Remaining P blocker: x264 evaluates
-16x8/8x16/8x8 sub-partitions at subme=2 (first divergence MB22 frame2:
-16x8 chosen over 16x16); subme=2 refine plumbing (hpel step in search_ref
-with SAD, SATD re-eval, SATD qpel diamond) is in but partition evaluation
-is not yet ported.
+16x8/8x16/8x8 sub-partitions at subme=2 with early-termination estimates
+(i_cost_est16x8/8x16, chroma-inclusive i_satd8x8) and partition-specific
+predictors (first divergence MB22 frame2: 16x8 chosen over 16x16);
+subme=2 refine plumbing (hpel step in search_ref with SAD, SATD re-eval,
+SATD qpel diamond, pre-refine mvr) is in, but partition evaluation needs
+a full per-partition ME port with cache semantics.
 
 ## Fixed in Hilbert phase 1
 
