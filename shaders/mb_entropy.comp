@@ -50,6 +50,114 @@ void main() {
             // MVD is (0,0).
             ue(1u);
             writeMvd(ivec2(0), ivec2(0));
+        } else if (parityMode() && paritySubme() >= 2u && partitionShape(mb) != 0u) {
+            // Parity sub-partitions (cavlc_mb_header_p): mb_type by shape,
+            // sub_mb_type ue(0) x4 for 8x8 (no PSUB8x8 at veryfast), then
+            // per-partition MVDs with scan8-cache predictors.
+            uint shape = partitionShape(mb);
+            uint matchBase = MATCH_STRIDE * mb;
+            if (shape == 1u) {
+                ue(4u); // P_8x8, all refs 0 in parity target
+                for (int p = 0; p < 4; ++p) ue(0u); // sub_mb_type D_L0_8x8
+                ivec2 p0 = matches[matchBase + 1u].mv, p1 = matches[matchBase + 2u].mv;
+                ivec2 p2 = matches[matchBase + 3u].mv, p3 = matches[matchBase + 4u].mv;
+                // predictors per x264_mb_predict_mv for each 8x8 (idx=4*i8):
+                // neighbours from cache: A=left block, B=above, C=above-right
+                // (final partition MVs of neighbour MBs; same-MB earlier 8x8s
+                // from slots 1..3). Simplified to the cases that occur:
+                // i8=0: A=leftMB(3,0) B=topMB(0,3) C=topMB(1,3)/TR(0,3)
+                // i8=1: A=p0 B=topMB(2,3) C=topMB(3,3)
+                // i8=2: A=leftMB(3,2) B=p0 C=p1
+                // i8=3: A=p2 B=p1 C=topMB(3,3)/TR(1,3)->fallback TL(3,3)
+                ivec2 pred;
+                // p0
+                {
+                    ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 0)].mv : ivec2(0);
+                    ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
+                    ivec2 c = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
+                    int ra = !left ? -2 : (isIntraMb(mb - 1u) ? -1 : 0);
+                    int rb = !top ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
+                    int rc = rb;
+                    if (rc == -2 && top && left && mb % pc.mbWidth > 0u) { c = matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth - 1u), 0, 3, 3)].mv; rc = isIntraMb(mb - pc.mbWidth - 1u) ? -1 : 0; }
+                    int cnt = int(ra == 0) + int(rb == 0) + int(rc == 0);
+                    pred = cnt == 1 ? (ra == 0 ? a : (rb == 0 ? b : c)) : medianMv(a, b, c);
+                    if (cnt == 0 && rb == -2 && rc == -2 && ra != -2) pred = a;
+                }
+                writeMvd(p0, pred);
+                // p1 (idx=4): A=p0, B=topMB(2,3), C=TR MB(0,3) [topMB(1,3) fallback]
+                {
+                    bool hasTR = mb % pc.mbWidth + 1u < pc.mbWidth;
+                    ivec2 a = p0;
+                    ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
+                    ivec2 c = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth + 1u), 0, 0, 3)].mv : ivec2(0);
+                    int rb = !top ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
+                    int rc = !hasTR ? -2 : (isIntraMb(mb - pc.mbWidth + 1u) ? -1 : 0);
+                    if (rc == -2 && rb != -2) { c = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 1, 3)].mv : ivec2(0); rc = rb; }
+                    int cnt = 1 + int(rb == 0) + int(rc == 0);
+                    pred = cnt == 1 ? a : medianMv(a, b, c);
+                }
+                writeMvd(p1, pred);
+                // p2: A=leftMB(3,2), B=p0, C=p1
+                {
+                    ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 2)].mv : ivec2(0);
+                    int ra = (left && !isIntraMb(mb - 1u)) ? 0 : -2;
+                    int cnt = int(ra == 0) + 2;
+                    pred = cnt > 1 ? medianMv(a, p0, p1) : a;
+                    if (ra == -2) pred = medianMv(a, p0, p1);
+                }
+                writeMvd(p2, pred);
+                // p3 (idx=12): C = right MB(0,1) unavailable -> fallback cur(1,1)=p0
+                pred = medianMv(p2, p1, p0);
+                writeMvd(p3, pred);
+            } else if (shape == 2u) {
+                ue(1u); // P_L0_16x8 (ue value 1 via bs_write_ue(1))
+                ivec2 topMv = matches[matchBase + 5u].mv, botMv = matches[matchBase + 6u].mv;
+                // top half predictor: D_16x8 idx0 prefers B (above MB (0,3))
+                ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
+                int rb = (top && !isIntraMb(mb - pc.mbWidth)) ? 0 : -2;
+                ivec2 topPred = rb == 0 ? b : pairedPredictor(mb, local, 0, false);
+                // bottom half: D_16x8 idx8 prefers A (leftMB (3,2)) if ref matches, else generic (B=topMv in cache)
+                ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 2)].mv : ivec2(0);
+                int ra = (left && !isIntraMb(mb - 1u)) ? 0 : -2;
+                ivec2 botPred = ra == 0 ? a : topMv;
+                writeMvd(topMv, topPred);
+                writeMvd(botMv, botPred);
+            } else { // shape == 3, 8x16
+                ue(2u);
+                ivec2 leftMv = matches[matchBase + 7u].mv, rightMv = matches[matchBase + 8u].mv;
+                // left half: D_8x16 idx0 (i_width=2) prefers A (leftMB (3,0));
+                // generic C = topMB(2,3), fallback TL(3,3) (not 16x16's C).
+                ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 0)].mv : ivec2(0);
+                int ra = !left ? -2 : (isIntraMb(mb - 1u) ? -1 : 0);
+                ivec2 bL = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
+                ivec2 cL = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
+                int rbL = !top ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
+                int rcL = rbL;
+                if (rcL == -2 && top && left && mb % pc.mbWidth > 0u) {
+                    cL = matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth - 1u), 0, 3, 3)].mv;
+                    rcL = isIntraMb(mb - pc.mbWidth - 1u) ? -1 : 0;
+                }
+                int cntL = int(rbL == 0) + int(rcL == 0);
+                ivec2 leftPred = ra == 0 ? a
+                    : (cntL == 1 ? (rbL == 0 ? bL : cL) : medianMv(a, bL, cL));
+                // right half: D_8x16 idx4 prefers C = topright cache slot
+                // (above-right MB (0,3), fallback topMB(1,3)) if ref matches,
+                // else generic (A=leftMv).
+                bool hasTR = top && mb % pc.mbWidth + 1u < pc.mbWidth;
+                ivec2 c = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth + 1u), 0, 0, 3)].mv : ivec2(0);
+                int rc = !hasTR ? -2 : (isIntraMb(mb - pc.mbWidth + 1u) ? -1 : 0);
+                if (rc == -2 && top && !isIntraMb(mb - pc.mbWidth)) {
+                    c = matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 1, 3)].mv;
+                    rc = 0;
+                }
+                ivec2 bR = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
+                int rbR = !top ? -2 : (isIntraMb(mb - pc.mbWidth) ? -1 : 0);
+                int cntR = 1 + int(rbR == 0) + int(rc == 0);
+                ivec2 rightPred = rc == 0 ? c
+                    : (cntR == 1 ? leftMv : medianMv(leftMv, bR, c));
+                writeMvd(leftMv, leftPred);
+                writeMvd(rightMv, rightPred);
+            }
         } else {
             ue(0u); // P_L0_16x16
             uint ref = referenceIndex(mb);

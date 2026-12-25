@@ -436,11 +436,32 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
         try:
             mb_type = br.ue()
             rec['mb_type'] = mb_type
-            if mb_type == 0:
-                rec['type'] = 'P_L0'
-                rec['mvd'] = (br.se(), br.se())
+            if mb_type in (0, 1, 2):
+                # P_L0 partitions: ue 0=16x16, 1=16x8, 2=8x16 (cavlc_mb_header_p)
+                rec['type'] = {0: 'P_L0', 1: 'P_L0_16x8', 2: 'P_L0_8x16'}[mb_type]
+                if mb_type == 0:
+                    rec['mvd'] = (br.se(), br.se())
+                elif mb_type == 1:
+                    rec['mvd'] = ((br.se(), br.se()), (br.se(), br.se()))
+                else:
+                    rec['mvd'] = ((br.se(), br.se()), (br.se(), br.se()))
                 # CAVLC cbp is a single ue via x264 cbp_to_golomb[420][inter]
                 # (encoder/cavlc.c:36), inverted here.
+                _cbp_v = br.ue()
+                _TAB = [0,2,3,7,4,8,17,13,5,18,9,14,10,15,16,11,
+                        1,32,33,36,34,37,44,40,35,45,38,41,39,42,43,19,
+                        6,24,25,20,26,21,46,28,27,47,22,29,23,30,31,12]
+                _inv = {v: i for i, v in enumerate(_TAB)}
+                if _cbp_v not in _inv: raise ValueError(f"bad cbp golomb {_cbp_v} at MB {mb}")
+                _idx = _inv[_cbp_v]
+                rec['cbp_chroma'] = _idx >> 4
+                rec['cbp_luma'] = _idx & 15
+            elif mb_type == 4:
+                rec['type'] = 'P_8x8'
+                for _i8 in range(4):
+                    br.ue()  # sub_mb_type (D_L0_8x8=0 in target; PSUB8x8 off)
+                rec['mvd'] = tuple((br.se(), br.se()) for _i8 in range(4))
+                # inter CBP ue (non-intra table), inverted like P_L0
                 _cbp_v = br.ue()
                 _TAB = [0,2,3,7,4,8,17,13,5,18,9,14,10,15,16,11,
                         1,32,33,36,34,37,44,40,35,45,38,41,39,42,43,19,
@@ -523,7 +544,7 @@ def parse_p_slice(payload_after_nal_header, mbw=45, mbh=80, mb_end=None):
                             raster[ZIG[si+1]] = val
                         ac[by*4+bx] = raster
                 rec['ac'] = ac
-            else:  # P_L0: no separate DC block (I16-only); AC per coded group
+            else:  # P_L0/P_8x8: no separate DC block (I16-only); AC per coded group
                 rec['dc'] = []
                 ac = []
                 if rec['cbp_luma']:

@@ -121,23 +121,24 @@ ivec2 interPredictor(uint mb, bool top, bool left, ivec2 a, out ivec2 skipVector
 // reference zero is the newest picture and greater indexes are older.
 struct Neighbor { ivec2 mv; int ref; };
 
-Neighbor neighborAt(uint mb) {
+Neighbor neighborAt(uint mb, int bx, int by) {
     if (isIntraMb(mb)) return Neighbor(ivec2(0), -1);
-    return Neighbor(matches[mb * MATCH_STRIDE].mv, int(referenceIndex(mb)));
+    return Neighbor(matches[mb * MATCH_STRIDE + partitionSlot(partitionShape(mb), 0, bx, by)].mv,
+                    int(referenceIndex(mb)));
 }
 
 ivec2 pairedPredictor(uint mb, uint local, int ref, bool skip) {
     bool left = leftAvailable(mb, local), top = topAvailable(local);
     if (skip && (!left || !top)) return ivec2(0);
     Neighbor absent = Neighbor(ivec2(0), -1);
-    Neighbor a = left ? neighborAt(mb - 1u) : absent;
+    Neighbor a = left ? neighborAt(mb - 1u, 3, 0) : absent;
     if (!top) return a.mv;
     uint above = mb - pc.mbWidth;
-    Neighbor b = neighborAt(above);
+    Neighbor b = neighborAt(above, 0, 3);
     if (skip && ((a.ref == 0 && all(equal(a.mv, ivec2(0)))) ||
                  (b.ref == 0 && all(equal(b.mv, ivec2(0)))))) return ivec2(0);
     bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
-    Neighbor c = topRight ? neighborAt(above + 1u) : (left ? neighborAt(above - 1u) : absent);
+    Neighbor c = topRight ? neighborAt(above + 1u, 0, 3) : (left ? neighborAt(above - 1u, 3, 3) : absent);
     bool matchA = a.ref == ref, matchB = b.ref == ref, matchC = c.ref == ref;
     if (int(matchA) + int(matchB) + int(matchC) == 1) return matchA ? a.mv : (matchB ? b.mv : c.mv);
     return medianMv(a.mv, b.mv, c.mv);

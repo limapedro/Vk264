@@ -148,7 +148,7 @@ and CABAC, recon == x264 decode, decode-clean, repeated encodes identical.
 |---|---|---|---|---|
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**done** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**done** (CAVLC+CABAC)|e4ed1d9|
-|veryfast|preset + isolation overrides TBD|TBD|in progress: IDR done (SATD intra scoring); P needs sub-partition evaluation (16x8/8x16/8x8)|—|
+|veryfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 2 --pme 1 [--cabac 1]`|**CAVLC done** (IDR + 120f exact); CABAC IDR exact, P CABAC in progress|2587d24, this branch|
 |faster|TBD|TBD|pending: subme=4, ref=2|—|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|
@@ -271,16 +271,30 @@ signalling with transform8 on, RD (`i_mbrd>0`), trellis, B-frames,
 weighted pred, AQ/ABR, SEI emission parity. See the preset progress table
 above for the tracked queue.
 
-Veryfast progress (2026-12-23, commit 2587d24): parity metric selection now keys off
-`paritySubme()` (SAD ≤1, SATD ≥2) and the sequential I4x4 pass uses SATD
-(`pixel_satd_4x4`, sum>>1) at subme≥2 — IDR 1f byte-identical in CAVLC
-(`d8e7ff16…`) and CABAC (`ba43f2f6…`). Remaining P blocker: x264 evaluates
-16x8/8x16/8x8 sub-partitions at subme=2 with early-termination estimates
-(i_cost_est16x8/8x16, chroma-inclusive i_satd8x8) and partition-specific
-predictors (first divergence MB22 frame2: 16x8 chosen over 16x16);
-subme=2 refine plumbing (hpel step in search_ref with SAD, SATD re-eval,
-SATD qpel diamond, pre-refine mvr) is in, but partition evaluation needs
-a full per-partition ME port with cache semantics.
+### Veryfast CAVLC parity (this branch, `--parity 1 --intra46 1 --psubme 2 --pme 1`)
+
+Target A: x264 `--preset veryfast --no-8x8dct --no-deblock --aq-mode 0
+--scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud
+--qp 30 --fps 24` with default HEX ME, SEI-stripped; Vk264 `--preset fast
+--qp 30 --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2
+--pme 1`. Ported to x264 `analyse.c`/`me.c`/`mvpred.c` semantics: HEX+DIA
+ME with packed tags, subme=2 refine_subpel (SAD hpel diamond, SATD re-eval,
+SATD qpel diamond), per-partition `i_satd8x8` estimates and early
+termination, cache-accurate MV predictors for 16x16/8x8/16x8/8x16 and
+P_8x8 entropy syntax, post-refine qpel partition cost sums, and
+P-slice intra decision gates.
+
+|case|bytes|equal|SHA-256 (prefix)|
+|---|---|---|---|
+|IDR 1f CAVLC|21,746|yes|d8e7ff16cc30|
+|IDR 1f CABAC|19,066|yes|ba43f2f6ebd2|
+|8f CAVLC|41,788|yes|b64e5522dba0|
+|IDR+119P 120f CAVLC|476,089|yes|737e3ca69bf8|
+
+Recon == x264 decode, decode-clean (0 FFmpeg error lines), repeated
+encodes byte-identical. Remaining gap: P-slice CABAC MVD context categories
+for partitioned MBs (IDR CABAC exact; P CABAC not byte-exact or fully
+decode-clean yet).
 
 ## Fixed in Hilbert phase 1
 

@@ -60,6 +60,7 @@ bool cabacMode() { return (pc.aq & (1u << 20u)) != 0u; }
 bool transform8Mode() { return (pc.aq & (1u << 24u)) != 0u; } // x264 b_transform_8x8 (never set yet)
 bool intra46Mode() { return (pc.aq & (1u << 25u)) != 0u; } // parity: x264 analyse I4x4/I8x8 flags set
 uint paritySubme() { return (pc.aq >> 26u) & 15u; } // parity: x264 i_subpel_refine
+uint parityMe() { return (pc.aq >> 30u) & 3u; } // parity: x264 i_me_method (0=dia,1=hex,2=umh,3=tesa)
 bool trellisMode() { return (pc.aq & (1u << 21u)) != 0u; }
 bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
 uint bList0() { return bWords[1]; }

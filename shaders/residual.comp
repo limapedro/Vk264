@@ -112,24 +112,25 @@ int approximateMvBits(ivec2 mv) {
 // unreachable: every MB is intra and both call sites gate on !intra.)
 // Entropy signalling reads the same final matches[] after the dispatch
 // barrier in gpu.cpp.
-ivec2 neighbourMvRd(uint nmb) {
-    return isIntraMb(nmb) ? ivec2(0) : matches[nmb * MATCH_STRIDE].mv;
+ivec2 neighbourMvRd(uint nmb, int bx, int by) {
+    return isIntraMb(nmb) ? ivec2(0)
+        : matches[nmb * MATCH_STRIDE + partitionSlot(partitionShape(nmb), 0, bx, by)].mv;
 }
 int neighbourRefRd(uint nmb) {
     return isIntraMb(nmb) ? -1 : int(referenceIndex(nmb));
 }
 ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
-    if (!top) return left ? neighbourMvRd(mb - 1u) : ivec2(0);
+    if (!top) return left ? neighbourMvRd(mb - 1u, 3, 0) : ivec2(0);
     uint above = mb - pc.mbWidth;
-    ivec2 a = left ? neighbourMvRd(mb - 1u) : ivec2(0);
+    ivec2 a = left ? neighbourMvRd(mb - 1u, 3, 0) : ivec2(0);
     int aRef = left ? neighbourRefRd(mb - 1u) : -1;
-    ivec2 b = neighbourMvRd(above);
+    ivec2 b = neighbourMvRd(above, 0, 3);
     int bRef = neighbourRefRd(above);
     bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
     ivec2 c;
     int cRef;
-    if (topRight) { c = neighbourMvRd(above + 1u); cRef = neighbourRefRd(above + 1u); }
-    else if (left) { c = neighbourMvRd(above - 1u); cRef = neighbourRefRd(above - 1u); }
+    if (topRight) { c = neighbourMvRd(above + 1u, 0, 3); cRef = neighbourRefRd(above + 1u); }
+    else if (left) { c = neighbourMvRd(above - 1u, 3, 3); cRef = neighbourRefRd(above - 1u); }
     else { c = ivec2(0); cRef = -1; }
     if (int(aRef == ref) + int(bRef == ref) + int(cRef == ref) == 1)
         return aRef == ref ? a : (bRef == ref ? b : c);
@@ -144,18 +145,18 @@ ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
 // (left and the row above inside a paired-row band), so they are final.
 ivec2 skipPredictor(uint mb, bool left, bool top) {
     if (!left || !top) return ivec2(0);
-    ivec2 a = neighbourMvRd(mb - 1u);
+    ivec2 a = neighbourMvRd(mb - 1u, 3, 0);
     int aRef = neighbourRefRd(mb - 1u);
     uint above = mb - pc.mbWidth;
-    ivec2 b = neighbourMvRd(above);
+    ivec2 b = neighbourMvRd(above, 0, 3);
     int bRef = neighbourRefRd(above);
     if ((aRef == 0 && all(equal(a, ivec2(0)))) ||
         (bRef == 0 && all(equal(b, ivec2(0))))) return ivec2(0);
     bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
     ivec2 c;
     int cRef;
-    if (topRight) { c = neighbourMvRd(above + 1u); cRef = neighbourRefRd(above + 1u); }
-    else if (left) { c = neighbourMvRd(above - 1u); cRef = neighbourRefRd(above - 1u); }
+    if (topRight) { c = neighbourMvRd(above + 1u, 0, 3); cRef = neighbourRefRd(above + 1u); }
+    else if (left) { c = neighbourMvRd(above - 1u, 3, 3); cRef = neighbourRefRd(above - 1u); }
     else { c = ivec2(0); cRef = -1; }
     if (int(aRef == 0) + int(bRef == 0) + int(cRef == 0) == 1)
         return aRef == 0 ? a : (bRef == 0 ? b : c);
@@ -509,7 +510,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     if (!intra && lane == 0) {
         partitioned = false;
         partShape = 0;
-        if (pc.partitions != 0u && pc.motionRadius != 0u) {
+        if (parityMode() && paritySubme() >= 2u) {
+            // Parity partition choice was made in motion.comp (slot0 mode bits 12-13).
+            partShape = int(partitionShape(mb));
+            partitioned = partShape != 0;
+        } else if (pc.partitions != 0u && pc.motionRadius != 0u) {
             uint c8 = 0u;
             for (uint part = 1u; part <= 4u; ++part) c8 += matches[matchBase + part].cost;
             uint c16x8 = matches[matchBase + 5u].cost + matches[matchBase + 6u].cost;
@@ -1310,7 +1315,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 // intra16 wins iff its SATD-mode cost beats the dia ME cost.
                 useIntraMb = i4Chosen || intraBestCost < int(matches[matchBase].cost);
             }
-            if (parityMode() && parityProbeSkip) useIntraMb = false; // probe precedes intra (analyse.c:3013)
+                        if (parityMode() && parityProbeSkip) useIntraMb = false; // probe precedes intra (analyse.c:3013)
             if (useIntraMb) {
                 matches[matchBase].mode = intraModeBits(uint(chosenMode)) | (uint(chosenChromaMode) << 10u) |
                                           (i4Chosen ? mbI4x4Flag : 0u);
@@ -1784,7 +1789,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     for (int i = 0; i < 4; ++i)
                         if (coefficients[mbBase + 408u + uint(16 + p * 4 + i)] != 0) zero = false;
             }
-            if (zero && referenceIndex(mb) == 0u && all(equal(matches[matchBase].mv, skipMv))) {
+            if (zero && !partitioned && referenceIndex(mb) == 0u && all(equal(matches[matchBase].mv, skipMv))) {
                 skipMb = true;
                 matches[matchBase].mv = skipMv;
                 matches[matchBase].mode = 0x80000000u;

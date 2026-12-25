@@ -139,6 +139,152 @@ int paritySad16(ivec2 origin, ivec2 mvQ) {
     return s;
 }
 
+// Generalized block metrics for parity sub-partition searches (w,h in
+// {8,16}). paritySadBlk includes subpel interpolation for any mvQ;
+// paritySatdBlk groups 8x4 sub-blocks with a single >>1 each (x264
+// pixel_satd_WxH via pixel_satd_8x4).
+int paritySadBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
+    int s = 0;
+    for (int yy = 0; yy < bh; ++yy) for (int xx = 0; xx < bw; ++xx) {
+        ivec2 xy = origin + ivec2(xx, yy);
+        s += abs(srcPixel(0, xy) - paritySubpelRef(xy, mvQ));
+    }
+    return s;
+}
+
+// x264 common/mc.c mc_chroma: bilinear 1/8-chroma-pel interpolation using
+// the luma qpel MV (1 luma qpel = 1/8 chroma pixel; 8 units = 1 chroma px).
+int parityChromaSubpelRef(int plane, ivec2 cxy, ivec2 mvQ) {
+    int d8x = mvQ.x & 7, d8y = mvQ.y & 7;
+    int cA = (8 - d8x) * (8 - d8y);
+    int cB = d8x * (8 - d8y);
+    int cC = (8 - d8x) * d8y;
+    int cD = d8x * d8y;
+    ivec2 base = cxy + ivec2(mvQ.x >> 3, mvQ.y >> 3);
+    int a = refPixelAt(plane, base, pc.previousWords);
+    int b = refPixelAt(plane, base + ivec2(1, 0), pc.previousWords);
+    int c = refPixelAt(plane, base + ivec2(0, 1), pc.previousWords);
+    int d = refPixelAt(plane, base + ivec2(1, 1), pc.previousWords);
+    return clamp((cA * a + cB * b + cC * c + cD * d + 32) >> 6, 0, 255);
+}
+
+// x264 refine_subpel COST_MV_SATD chroma term for i_pixel <= PIXEL_8x8
+// (b_chroma_me=1): sum of pixel_satd_4x4 over both chroma planes.
+int paritySatdChromaBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
+    ivec2 cOrg = origin >> 1;
+    int total = 0;
+    for (int p = 1; p <= 2; ++p) {
+        ivec4 rows2[4];
+        for (int py = 0; py < 4; ++py) {
+            ivec4 res;
+            for (int px = 0; px < 4; ++px) {
+                ivec2 cxy = cOrg + ivec2(px, py);
+                res[px] = srcPixel(p, cxy) - parityChromaSubpelRef(p, cxy, mvQ);
+            }
+            rows2[py] = res;
+        }
+        total += satd4x4(rows2) >> 1;
+    }
+    return total;
+}
+
+int paritySatdBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
+    int total = 0;
+    for (int by2 = 0; by2 < bh / 4; ++by2) for (int bx2 = 0; bx2 < bw / 8; ++bx2) {
+        int raw = 0;
+        for (int hh = 0; hh < 2; ++hh) {
+            ivec4 rows2[4];
+            for (int py = 0; py < 4; ++py) {
+                ivec4 res;
+                for (int px = 0; px < 4; ++px) {
+                    ivec2 xy = origin + ivec2(bx2 * 8 + hh * 4 + px, by2 * 4 + py);
+                    res[px] = srcPixel(0, xy) - paritySubpelRef(xy, mvQ);
+                }
+                rows2[py] = res;
+            }
+            raw += satd4x4(rows2);
+        }
+        total += raw >> 1;
+    }
+    return total;
+}
+
+// ---- Parity sub-partition helpers (veryfast+: analyse.c inter partitions) ----
+// scan8 index for 4x4 block (bx,by): 8x8-major order (x264_scan8 cache
+// order): (0,0),(1,0),(0,1),(1,1),(2,0),(3,0),(2,1),(3,1),(0,2),...
+int parityScan8(int bx, int by) { return ((by >> 1) << 3) | ((bx >> 1) << 2) | ((by & 1) << 1) | (bx & 1); }
+// Inverse: scan8 idx -> (bx,by)
+ivec2 parityScan8xy(int s) { return ivec2((s & 1) | ((s >> 2) & 2), ((s >> 1) & 1) | ((s >> 1) & 6)); }
+
+// Cache MV/ref for the 4x4 block at (bx,by) of MB `mb` under the *current*
+// partition being analysed. Neighbouring MBs contribute their FINAL coded
+// partition's MV for the adjacent block (matches slot0 mode shape decides
+// which slot holds it); same-MB earlier blocks come from the caller-filled
+// arrays curMv/curRef (scan8 order, -2 = not yet coded).
+int parityPartRef(uint mb, int bx, int by, int curShape,
+                  ivec2 curMv[16], int curRef[16]) {
+    // returns ref (0 = available inter with MV in curMv/neighbour, -1 intra, -2 unavailable)
+    // handled by caller via parityCacheMv below; placeholder not used directly
+    return 0;
+}
+
+// Final MV/ref of 4x4 block (bx,by) (0..3 coords) of neighbour MB nmb.
+// Intra neighbour -> ref -1, MV (0,0). Inter -> partition slot MV, ref 0.
+ivec2 parityNbMv(uint nmb, int bx, int by, out int refOut) {
+    if (isIntraMb(nmb)) { refOut = -1; return ivec2(0); }
+    uint shape = partitionShape(nmb);
+    uint slot = partitionSlot(shape, 0, bx, by);
+    refOut = 0;
+    return matches[nmb * MATCH_STRIDE + slot].mv;
+}
+
+// scan8-cache MV lookup for block (bx,by) of MB mb.
+//   same-MB block (sidx<16): from curMv/curRef arrays (scan8 order).
+//   left MB block (3,by) / top MB block (bx,3) / topleft (3,3) / topright (0,3):
+//     final partition slot of that neighbour MB (shape from its mode bits).
+// Sets refOut: 0 inter-available, -1 intra neighbour, -2 unavailable.
+ivec2 parityCacheMv(uint mb, int bx, int by, ivec2 curMv[16], int curRef[16], out int refOut) {
+    int sidx = parityScan8(bx, by);
+    if (sidx >= 0 && bx >= 0 && bx < 4 && by >= 0 && by < 4 && curRef[sidx] != -2) {
+        refOut = curRef[sidx];
+        return curMv[sidx];
+    }
+    refOut = -2;
+    return ivec2(0);
+}
+
+// x264_mb_predict_mv equivalent for list0/ref0 (mvpred.c): neighbours A
+// (left of block), B (above), C (above-right, with topleft fallback).
+// i_width8: partition width units (2 for 8-wide, 4 for 16-wide), idx = scan8
+// index in raster-block terms used by callers: we pass (bx,by) and derive
+// the (idx&3) availability test from the 4x4-block scan index of the block's
+// top-left 4x4... x264 uses idx = 4*i8 for 8x8 and 8*i for halves; the
+// test `(idx&3) >= 2+(i_width&1)` uses raster block index.
+ivec2 parityPredictMv(uint mb, int bx, int by, int width8, int partKind,
+                      ivec2 curMv[16], int curRef[16],
+                      ivec2 nbMv[4], int nbRef[4]) {
+    // nbMv/nbRef filled by caller: [0]=A(left) [1]=B(above) [2]=C(above-right or topleft fallback)
+    int refa = nbRef[0], refb = nbRef[1], refc = nbRef[2];
+    ivec2 mva = nbMv[0], mvb = nbMv[1], mvc2 = nbMv[2];
+    // partition-specific shortcuts (D_16x8 / D_8x16)
+    if (partKind == 2) { // D_16x8: idx==0 (top half) prefers B, idx==8 prefers A
+        if (by == 0 && refb == 0) return mvb;
+        if (by > 0 && refa == 0) return mva;
+    } else if (partKind == 3) { // D_8x16: idx==0 prefers A, idx==4 prefers C
+        if (bx == 0 && refa == 0) return mva;
+        if (bx > 0 && refc == 0) return mvc2;
+    }
+    int cnt = int(refa == 0) + int(refb == 0) + int(refc == 0);
+    if (cnt > 1) return medianMv(mva, mvb, mvc2);
+    if (cnt == 1) {
+        if (refa == 0) return mva;
+        if (refb == 0) return mvb;
+        return mvc2;
+    }
+    if (refb == -2 && refc == -2 && refa != -2) return mva;
+    return medianMv(mva, mvb, mvc2);
+}
+
 // x264 pixel_satd_16x16 = sum over 8x4 sub-blocks of pixel_satd_8x4, each
 // computed as (raw hadamard abs sum)>>1 once per 8x4 (not per 4x4).
 int paritySatd16(ivec2 origin, ivec2 mvQ) {
@@ -162,6 +308,196 @@ int paritySatd16(ivec2 origin, ivec2 mvQ) {
     return total;
 }
 
+// Generalized dia search for one inter block (subme>=2 partition port):
+// predictor + packed candidate loop (tags 1..n, predictor packed at 0),
+// dia diamond, epilogue add-back, then search_ref's refine_subpel(hpel=1,
+// qpel=0) for subme==2 (SAD hpel diamond + SATD re-eval). Returns final MV
+// (qpel, post-hpel) via outMv, cost (SATD-based, incl. mv cost) via outCost,
+// cost_mv via outCostMv. Candidates: cand[0..ncand) qpel MVs (already
+// rounded/clipped by caller like predictor_roundclip+clip; zero and pmv
+// dropped by caller). Limits are in fullpel units.
+void parityDiaSearch(ivec2 org, int bw, int bh, ivec2 mvp, ivec2 cand[8], int ncand,
+                     int limX0, int limX1, int limY0, int limY1,
+                     int mnx, int mxx, int mny, int mxy, int qp,
+                     out ivec2 outMv, out int outCost, out int outCostMv) {
+    int bx = clamp((mvp.x + 2) >> 2, limX0, limX1);
+    int by = clamp((mvp.y + 2) >> 2, limY0, limY1);
+    int sx0 = bx, sy0 = by;
+    int bcost = paritySadBlk(org, bw, bh, ivec2(bx * 4, by * 4));
+    {
+        int packed = bcost << 4;
+        int bwX = bx, bwY = by;
+        for (int ci = 0; ci < ncand; ++ci) {
+            int cx = (cand[ci].x + 2) >> 2;
+            int cy = (cand[ci].y + 2) >> 2;
+            if ((cx == 0 && cy == 0) || (cx == sx0 && cy == sy0)) continue;
+            cx = clamp(cx, limX0, limX1);
+            cy = clamp(cy, limY0, limY1);
+            int cost = paritySadBlk(org, bw, bh, ivec2(cx * 4, cy * 4))
+                     + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+            int pk = (cost << 4) + (ci + 1);
+            if (pk < packed) { packed = pk; bwX = cx; bwY = cy; }
+        }
+        bx = bwX; by = bwY; bcost = packed >> 4;
+    }
+    // COST_MV(0,0) when predictor start != (0,0)
+    if (sx0 != 0 || sy0 != 0) {
+        int cost = paritySadBlk(org, bw, bh, ivec2(0)) + costMv(qp, -mvp.x) + costMv(qp, -mvp.y);
+        if (cost < bcost) { bcost = cost; bx = 0; by = 0; }
+    }
+    if (parityMe() == 1u) {
+        // X264_ME_HEX (me.c): hexagon radius-2 search + square refine.
+        // Packed tags: hex phase <<3 (tags 2..7 first ring), square <<4.
+        const int hex2x[8] = int[8](-1, -2, -1, 1, 2, 1, -1, -2);
+        const int hex2y[8] = int[8](-2, 0, 2, 2, 0, -2, -2, 0);
+        const int mod6m1[8] = int[8](5, 0, 1, 2, 3, 4, 5, 0);
+        int packed3 = bcost << 3;
+        {
+            int bestP = packed3;
+            // ring 1: x264 COST_MV_X3_DIR order hex2[1..5],hex2[0] for tags 2..7
+            const int ringIdx[6] = int[6](1, 2, 3, 4, 5, 0);
+            const int ringTag[6] = int[6](2, 3, 4, 5, 6, 7);
+            for (int d = 0; d < 6; ++d) {
+                int cx = bx + hex2x[ringIdx[d]], cy = by + hex2y[ringIdx[d]];
+                int cost = paritySadBlk(org, bw, bh, ivec2(cx * 4, cy * 4))
+                         + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                int pk = (cost << 3) + ringTag[d];
+                if (pk < bestP) bestP = pk;
+            }
+            packed3 = bestP;
+        }
+        if ((packed3 & 7) != 0) {
+            int dir = (packed3 & 7) - 2;
+            bx += hex2x[dir + 1]; by += hex2y[dir + 1];
+            int iters2 = (16 >> 1) - 1;
+            while (iters2 > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1) {
+                iters2--;
+                packed3 &= ~7;
+                for (int d = 0; d < 3; ++d) {
+                    int cx = bx + hex2x[dir + d], cy = by + hex2y[dir + d];
+                    int cost = paritySadBlk(org, bw, bh, ivec2(cx * 4, cy * 4))
+                             + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                    int pk = (cost << 3) + (d + 1);
+                    if (pk < packed3) packed3 = pk;
+                }
+                if ((packed3 & 7) == 0) break;
+                dir += (packed3 & 7) - 2;
+                dir = mod6m1[dir + 1];
+                bx += hex2x[dir + 1]; by += hex2y[dir + 1];
+            }
+        }
+        bcost = packed3 >> 3;
+        // square refine (3x3 around winner, tags 1..8 in x264 order)
+        {
+            const int sqx[9] = int[9](0, 0, -1, 1, -1, -1, 1, 1, 0);
+            const int sqy[9] = int[9](0, -1, 0, 0, -1, 1, -1, 1, 0);
+            int packed4 = bcost << 4;
+            int obx = bx, oby = by;
+            // order: (0,-1)=1,(0,1)=2,(-1,0)=3,(1,0)=4,(-1,-1)=5,(-1,1)=6,(1,-1)=7,(1,1)=8
+            const int odx[8] = int[8](0, 0, -1, 1, -1, -1, 1, 1);
+            const int ody[8] = int[8](-1, 1, 0, 0, -1, 1, -1, 1);
+            for (int d = 0; d < 8; ++d) {
+                int cx = obx + odx[d], cy = oby + ody[d];
+                int cost = paritySadBlk(org, bw, bh, ivec2(cx * 4, cy * 4))
+                         + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                int pk = (cost << 4) + (d + 1);
+                if (pk < packed4) packed4 = pk;
+            }
+            int stag = packed4 & 15;
+            if (stag >= 1 && stag <= 8) { bx = obx + odx[stag - 1]; by = oby + ody[stag - 1]; }
+            bcost = packed4 >> 4;
+        }
+    } else {
+    // Dia diamond
+    {
+        int dirsX[4] = int[4](0, 0, -1, 1);
+        int dirsY[4] = int[4](-1, 1, 0, 0);
+        int tags[4] = int[4](1, 3, 4, 12);
+        int packed = bcost << 4;
+        int iters = 16;
+        do {
+            int bestPacked = packed;
+            int bestDir = -1;
+            for (int d = 0; d < 4; ++d) {
+                int cx = bx + dirsX[d], cy = by + dirsY[d];
+                int cost = paritySadBlk(org, bw, bh, ivec2(cx * 4, cy * 4))
+                         + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                int pk = (cost << 4) + tags[d];
+                if (pk < bestPacked) { bestPacked = pk; bestDir = d; }
+            }
+            if (bestDir < 0) break;
+            bx += dirsX[bestDir];
+            by += dirsY[bestDir];
+            packed = bestPacked & ~15;
+            bcost = packed >> 4;
+        } while (--iters > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1);
+    }
+    }
+    // Epilogue add-back
+    if (bx == sx0 && by == sy0)
+        bcost += costMv(qp, 4 * bx - mvp.x) + costMv(qp, 4 * by - mvp.y);
+    int qx = bx * 4, qy = by * 4;
+    if (paritySubme() == 2u) {
+        // search_ref refine: mvp-subpel SAD try + hpel diamond (SAD)
+        int bc = bcost;
+        {
+            int mx = clamp(mvp.x, mnx + 2, mxx - 2);
+            int my = clamp(mvp.y, mny + 2, mxy - 2);
+            if (((mx - qx) | (my - qy)) != 0) {
+                int c = paritySadBlk(org, bw, bh, ivec2(mx, my)) + costMv(qp, mx - mvp.x) + costMv(qp, my - mvp.y);
+                if (c < bc) { bc = c; qx = mx; qy = my; }
+            }
+        }
+        bc <<= 6;
+        {
+            int omx = qx, omy = qy;
+            int ddx[4] = int[4](0, 0, -2, 2);
+            int ddy[4] = int[4](-2, 2, 0, 0);
+            int tags[4] = int[4](2, 6, 16, 48);
+            for (int d = 0; d < 4; ++d) {
+                int cx = omx + ddx[d], cy = omy + ddy[d];
+                int c = paritySadBlk(org, bw, bh, ivec2(cx, cy)) + costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+                int pk = (c << 6) + tags[d];
+                if (pk < bc) bc = pk;
+            }
+            if ((bc & 63) != 0) {
+                uint ub = uint(bc);
+                qx -= int(ub << 26) >> 29;
+                qy -= int(ub << 29) >> 29;
+                bc &= ~63;
+            }
+        }
+        bc >>= 6;
+        // !b_refine_qpel SATD re-eval at current MV (me.c:925-929)
+        bc = paritySatdBlk(org, bw, bh, ivec2(qx, qy)) + costMv(qp, qx - mvp.x) + costMv(qp, qy - mvp.y);
+        if (paritySubme() >= 5u && bw <= 8 && bh <= 8) bc += paritySatdChromaBlk(org, bw, bh, ivec2(qx, qy));
+        bcost = bc;
+    }
+    outMv = ivec2(qx, qy);
+    outCostMv = costMv(qp, qx - mvp.x) + costMv(qp, qy - mvp.y);
+    outCost = bcost;
+}
+
+// x264_me_refine_qpel for subme==2: SATD qpel diamond (1 iteration),
+// directions evaluated (0,-1),(0,1),(-1,0),(1,0) with COPY4_IF_LT
+// semantics: later candidates must be strictly cheaper to replace.
+void parityRefineQpel(ivec2 org, int bw, int bh, int mnx, int mxx, int mny, int mxy,
+                     ivec2 mvp, int qp, inout ivec2 mv, inout int cost) {
+    if (mv.y > mny && mv.y < mxy && mv.x > mnx && mv.x < mxx) {
+        int omx = mv.x, omy = mv.y;
+        int ddx[4] = int[4](0, 0, -1, 1);
+        int ddy[4] = int[4](-1, 1, 0, 0);
+        int bc = cost; ivec2 bmv = mv;
+        for (int d = 0; d < 4; ++d) {
+            int cx = omx + ddx[d], cy = omy + ddy[d];
+            int c = paritySatdBlk(org, bw, bh, ivec2(cx, cy)) + costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
+            if (paritySubme() >= 5u && bw <= 8 && bh <= 8) c += paritySatdChromaBlk(org, bw, bh, ivec2(cx, cy));
+            if (c < bc) { bc = c; bmv = ivec2(cx, cy); }
+        }
+        cost = bc; mv = bmv;
+    }
+}
+
 void main() {
     uint part0 = gl_WorkGroupID.y;
     // Parity P: x264 ultrafast ME = dia search (encoder/me.c
@@ -181,10 +517,13 @@ void main() {
             bool hasL = mbx > 0u, hasT = mby > 0u;
             bool hasTR = hasT && mbx + 1u < pc.mbWidth;
             bool hasTL = hasT && hasL;
-            ivec2 mvL = hasL ? matches[(mb - 1u) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvT = hasT ? matches[(mb - pc.mbWidth) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvTR = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE].mv : ivec2(0);
-            ivec2 mvTL = hasTL ? matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE].mv : ivec2(0);
+            // x264_mb_predict_mv_16x16 reads cache A=X264_SCAN8_0-1 (left MB
+            // block (3,0)), B=X264_SCAN8_0-8 (top MB block (0,3)), C=topright
+            // cache slot (top-right MB block (0,3), fallback top-left (3,3)).
+            ivec2 mvL = hasL ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 0)].mv : ivec2(0);
+            ivec2 mvT = hasT ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
+            ivec2 mvTR = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth + 1u), 0, 0, 3)].mv : ivec2(0);
+            ivec2 mvTL = hasTL ? matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth - 1u), 0, 3, 3)].mv : ivec2(0);
             // x264 cache refs: intra neighbour = -1, frame-border = -2
             // (only -2 triggers the topright->topleft fallback below).
             int refL = !hasL ? -2 : (isIntraMb(mb - 1u) ? -1 : 0);
@@ -295,6 +634,60 @@ void main() {
                     if (cost < bcost) { bcost = cost; bx = 0; by = 0; }
                 }
             }
+            if (parityMe() == 1u) {
+                // X264_ME_HEX main-path search (same packed semantics as helper)
+                const int hex2x[8] = int[8](-1, -2, -1, 1, 2, 1, -1, -2);
+                const int hex2y[8] = int[8](-2, 0, 2, 2, 0, -2, -2, 0);
+                const int mod6m1[8] = int[8](5, 0, 1, 2, 3, 4, 5, 0);
+                int packed3 = bcost << 3;
+                {
+                    const int ringIdx[6] = int[6](1, 2, 3, 4, 5, 0);
+                    for (int d = 0; d < 6; ++d) {
+                        int cx = bx + hex2x[ringIdx[d]], cy = by + hex2y[ringIdx[d]];
+                        int cost = paritySadBlk(origin, 16, 16, ivec2(cx * 4, cy * 4))
+                                 + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                        int pk = (cost << 3) + (d + 2);
+                        if (pk < packed3) packed3 = pk;
+                    }
+                }
+                if ((packed3 & 7) != 0) {
+                    int dir = (packed3 & 7) - 2;
+                    bx += hex2x[dir + 1]; by += hex2y[dir + 1];
+                    int iters2 = (16 >> 1) - 1;
+                    while (iters2 > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1) {
+                        iters2--;
+                        packed3 &= ~7;
+                        for (int d = 0; d < 3; ++d) {
+                            int cx = bx + hex2x[dir + d], cy = by + hex2y[dir + d];
+                            int cost = paritySadBlk(origin, 16, 16, ivec2(cx * 4, cy * 4))
+                                     + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                            int pk = (cost << 3) + (d + 1);
+                            if (pk < packed3) packed3 = pk;
+                        }
+                        if ((packed3 & 7) == 0) break;
+                        dir += (packed3 & 7) - 2;
+                        dir = mod6m1[dir + 1];
+                        bx += hex2x[dir + 1]; by += hex2y[dir + 1];
+                    }
+                }
+                bcost = packed3 >> 3;
+                {
+                    int packed4 = bcost << 4;
+                    int obx = bx, oby = by;
+                    const int odx[8] = int[8](0, 0, -1, 1, -1, -1, 1, 1);
+                    const int ody[8] = int[8](-1, 1, 0, 0, -1, 1, -1, 1);
+                    for (int d = 0; d < 8; ++d) {
+                        int cx = obx + odx[d], cy = oby + ody[d];
+                        int cost = paritySadBlk(origin, 16, 16, ivec2(cx * 4, cy * 4))
+                                 + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
+                        int pk = (cost << 4) + (d + 1);
+                        if (pk < packed4) packed4 = pk;
+                    }
+                    int stag = packed4 & 15;
+                    if (stag >= 1 && stag <= 8) { bx = obx + odx[stag - 1]; by = oby + ody[stag - 1]; }
+                    bcost = packed4 >> 4;
+                }
+            } else {
             // Dia loop (me.c X264_ME_DIA): tags (0,-1)=1,(0,1)=3,(-1,0)=4,(1,0)=12
             int dirsX[4] = int[4](0, 0, -1, 1);
             int dirsY[4] = int[4](-1, 1, 0, 0);
@@ -319,6 +712,7 @@ void main() {
                 packed = bestPacked & ~15;
                 bcost = packed >> 4;
             } while (--iters > 0 && bx >= limX0 && bx <= limX1 && by >= limY0 && by <= limY1);
+            }
             // master: me.c epilogue — if the winner is the rounded predictor
             // itself, its MV cost (omitted during search) is added back.
             {
@@ -327,6 +721,7 @@ void main() {
                 if (bx == sx2 && by == sy2)
                     bcost += costMv(qp, 4 * bx - mvp.x) + costMv(qp, 4 * by - mvp.y);
             }
+            if (mb == 339u && pc.frameIndex == 9u) { scratchWords[1018u] = uint(mvL.x + 2048); scratchWords[1019u] = uint(mvL.y + 2048); scratchWords[1020u] = uint(mvT.x + 2048); scratchWords[1021u] = uint(mvT.y + 2048); scratchWords[1022u] = uint(mvTR.x + 2048); scratchWords[1023u] = uint(mvTR.y + 2048); }
             int qx = bx * 4, qy = by * 4;
             ivec2 preMv = ivec2(qx, qy); // x264 mvr[] holds the MV after search_ref (pre refine_qpel)
             if (paritySubme() == 2u) {
@@ -363,23 +758,11 @@ void main() {
                 }
                 bc >>= 6;
                 preMv = ivec2(qx, qy); // mvr[] stored after search_ref (hpel done)
-                // refine_subpel (!b_refine_qpel path in search_ref already
-                // re-evaluated; x264_me_refine_qpel then does the SATD
-                // diamond against the SATD cost at the current MV):
+                // !b_refine_qpel SATD re-eval (search_ref part):
                 bc = paritySatd16(origin, ivec2(qx, qy)) + costMv(qp, qx - mvp.x) + costMv(qp, qy - mvp.y);
-                // refine_qpel: SATD diamond, 1 iteration, strict <
-                if (qy > mny && qy < mxy && qx > mnx && qx < mxx) {
-                    int omx = qx, omy = qy;
-                    int ddx[4] = int[4](0, 0, -1, 1);
-                    int ddy[4] = int[4](-1, 1, 0, 0);
-                    for (int d = 0; d < 4; ++d) {
-                        int cx = omx + ddx[d], cy = omy + ddy[d];
-                        int c = paritySatd16(origin, ivec2(cx, cy)) + costMv(qp, cx - mvp.x) + costMv(qp, cy - mvp.y);
-                        if (c < bc) { bc = c; qx = cx; qy = cy; }
-                    }
-                }
                 bcost = bc;
-                bx = qx; by = qy; // qpel units from here on
+                bx = qx; by = qy; // qpel units; refine_qpel deferred to winner selection below
+                preMv = ivec2(qx, qy); // mvr[]/mvc[0] holds post-search_ref MV
             }
             if (paritySubme() == 1u) {
                 // x264_me_refine_qpel -> refine_subpel(hpel=1, qpel=1),
@@ -434,7 +817,228 @@ void main() {
                 bcost = bc;
                 bx = qx; by = qy; // qpel units from here on
             }
-            matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * (paritySubme() >= 1u ? 1 : 4), by * (paritySubme() >= 1u ? 1 : 4)), uint(bcost), 0u);
+            // ---- Parity sub-partition evaluation (subme>=2, analyse.c
+            // mb_analyse_inter: p8x8 -> select -> p16x8/p8x16 -> refine winner)
+            ivec2 winMv16 = ivec2(bx, by);
+            int winCost16 = bcost;
+            int partShapeSel = 0;
+            int winCostMv16 = paritySubme() == 2u ? (costMv(qp, winMv16.x - mvp.x) + costMv(qp, winMv16.y - mvp.y)) : 0;
+            if (paritySubme() >= 2u) {
+                // scan8 cache for this MB (final MVs of already-analysed
+                // partitions fill blocks in scan order; -2 = not coded yet)
+                ivec2 curMv[16]; int curRef[16];
+                for (int ci2 = 0; ci2 < 16; ++ci2) { curMv[ci2] = ivec2(0); curRef[ci2] = -2; }
+                // helper closures via inline blocks below (GLSL has no lambdas)
+                ivec2 pMv8[4]; ivec2 pMvp8[4]; int pCost8[4]; int pCostMv8[4]; int pSatd8[4];
+                // ---- mb_analyse_inter_p8x8 (single ref, mvc = [me16 mv, ...]) ----
+                {
+                    ivec2 mvc8[8];
+                    mvc8[0] = winMv16; // me16x16 post-search_ref MV (a->l0.mvc[i_ref][0])
+                    int nmvc = 1;
+                    for (int i8 = 0; i8 < 4; ++i8) {
+                        ivec2 org8 = origin + ivec2((i8 & 1) * 8, (i8 >> 1) * 8);
+                        int bx8 = i8 & 1, by8 = i8 >> 1;
+                        // cache neighbours for top-left 4x4 block (2*bx8, 2*by8)
+                        ivec2 nbMv[4]; int nbRef[4];
+                        // A: left of (2bx8,2by8)
+                        if (bx8 > 0) { int s2 = parityScan8(2 * bx8 - 1, 2 * by8); nbRef[0] = curRef[s2]; nbMv[0] = curMv[s2]; }
+                        else if (hasL) { nbMv[0] = parityNbMv(mb - 1u, 3, 2 * by8, nbRef[0]); }
+                        else { nbRef[0] = -2; nbMv[0] = ivec2(0); }
+                        // B: above
+                        if (by8 > 0) { int s2 = parityScan8(2 * bx8, 2 * by8 - 1); nbRef[1] = curRef[s2]; nbMv[1] = curMv[s2]; }
+                        else if (hasT) { nbMv[1] = parityNbMv(mb - pc.mbWidth, 2 * bx8, 3, nbRef[1]); }
+                        else { nbRef[1] = -2; nbMv[1] = ivec2(0); }
+                        // C: x264 x264_mb_predict_mv with idx=4*i8, i_width=2:
+                        // i8 = x264_scan8[4*i8], C = i8-8+2, fallback i8-8-1.
+                        // i8==0: above MB (2,3), fallback topleft MB (3,3).
+                        // i8==1: topright cache slot (above-right MB (0,3)),
+                        //        fallback above MB (1,3).
+                        // i8==2: current MB (2,1) (already coded in 8x8[1]).
+                        // i8==3: right MB (0,1) unavailable -> fallback (1,1).
+                        if (i8 == 2 || i8 == 3) {
+                            int s2 = parityScan8(i8 == 2 ? 2 : 1, 1);
+                            nbRef[2] = curRef[s2]; nbMv[2] = curMv[s2];
+                        } else if (i8 == 0) {
+                            if (hasT) nbMv[2] = parityNbMv(mb - pc.mbWidth, 2, 3, nbRef[2]);
+                            else { nbRef[2] = -2; nbMv[2] = ivec2(0); }
+                            if (nbRef[2] == -2 && hasTL) nbMv[2] = parityNbMv(mb - pc.mbWidth - 1u, 3, 3, nbRef[2]);
+                        } else {
+                            if (hasTR) nbMv[2] = parityNbMv(mb - pc.mbWidth + 1u, 0, 3, nbRef[2]);
+                            else { nbRef[2] = -2; nbMv[2] = ivec2(0); }
+                            if (nbRef[2] == -2 && hasT) nbMv[2] = parityNbMv(mb - pc.mbWidth, 1, 3, nbRef[2]);
+                        }
+                        ivec2 mvp8 = parityPredictMv(mb, 2 * bx8, 2 * by8, 2, 1, curMv, curRef, nbMv, nbRef);
+                        ivec2 omv; int oc, ocMv;
+                        parityDiaSearch(org8, 8, 8, mvp8, mvc8, nmvc, limX0, limX1, limY0, limY1, mnx, mxx, mny, mxy, qp, omv, oc, ocMv);
+                        mvc8[nmvc] = omv; nmvc++;
+                        pMv8[i8] = omv; pMvp8[i8] = mvp8; pCostMv8[i8] = ocMv;
+                        pSatd8[i8] = oc - ocMv;
+                        // mb type cost: CABAC -> -refcost adjust handled at sum; CAVLC adds sub_mb cost
+                        int addCost = cabacMode() ? 0 : lambdaQp(qp) * 1;
+                        pCost8[i8] = oc + addCost;
+                        // cache this 8x8's 4 blocks (scan8 order positions)
+                        for (int sy2 = 0; sy2 < 2; ++sy2) for (int sx2 = 0; sx2 < 2; ++sx2) {
+                            int s2 = parityScan8(2 * bx8 + sx2, 2 * by8 + sy2);
+                            curMv[s2] = omv; curRef[s2] = 0;
+                        }
+                    }
+                }
+                int iCost8x8 = pCost8[0] + pCost8[1] + pCost8[2] + pCost8[3];
+                if (cabacMode()) iCost8x8 -= 0; // refcost 0 for ref0
+                int bestType = 0; // 0=16x16 1=8x8 2=16x8 3=8x16
+                int bestCost = winCost16;
+                bool doHalves = false;
+                if (iCost8x8 < bestCost) {
+                    bestType = 1; bestCost = iCost8x8; doHalves = true;
+                }
+                int thresh16x8 = pCostMv8[1] + pCostMv8[2];
+                if (!doHalves && iCost8x8 >= winCost16 + thresh16x8) doHalves = false;
+                else doHalves = true;
+                ivec2 hMv[2][2]; ivec2 hMvp[2][2]; int hCost[2][2]; int hCostMv[2][2]; // [kind 0=16x8,1=8x16][i]
+                bool valid16x8 = false, valid8x16 = false;
+                if (doHalves) {
+                    // ---- 16x8 (est gate uses i_cost from selection so far) ----
+                    int est1 = pSatd8[2] + pSatd8[3] + ((pCostMv8[2] + pCostMv8[3] + 1) >> 1);
+                    int selCost = bestCost;
+                    bool skip16x8 = est1 > ((selCost * 4) >> 2);
+                    if (!skip16x8) {
+                        // reset cache to 8x8 results for second-half estimates? x264 cache at this point holds 8x8 MVs.
+                        for (int i = 0; i < 2; ++i) {
+                            ivec2 orgH = origin + ivec2(0, i * 8);
+                            // predictor for 16x8 half i: D_16x8 rules on block (0, 2i)
+                            ivec2 nbMv[4]; int nbRef[4];
+                            // x264 x264_mb_predict_mv with idx=8*i, i_width=4:
+                            // i=0 (idx=0): A=leftMB(3,0), B=topMB(0,3), C=TR MB(0,3) [TL(3,3) fallback]
+                            // i=1 (idx=8): A=leftMB(3,2), B=cur(0,1), C=cur(1,1) [right MB unavailable]
+                            if (i == 0) {
+                                if (hasL) nbMv[0] = parityNbMv(mb - 1u, 3, 0, nbRef[0]);
+                                else { nbRef[0] = -2; nbMv[0] = ivec2(0); }
+                                if (hasT) { nbMv[1] = parityNbMv(mb - pc.mbWidth, 0, 3, nbRef[1]); } else { nbRef[1] = -2; nbMv[1] = ivec2(0); }
+                                bool hasTR = hasT && (mbx + 1u < pc.mbWidth);
+                                bool hasTL = hasT && hasL;
+                                if (hasTR) nbMv[2] = parityNbMv(mb - pc.mbWidth + 1u, 0, 3, nbRef[2]);
+                                else if (hasTL) nbMv[2] = parityNbMv(mb - pc.mbWidth - 1u, 3, 3, nbRef[2]);
+                                else { nbRef[2] = -2; nbMv[2] = ivec2(0); }
+                            } else {
+                                if (hasL) nbMv[0] = parityNbMv(mb - 1u, 3, 2, nbRef[0]);
+                                else { nbRef[0] = -2; nbMv[0] = ivec2(0); }
+                                int sb = parityScan8(0, 1); nbRef[1] = curRef[sb]; nbMv[1] = curMv[sb];
+                                int sc = parityScan8(1, 1); nbRef[2] = curRef[sc]; nbMv[2] = curMv[sc];
+                            }
+                            ivec2 mvpH = parityPredictMv(mb, 0, 2 * i, 4, 2, curMv, curRef, nbMv, nbRef);
+                            ivec2 candH[8];
+                            // x264 mvc = [me16, mvc[2i+1]=8x8[2i], mvc[2i+2]=8x8[2i+1]]
+                            candH[0] = winMv16;
+                            candH[1] = pMv8[2 * i];
+                            candH[2] = pMv8[2 * i + 1];
+                            ivec2 omv; int oc, ocMv;
+                            parityDiaSearch(orgH, 16, 8, mvpH, candH, 3, limX0, limX1, limY0, limY1, mnx, mxx, mny, mxy, qp, omv, oc, ocMv);
+                            hMv[0][i] = omv; hMvp[0][i] = mvpH; hCost[0][i] = oc; hCostMv[0][i] = ocMv;
+                            if (i == 0 && oc + est1 > selCost) { hCost[0][0] = 100000000; break; }
+                            for (int sy2 = 0; sy2 < 2; ++sy2) for (int sx2 = 0; sx2 < 4; ++sx2) {
+                                int s2 = parityScan8(sx2, 2 * i + sy2);
+                                curMv[s2] = omv; curRef[s2] = 0;
+                            }
+                            if (i == 1) valid16x8 = true;
+                        }
+                        if (valid16x8) {
+                            int c16x8 = hCost[0][0] + hCost[0][1];
+                            if (c16x8 < bestCost) { bestType = 2; bestCost = c16x8; }
+                        }
+                    }
+                    // ---- 8x16 ----
+                    int est2 = pSatd8[1] + pSatd8[3] + ((pCostMv8[1] + pCostMv8[3] + 1) >> 1);
+                    bool skip8x16 = est2 > ((bestCost * 4) >> 2);
+                    if (!skip8x16) {
+                        for (int i = 0; i < 2; ++i) {
+                            ivec2 orgH = origin + ivec2(i * 8, 0);
+                            ivec2 nbMv[4]; int nbRef[4];
+                            if (i == 0) {
+                                if (hasL) nbMv[0] = parityNbMv(mb - 1u, 3, 0, nbRef[0]);
+                                else { nbRef[0] = -2; nbMv[0] = ivec2(0); }
+                            } else {
+                                int sa = parityScan8(1, 0); nbRef[0] = curRef[sa]; nbMv[0] = curMv[sa];
+                            }
+                            if (hasT) { nbMv[1] = parityNbMv(mb - pc.mbWidth, 2 * i, 3, nbRef[1]); } else { nbRef[1] = -2; nbMv[1] = ivec2(0); }
+                            // D_8x16 idx=4 shortcut uses C = topright cache slot
+                            // (above-right MB (0,3), fallback above MB (1,3)).
+                            if (i == 1) {
+                                if (hasTR) nbMv[2] = parityNbMv(mb - pc.mbWidth + 1u, 0, 3, nbRef[2]);
+                                else { nbRef[2] = -2; nbMv[2] = ivec2(0); }
+                                if (nbRef[2] == -2 && hasT) nbMv[2] = parityNbMv(mb - pc.mbWidth, 1, 3, nbRef[2]);
+                            } else {
+                                // D_8x16 idx=0 (i_width=2): C = top MB (2,3),
+                                // fallback top-left MB (3,3) when unavailable.
+                                bool hasTL = hasT && hasL;
+                                if (hasT) nbMv[2] = parityNbMv(mb - pc.mbWidth, 2, 3, nbRef[2]);
+                                else if (hasTL) nbMv[2] = parityNbMv(mb - pc.mbWidth - 1u, 3, 3, nbRef[2]);
+                                else { nbRef[2] = -2; nbMv[2] = ivec2(0); }
+                            }
+                            ivec2 mvpH = parityPredictMv(mb, 2 * i, 0, 2, 3, curMv, curRef, nbMv, nbRef);
+                            ivec2 candH[8];
+                            // x264 mvc = [me16, mvc[i+1]=8x8[i], mvc[i+3]=8x8[i+2]]
+                            candH[0] = winMv16;
+                            candH[1] = pMv8[i];
+                            candH[2] = pMv8[i + 2];
+                            ivec2 omv; int oc, ocMv;
+                            parityDiaSearch(orgH, 8, 16, mvpH, candH, 3, limX0, limX1, limY0, limY1, mnx, mxx, mny, mxy, qp, omv, oc, ocMv);
+                            hMv[1][i] = omv; hMvp[1][i] = mvpH; hCost[1][i] = oc; hCostMv[1][i] = ocMv;
+                            if (i == 0 && oc + est2 > bestCost) { hCost[1][0] = 100000000; break; }
+                            for (int sy2 = 0; sy2 < 4; ++sy2) for (int sx2 = 0; sx2 < 2; ++sx2) {
+                                int s2 = parityScan8(2 * i + sx2, sy2);
+                                curMv[s2] = omv; curRef[s2] = 0;
+                            }
+                            if (i == 1) valid8x16 = true;
+                        }
+                        if (valid8x16) {
+                            int c8x16 = hCost[1][0] + hCost[1][1];
+                            if (c8x16 < bestCost) { bestType = 3; bestCost = c8x16; }
+                        }
+                    }
+                }
+                // ---- refine winner, store slots ----
+                if (bestType == 0) {
+                    ivec2 mv16 = winMv16; int c16 = winCost16;
+                    parityRefineQpel(origin, 16, 16, mnx, mxx, mny, mxy, mvp, qp, mv16, c16);
+                    bx = mv16.x; by = mv16.y; bcost = c16;
+                } else if (bestType == 1) {
+                    // analyse.c:3140-3149: i_cost is the sum of the four
+                    // post-refine_qpel 8x8 costs (including sub_mb type cost).
+                    bcost = 0;
+                    for (int i8 = 0; i8 < 4; ++i8) {
+                        ivec2 org8 = origin + ivec2((i8 & 1) * 8, (i8 >> 1) * 8);
+                        ivec2 mv8 = pMv8[i8]; int c8 = pCost8[i8];
+                        parityRefineQpel(org8, 8, 8, mnx, mxx, mny, mxy, pMvp8[i8], qp, mv8, c8);
+                        matches[mb * MATCH_STRIDE + 1u + uint(i8)] = MotionMatch(mv8, uint(c8), 0u);
+                        bcost += c8;
+                    }
+                    bx = pMv8[0].x; by = pMv8[0].y;
+                } else if (bestType == 2) {
+                    bcost = 0;
+                    for (int i = 0; i < 2; ++i) {
+                        ivec2 orgH = origin + ivec2(0, i * 8);
+                        ivec2 mvH = hMv[0][i]; int cH = hCost[0][i];
+                        if (cH < 0x70000000) parityRefineQpel(orgH, 16, 8, mnx, mxx, mny, mxy, hMvp[0][i], qp, mvH, cH);
+                        matches[mb * MATCH_STRIDE + 5u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
+                        bcost += cH;
+                    }
+                    bx = hMv[0][0].x; by = hMv[0][0].y;
+                } else {
+                    bcost = 0;
+                    for (int i = 0; i < 2; ++i) {
+                        ivec2 orgH = origin + ivec2(i * 8, 0);
+                        ivec2 mvH = hMv[1][i]; int cH = hCost[1][i];
+                        if (cH < 0x70000000) parityRefineQpel(orgH, 8, 16, mnx, mxx, mny, mxy, hMvp[1][i], qp, mvH, cH);
+                        matches[mb * MATCH_STRIDE + 7u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
+                        bcost += cH;
+                    }
+                    bx = hMv[1][0].x; by = hMv[1][0].y;
+                }
+                // encode winning partition shape into slot0 mode (bits12-13)
+                partShapeSel = bestType;
+            }
+            matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * (paritySubme() >= 1u ? 1 : 4), by * (paritySubme() >= 1u ? 1 : 4)),
+                uint(bcost), uint(partShapeSel) << 12u);
             // x264 mvr[] mirror (common/macroblock.c: mvr[0][0] aliases the
             // frame mv16x16 array): ME candidates read neighbours' mvr MVs,
             // which for intra MBs is their (discarded) ME MV, not zero. The
