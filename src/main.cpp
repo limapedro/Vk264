@@ -463,6 +463,10 @@ static int runMain(int argc, char** argv) try {
         else if (option == "--recon") reconPath = argvPath(i + 1, argv);
         else throw std::runtime_error("Unknown option " + std::string(option));
     }
+    if (parityFlag && bFrames)
+        throw std::runtime_error("--parity does not support --bframes yet");
+    if (parityFlag && config.sliceRows < 2)
+        throw std::runtime_error("--parity requires --p-slice-rows >= 2");
     if (bFrames) config.aq |= 1u << 19; // stream uses B pictures; also disables the async ring
     config.smoothAbr = smoothAbr ? 1u : 0u;
     if (twoPass && config.targetBits == 0u)
@@ -513,9 +517,9 @@ static int runMain(int argc, char** argv) try {
     if (cabac && !sliceRowsExplicit)
         config.sliceRows = 2; // more slices = more parallel CABAC workgroups
     if (cabac) {
-        // Native CABAC scope: I/P slices, 16x16 only (AQ via cabac_qp_delta).
+        // Native CABAC scope: I/P slices, including the verified veryfast
+        // partition shapes (AQ via cabac_qp_delta).
         if (bFrames) throw std::runtime_error("--cabac does not support --bframes yet");
-        if (config.partitions) throw std::runtime_error("--cabac requires --partitions 0");
         if (config.sliceRows < 2) throw std::runtime_error("--cabac requires --p-slice-rows >= 2");
         if (config.gop == 1 && !parityFlag) throw std::runtime_error("--cabac requires --gop > 1");
         config.aq |= 1u << 20; // cabacMode() in layout.glsl (AQ allowed: cabac_qp_delta implements per-MB QP)
@@ -530,13 +534,14 @@ static int runMain(int argc, char** argv) try {
     // --parity-default can force either convention for any parity profile.
     const bool parityDefaultStream = parityFlag && (parityDefaultMode == 1 ||
         (parityDefaultMode < 0 && intra46Flag && paritySubme == 2u && config.partitions != 0u));
+    const bool parityCabac = (config.aq & (1u << 20)) != 0u;
     if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
     std::vector<char> paritySei;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) && config.references == 1u &&
         config.subpel == 0u && config.deblock == 0u &&
-        (config.partitions == 0u || (intra46Flag && paritySubme == 2u && !cabac)) &&
+        (config.partitions == 0u || (intra46Flag && paritySubme == 2u)) &&
         ((!intra46Flag && paritySubme == 0u) || (intra46Flag && (paritySubme == 1u || paritySubme == 2u)));
     if (earlyParitySei) {
         ParitySeiOptions options;
@@ -771,15 +776,17 @@ static int runMain(int argc, char** argv) try {
         // so the writer's word-aligned slot packing remains intact.
         if (parityDefaultStream && frame.bytes) {
             framed = stripParityAud(frame.annexB, frame.bytes);
+            framed = normalizeParityStartCodes(framed.data(), static_cast<std::uint32_t>(framed.size()), parityCabac);
             haveFramed = true;
         }
         // x264 writes its settings SEI once at stream start, not at every IDR.
         if (!paritySei.empty() && frame.bytes && !paritySeiWritten) {
             const char* data = haveFramed ? framed.data() : frame.annexB;
             const std::uint32_t size = haveFramed ? static_cast<std::uint32_t>(framed.size()) : frame.bytes;
-            framed = insertParitySei(data, size, paritySei);
+            bool seiInserted = false, seiPresent = false;
+            framed = insertParitySei(data, size, paritySei, &seiInserted, &seiPresent);
             haveFramed = true;
-            paritySeiWritten = true;
+            paritySeiWritten = seiInserted || seiPresent;
         }
         const char* annexB = haveFramed ? framed.data() : frame.annexB;
         const std::uint32_t annexBSize = haveFramed ? static_cast<std::uint32_t>(framed.size()) : frame.bytes;

@@ -302,7 +302,13 @@ struct EncoderGpu::Impl {
         VkDeviceSize mbCount = VkDeviceSize(c.mbWidth) * c.mbHeight;
         VkDeviceSize scratchSize = VkDeviceSize(c.slotWords) * 4 * (c.sliceCount + 1);
         bool paired = c.sliceRows >= 2 && c.partitions == 0 && (c.gop > 1 || (c.aq & (1u << 22)) != 0u);
-        parallelCapable = paired;
+        const bool parityCabacPartitions = (c.aq & (1u << 22)) != 0u &&
+                                           (c.aq & (1u << 20)) != 0u && c.partitions != 0u;
+        parallelCapable = paired || parityCabacPartitions;
+        if ((c.aq & (1u << 22)) != 0u && c.sliceRows < 2u)
+            throw std::runtime_error("Parity requires at least two P-slice rows");
+        if ((c.aq & (1u << 22)) != 0u && (c.aq & (1u << 20)) != 0u && !parallelCapable)
+            throw std::runtime_error("CABAC parity requires the parallel slice path");
         if (paired)
             scratchSize = std::max(scratchSize, VkDeviceSize(pairedSlotWords(c)) * 4 * ((c.mbHeight + c.sliceRows - 1) / c.sliceRows + 1));
         // SHADER-ABI: IDR frames collapse to one slice; reserve enough scratch
@@ -367,7 +373,7 @@ struct EncoderGpu::Impl {
         createBuffer(Vectors, mbCount * 11 * 16, storage | transferSrc, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
-        createBuffer(Syntax, paired ? mbCount * 8 : 8, storage, deviceMemory);
+        createBuffer(Syntax, (paired || parityCabacPartitions) ? mbCount * 8 : 8, storage, deviceMemory);
         createBuffer(Bodies, paired ? mbCount * macroblockSlotWords * 4 : 4, storage, deviceMemory);
         // CABAC work areas: one 460-context state block per slice, and a
         // byte block per slice sized to the largest slice this config can
@@ -450,17 +456,21 @@ struct EncoderGpu::Impl {
             // Parity byte-repack (shaders/repack.comp): removes inter-slot
             // word padding so the stream matches x264 byte-for-byte.
             if ((c.aq & (1u << 22)) != 0u) repack = makePipeline("repack");
-            if ((c.aq & (1u << 22)) != 0u) parityCounts = makePipeline("parity_counts");
             for (int i = 0; i < 3; ++i) {
                 auto name = "slice_epb" + std::to_string(i);
                 sliceEpb[i] = makePipeline(name.c_str());
             }
         }
-        // The combined shader can stall driver pipeline creation on the
-        // nonpartitioned parity path.  Use the standalone Motion/Residual
-        // raster scheduler by default; retain the combined shader as an
-        // opt-in for drivers where it is reliable.
-        if ((c.aq & (1u << 22)) != 0u && c.partitions == 0u && envFlag("VK264_PARITY_SERIAL"))
+        // Partitioned CAVLC uses the standalone Motion/Residual scheduler,
+        // not the parallel entropy path.  It still needs the exact raster
+        // intra-prefix pass: without it the fast-intra gate makes a different
+        // decision once a later P picture has enough intra neighbours.
+        if ((c.aq & (1u << 22)) != 0u && (parallelCapable || c.partitions != 0u))
+            parityCounts = makePipeline("parity_counts");
+        // The combined parity_serial shader can stall driver pipeline creation
+        // on some parity paths.  It remains opt-in; the standalone
+        // Motion/Residual wave scheduler is the default.
+        if ((c.aq & (1u << 22)) != 0u && envFlag("VK264_PARITY_SERIAL"))
             paritySerial = makePipeline("parity_serial");
 
         RT("init: pipelines done");
@@ -708,11 +718,17 @@ struct EncoderGpu::Impl {
                                        : c.frameIndex % c.gop == 0u);
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
         bool parity = (c.aq & (1u << 22)) != 0u;
+        const bool cabacPartitions = parity && (c.aq & (1u << 20)) != 0u && c.partitions != 0u;
         // Parity: x264 ultrafast writes one slice per picture; collapse the
         // P slice layout to the whole frame (buffer reservations for the
         // whole-frame slot already exist for parity IDR).
         if (parity && !isB) c.sliceRows = c.mbHeight;
-        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u) || (parity && intra));
+        bool parallelSlices = parallelCapable && (paired || isB || (intra && c.gop > 1u) ||
+                                                  (parity && intra) || cabacPartitions);
+        // aq bit 18 tells the shader exactly whether this frame will run the
+        // host's parallel entropy passes.  It must not be inferred from the
+        // per-frame sliceRows override above.
+        c.aq = (c.aq & ~(1u << 18)) | (parallelSlices ? (1u << 18) : 0u);
         // SHADER-ABI: see layout.glsl::idrWholeFrame().  One whole-frame slice
         // keeps intra prediction within the slice boundary (H.264 8.3.1).
         // Parity mode: IDR is one whole-frame slice even in CABAC mode
@@ -726,7 +742,7 @@ struct EncoderGpu::Impl {
             c.slotWords = pairedSlotWords(c);
             c.sliceCount = (c.mbHeight + c.sliceRows - 1) / c.sliceRows;
         }
-        // Partitioned parity P analysis needs one whole-frame CAVLC slice:
+        // Partitioned parity P analysis needs one whole-frame entropy slice:
         // neighbour prediction and entropy coding then see the same MB order
         // as the x264 reference instead of artificial slice boundaries.
         if (parity && !isB && !intra && c.partitions != 0u) {
@@ -840,11 +856,15 @@ struct EncoderGpu::Impl {
         if (intra && (c.gop > 1u || parity) && !cabacSlices) dispatchIdrWaves(c);
         else dispatch(Residual, c.sliceCount);
         }
+        // The parity wave/serial loops push per-wave and second-pass configs.
+        // Restore the effective frame config before any downstream stage.
+        vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(c), &c);
         barrier(compute, write, compute, read | write);
         bool flatIntra = paired && c.flatIntra && !parity; // parity: x264 has no flat-intra conversion stage
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
         if (flatIntra) barrier(compute, write, compute, read | write);
-        bool mbFlags = paired || isB;
+        bool mbFlags = paired || isB || cabacPartitions;
         dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
         if (mbFlags) barrier(compute, write, compute, read | write);
         dispatchDeblock(c);
@@ -925,10 +945,11 @@ struct EncoderGpu::Impl {
         EncodedFrame result{reinterpret_cast<const char*>(output + 4), output[0], output[2] & 255u,
                             output[3] & 65535u, output[2] >> 8u, output[3] >> 16u,
                             static_cast<const char*>(buffers[ReadRecon].mapped), {}};
-        if ((c.aq & (1u << 22)) != 0u) {
-            // Parity: scan reports word-granular length; x264 streams end at
-            // the last RBSP byte. Trailing zero bytes are never RBSP content
-            // (the stop bit is set in the final byte), so trim them.
+        if ((c.aq & (1u << 22)) != 0u && (c.aq & (1u << 20)) == 0u) {
+            // Parity CAVLC: scan reports word-granular length and the RBSP
+            // stop bit makes the final payload byte nonzero, so trailing
+            // zeroes here are GPU word padding. CABAC uses repack's exact
+            // byte count and its payload must not be trimmed.
             while (result.bytes > 0 && result.annexB[result.bytes - 1] == 0) --result.bytes;
         }
         WX_PROF_ADD(outParse);

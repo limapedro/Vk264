@@ -50,7 +50,8 @@ uint summarize(uint base, uint begin, uint end) {
 
 void indexChunks(uint slot, uint bytes, uint chunks) {
     uint base = parallelSummaryBase(slot);
-    // Parity: x264 slice NALs use 3-byte start codes (header inside word 0).
+    // Parity GPU slots use short slice prefixes; the host normalizer applies
+    // x264's first-NAL-of-access-unit long prefix after assembly.
     uint offset = parityMode() ? 4u : 5u, zeros = 0u;
     for (uint chunk = 0u; chunk < chunks; ++chunk) {
         uint entry = (scratchWords[base + chunk] >> (10u * zeros)) & 1023u;

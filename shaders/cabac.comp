@@ -5,9 +5,9 @@
 // independent so the workgroups still run in parallel.  Bin order and
 // context derivations mirror x264 encoder/cabac.c +
 // encoder/encoder.c's slice loop (terminal before every macroblock after
-// the first, mb_skip, header, cbp, qp_delta, residual).  v1 scope: I slices
-// and P slices with 16x16 / skip / intra16 macroblocks (partitions and
-// B slices are gated off by the host); no AQ (qp_delta always signals 0).
+// the first, mb_skip, header, cbp, qp_delta, residual).  I/P slices support
+// skip, intra16 and the veryfast inter partition shapes; B slices remain
+// gated off by the host.  AQ is disabled for the pinned parity profile.
 #include "layout.glsl"
 #include "bitstream.glsl"
 #include "parallel_entropy.glsl"
@@ -20,6 +20,11 @@ layout(std430, binding = 16) buffer CabacBytes { uint cabacBytes[]; };
 // context states in workgroup shared memory avoids a global-memory round
 // trip on every bin (the CABAC chain is latency-bound).
 shared uint cabacSharedStates[460];
+// Coded MVDs for the current MB's 4x4 luma blocks.  CABAC codes one slice
+// per invocation, so these are private to that serial slice walk.
+shared int cabacLocalMvdX[16], cabacLocalMvdY[16];
+shared bool cabacLocalMvdValid[16];
+int cabacCurrentMb = -1;
 
 int cabacCoeffAt(int address) { return coefficients[address]; }
 
@@ -119,6 +124,100 @@ void neighbourMvdMag(uint nmb, uint local, bool available, out int mx, out int m
     my = d.y;
 }
 
+void cabacPartitionInfo(uint shape, int bx, int by, out int index, out int width, out int kind) {
+    if (shape == 1u) {
+        int quadrant = (by >> 1) * 2 + (bx >> 1);
+        index = 4 * quadrant; width = 2; kind = 1;
+    } else if (shape == 2u) {
+        index = (by >> 1) * 8; width = 4; kind = 2;
+    } else if (shape == 3u) {
+        index = (bx >> 1) * 4; width = 2; kind = 3;
+    } else {
+        index = 0; width = 4; kind = 0;
+    }
+}
+
+// Return the cached absolute MVD at a 4x4 block.  Previous MBs are final;
+// within the current MB only partitions already coded in scan order are valid.
+void cabacNeighbourMvd(uint nmb, int bx, int by, bool available, out int mx, out int my) {
+    mx = my = 0;
+    if (!available) return;
+    if (int(nmb) == cabacCurrentMb) {
+        int index = by * 4 + bx;
+        if (cabacLocalMvdValid[index]) { mx = cabacLocalMvdX[index]; my = cabacLocalMvdY[index]; }
+        return;
+    }
+    if (isIntraMb(nmb) || isSkipMb(nmb)) return;
+    uint shape = partitionShape(nmb);
+    int slot = int(partitionSlot(shape, 0, bx, by));
+    int index, width, kind;
+    cabacPartitionInfo(shape, bx, by, index, width, kind);
+    ivec2 predictor;
+    vfPredictFinal(nmb, index, width, kind, predictor);
+    ivec2 delta = matches[MATCH_STRIDE * nmb + uint(slot)].mv - predictor;
+    mx = min(abs(delta.x), 66); my = min(abs(delta.y), 66);
+}
+
+void cabacStoreMvd(int bx, int by, int kind, int dx, int dy) {
+    int width = kind == 0 ? 4 : (kind == 2 ? 4 : 2);
+    int height = kind == 0 ? 4 : (kind == 3 ? 4 : 2);
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+        int index = (by + y) * 4 + bx + x;
+        cabacLocalMvdX[index] = min(abs(dx), 66);
+        cabacLocalMvdY[index] = min(abs(dy), 66);
+        cabacLocalMvdValid[index] = true;
+    }
+}
+
+void cabacEncodePartitionMvd(uint mb, uint slot, int bx, int by, bool left, bool top) {
+    uint shape = partitionShape(mb);
+    int index, width, kind;
+    cabacPartitionInfo(shape, bx, by, index, width, kind);
+    ivec2 predictor;
+    vfPredictFinal(mb, index, width, kind, predictor);
+    ivec2 delta = matches[MATCH_STRIDE * mb + slot].mv - predictor;
+    int leftX, leftY, topX, topY;
+    if (bx > 0) cabacNeighbourMvd(mb, bx - 1, by, true, leftX, leftY);
+    else cabacNeighbourMvd(mb - 1u, 3, by, left, leftX, leftY);
+    if (by > 0) cabacNeighbourMvd(mb, bx, by - 1, true, topX, topY);
+    else cabacNeighbourMvd(mb - pc.mbWidth, bx, 3, top, topX, topY);
+    cabacMvdPair(delta.x, delta.y, leftX + topX, leftY + topY);
+    cabacStoreMvd(bx, by, kind, delta.x, delta.y);
+}
+
+void cabacSubpartitionP(int sub) {
+    // 0=D_L0_8x8, 1=D_L0_8x4, 2=D_L0_4x8, 3=D_L0_4x4.
+    if (sub == 0) { cabacDecision(21, 1); return; }
+    cabacDecision(21, 0);
+    if (sub == 1) cabacDecision(22, 0);
+    else { cabacDecision(22, 1); cabacDecision(23, sub == 2 ? 1 : 0); }
+}
+
+void cabacPartitionHeader(uint mb, bool left, bool top) {
+    uint shape = partitionShape(mb);
+    cabacDecision(14, 0);
+    if (shape == 0u) {
+        cabacDecision(15, 0); cabacDecision(16, 0);
+        cabacEncodePartitionMvd(mb, 0u, 0, 0, left, top);
+    } else if (shape == 2u) {
+        cabacDecision(15, 1); cabacDecision(17, 1);
+        cabacEncodePartitionMvd(mb, 5u, 0, 0, left, top);
+        cabacEncodePartitionMvd(mb, 6u, 0, 2, left, top);
+    } else if (shape == 3u) {
+        cabacDecision(15, 1); cabacDecision(17, 0);
+        cabacEncodePartitionMvd(mb, 7u, 0, 0, left, top);
+        cabacEncodePartitionMvd(mb, 8u, 2, 0, left, top);
+    } else {
+        cabacDecision(15, 0); cabacDecision(16, 1);
+        // The veryfast analysis currently emits four D_L0_8x8 quadrants.
+        for (int q = 0; q < 4; ++q) cabacSubpartitionP(0);
+        for (int q = 0; q < 4; ++q)
+            cabacEncodePartitionMvd(mb, 1u + uint(q), 2 * (q & 1), 2 * (q >> 1), left, top);
+    }
+    // Partitioned parity currently has one reference, so no ref_idx bins are
+    // emitted.  Multi-reference partitions need per-partition ref storage.
+}
+
 void main() {
     uint slot = gl_GlobalInvocationID.x;
     if (slot == 0u || slot > pc.sliceCount) return;
@@ -149,11 +248,13 @@ void main() {
     // common/macroblock.c:1753-1757, encoder/encoder.c:2804-2805).
     int lastQp = frameQp();
     int lastDqp = 0;
-    bool prevIntra = false;
+    bool prevI16 = false;
     uint prevPattern = 0u;
     for (uint i = 0u; i < count; ++i) {
         if (i > 0u) cabacTerminal();
         uint mb = first + i;
+        cabacCurrentMb = int(mb);
+        for (int j = 0; j < 16; ++j) cabacLocalMvdValid[j] = false;
         uint base = mb * mbCoefficients;
         int ibase = int(base);
         uint pattern = patterns(base);
@@ -175,7 +276,7 @@ void main() {
             cabacDecision(skipCtx, skip ? 1 : 0);
             if (skip) {
                 // cache-save semantics: skip MBs force dqp=0 for the next MB's ctx.
-                prevIntra = false; prevPattern = 0u; lastDqp = 0;
+                prevI16 = false; prevPattern = 0u; lastDqp = 0;
                 continue;
             }
         }
@@ -226,19 +327,23 @@ void main() {
                 cabacMbTypeIntraI16(17, 18, 19, 19, 20, 20, predMode, cbpLuma, cbpChroma, chromaMode, chromaCtx);
             }
         } else {
-            uint ref = referenceIndex(mb);
-            ivec2 mv = matches[MATCH_STRIDE * mb].mv;
-            ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
-            cabacDecision(14, 0);
-            cabacDecision(15, 0);
-            cabacDecision(16, 0);
-            if (activeRefs > 1u)
-                cabacRefP(int(ref), neighbourRef(mb - 1u, left),
-                          neighbourRef(mb - pc.mbWidth, top));
-            int magLx, magLy, magTx, magTy;
-            neighbourMvdMag(mb - 1u, i - 1u, left, magLx, magLy);
-            neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, magTx, magTy);
-            cabacMvdPair(mv.x - predictor.x, mv.y - predictor.y, magLx + magTx, magLy + magTy);
+            if (parityCabacWholeFrame()) {
+                cabacPartitionHeader(mb, left, top);
+            } else {
+                uint ref = referenceIndex(mb);
+                ivec2 mv = matches[MATCH_STRIDE * mb].mv;
+                ivec2 predictor = pairedPredictor(mb, i, int(ref), false);
+                cabacDecision(14, 0);
+                cabacDecision(15, 0);
+                cabacDecision(16, 0);
+                if (activeRefs > 1u)
+                    cabacRefP(int(ref), neighbourRef(mb - 1u, left),
+                              neighbourRef(mb - pc.mbWidth, top));
+                int magLx, magLy, magTx, magTy;
+                neighbourMvdMag(mb - 1u, i - 1u, left, magLx, magLy);
+                neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, magTx, magTy);
+                cabacMvdPair(mv.x - predictor.x, mv.y - predictor.y, magLx + magTx, magLy + magTy);
+            }
             cabacCbpLuma(cbpLuma, cbpLft, cbpTop);
             cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
         }
@@ -261,7 +366,7 @@ void main() {
             bool suppressed = mbIntra && !mbI4 && pattern == 0u && !dcNz
                 && !chromaDcNz(base, 0) && !chromaDcNz(base, 1) && mbQpVal > lastQp;
             if (suppressed) dqp = 0;
-            int ctx = (lastDqp != 0 && (prevIntra || (prevPattern & 63u) != 0u)) ? 1 : 0;
+            int ctx = (lastDqp != 0 && (prevI16 || (prevPattern & 63u) != 0u)) ? 1 : 0;
             if (dqp != 0) {
                 int v = dqp * 2;
                 int val = 1 - v;
@@ -406,7 +511,7 @@ void main() {
             // Non-I16 empty MB: cache-save forces qp=last_qp, dqp=0 (macroblock.c:1753).
             lastDqp = 0;
         }
-        prevIntra = mbIntra;
+        prevI16 = mbIntra && !mbI4;
         prevPattern = pattern;
     }
     cabacFlush(int(pc.frameIndex));

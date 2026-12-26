@@ -131,8 +131,89 @@ inline std::vector<char> stripParityAud(const char* data, std::uint32_t size) {
     return output;
 }
 
+// x264's default Annex-B writer uses a four-byte start code for the first NAL
+// of each access unit and for SPS/PPS, and a three-byte code for later NALs.
+// The caller supplies one access unit at a time, so record zero is that AU's
+// first NAL. The GPU writer word-aligns slots, which can leave zero padding
+// before the next prefix and can make a short prefix look like a longer one.
+// Rebuild only the container framing here; NAL payload bytes (including
+// emulation prevention) are copied verbatim. In CABAC mode the input uses the
+// repacked path's short slice prefixes and payload zeros are preserved. The
+// final NAL is left untouched because trailing zero bytes can be significant
+// to some non-parity writers.
+inline std::vector<char> normalizeParityStartCodes(const char* data, std::uint32_t size,
+                                                     bool cabacGpuShortSlices = false) {
+    if (!size) return {};
+    struct Record { std::size_t start, payload, end; unsigned type, prefix; };
+    std::vector<Record> records;
+    std::size_t index = 0;
+    while (index + 3 <= size) {
+        std::size_t recordStart = index, payload = 0, prefix = 0;
+        if (index + 4 <= size && data[index] == 0 && data[index + 1] == 0 &&
+            data[index + 2] == 0 && data[index + 3] == 1) {
+            if (cabacGpuShortSlices && index + 4 < size) {
+                const unsigned nextType = static_cast<unsigned char>(data[index + 4]) & 31u;
+                if (nextType != 7 && nextType != 8 && nextType != 9) {
+                    // CABAC can leave a zero at the end of a slice payload.
+                    // The GPU still emits short slice prefixes, so in
+                    // 00 00 00 01 <slice> the first zero belongs to that
+                    // payload and the short prefix starts at the next byte.
+                    recordStart = index + 1;
+                    payload = index + 4;
+                    prefix = 3;
+                } else {
+                    payload = index + 4;
+                    prefix = 4;
+                }
+            } else {
+                payload = index + 4;
+                prefix = 4;
+            }
+        } else if (data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1) {
+            payload = index + 3;
+            prefix = 3;
+        }
+        if (!prefix) { ++index; continue; }
+        records.push_back({recordStart, payload, 0, 0, static_cast<unsigned>(prefix)});
+        index = recordStart + prefix;
+    }
+    if (records.empty()) return std::vector<char>(data, data + size);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        records[i].end = i + 1 < records.size() ? records[i + 1].start : size;
+        if (records[i].payload < records[i].end)
+            records[i].type = static_cast<unsigned char>(data[records[i].payload]) & 31u;
+    }
+    std::vector<char> output;
+    auto appendPrefix = [&](unsigned prefix) {
+        if (prefix == 4) output.push_back(0);
+        output.push_back(0);
+        output.push_back(0);
+        output.push_back(1);
+    };
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& record = records[i];
+        if (i == 0) output.insert(output.end(), data, data + record.start);
+        std::size_t payloadEnd = record.end;
+        if (!cabacGpuShortSlices && i + 1 < records.size()) {
+            // CAVLC ends with rbsp_stop_one_bit, so zero bytes immediately
+            // before the next start code are GPU slot padding. CABAC payload
+            // is length-delimited by the repack path and may legitimately end
+            // in zero; preserve every payload byte in that mode.
+            while (payloadEnd > record.payload && data[payloadEnd - 1] == 0) --payloadEnd;
+        }
+        const unsigned prefix = (i == 0 || record.type == 7 || record.type == 8) ? 4u : 3u;
+        appendPrefix(prefix);
+        if (payloadEnd > record.payload)
+            output.insert(output.end(), data + record.payload, data + payloadEnd);
+    }
+    return output;
+}
+
 inline std::vector<char> insertParitySei(const char* data, std::uint32_t size,
-                                         const std::vector<char>& sei) {
+                                         const std::vector<char>& sei,
+                                         bool* insertedOut = nullptr, bool* presentOut = nullptr) {
+    if (insertedOut) *insertedOut = false;
+    if (presentOut) *presentOut = false;
     if (!size || sei.empty()) return {};
     struct Record { std::size_t start, payload, end; unsigned type; };
     std::vector<Record> records;
@@ -153,19 +234,23 @@ inline std::vector<char> insertParitySei(const char* data, std::uint32_t size,
     }
     bool alreadyHasSei = false;
     for (const auto& record : records) alreadyHasSei = alreadyHasSei || record.type == 6;
+    if (presentOut) *presentOut = alreadyHasSei;
     if (alreadyHasSei) return std::vector<char>(data, data + size);
 
     std::vector<char> output;
     std::size_t cursor = 0;
     bool inserted = false;
     for (const auto& record : records) {
-        if (record.type != 8) continue; // PPS: x264 writes its version SEI next
+        // x264 writes its version SEI after the first PPS only, even when
+        // later IDRs repeat SPS/PPS.
+        if (record.type != 8 || inserted) continue;
         output.insert(output.end(), data + cursor, data + record.end);
         output.insert(output.end(), sei.begin(), sei.end());
         cursor = record.end;
         inserted = true;
     }
     if (!inserted) return std::vector<char>(data, data + size);
+    if (insertedOut) *insertedOut = true;
     output.insert(output.end(), data + cursor, data + size);
     return output;
 }

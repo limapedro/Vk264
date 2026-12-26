@@ -36,8 +36,10 @@ void main() {
     bool intra = idr();
     // SHADER: parallel CAVLC assembly.  The slice header is written into the
     // raw RBSP region; mb_entropy bodies are concatenated by later passes.
-    // Non-paired inter slices (8x8 partitions) keep the original inline path.
-    if (writeSlot != 0u && parallelCapable() && (pairedRows() || idrWholeFrame())) {
+    // The host sets aq bit 18 from its per-frame parallelSlices decision.
+    // Using that flag directly keeps the raw path and the host's body/EPB
+    // passes identical even when parity overrides sliceRows for small frames.
+    if (writeSlot != 0u && parallelCapable()) {
         uint slice = writeSlot - 1u;
         uint first = firstMb(slice), count = sliceLength(slice);
         uint activeRefs = pairedRows() ? slices[writeSlot].y & 31u : 1u;
@@ -89,6 +91,9 @@ void main() {
                     ue(skipRun);
                     skipRun = 0u;
                     uint shape = partitionShape(mb);
+                    // Partitioned parity is forced to one reference.  x264
+                    // therefore uses ue(4) for P_8x8 with all ref0 flags;
+                    // ue(3) is the alternate form carrying explicit refs.
                     ue(shape == 1u ? 4u : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u)));
                     if (shape == 1u) {
                         bits(15u, 4); // P_8x8, all ref0, 8x8 subpartitions

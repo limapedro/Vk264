@@ -133,6 +133,11 @@ if(BUILD_TESTING)
         add_test(NAME parity_serial_golden
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/parity_serial_golden.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
+        set_tests_properties(parity_serial_golden PROPERTIES ENVIRONMENT "VK264_PARITY_SERIAL=1")
+        add_test(NAME parity_wave_golden
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/parity_serial_golden.py"
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
+        set_tests_properties(parity_wave_golden PROPERTIES ENVIRONMENT "VK264_PARITY_SERIAL=")
     endif()
 endif()
 

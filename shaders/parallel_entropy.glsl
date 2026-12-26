@@ -14,9 +14,10 @@ const uint parallelFlagIntra = 2u;
 const uint parallelFlagOverflow = 4u;
 const uint parallelFlagB = 8u;
 
-// Must match Impl::parallelCapable in gpu.cpp: bodies are only allocated for
-// the two-row 16x16 mode.  Other modes keep the original inline entropy path.
-bool parallelCapable() { return pc.sliceRows >= 2u && pc.partitions == 0u && (pc.gop > 1u || parityMode()); }
+// aq bit 18 is set by the host from the per-frame parallelSlices decision.
+// Keep this independent of the sliceRows override: the host and shader must
+// take the same entropy path for every picture shape.
+bool parallelCapable() { return (pc.aq & (1u << 18)) != 0u; }
 
 uint parallelSlotCount() { return pc.sliceCount + 1u; }
 uint parallelSummaryWords() { return (pc.slotWords + 15u) / 16u; }

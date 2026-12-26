@@ -67,8 +67,9 @@ void nal(uint header) {
     zeroBytes = 0u;
 }
 
-// Parity: x264 writes slice NALs with 3-byte start codes (encoder.c
-// bs_write24 for slices; SPS/PPS/SEI use 4-byte). Non-parity keeps 4-byte.
+// Parity GPU slots use short slice prefixes.  The host's default-stream
+// normalization applies x264's first-NAL-of-access-unit long prefix (and
+// SPS/PPS long prefixes) after assembly. Non-parity keeps 4-byte prefixes.
 void nalSlice(uint header) {
     if (parityMode()) { byteOut(0u); byteOut(0u); }
     else { byteOut(0u); byteOut(0u); byteOut(0u); }
@@ -153,12 +154,12 @@ void prefix(bool intra) {
         ue(max(pc.references, 2u));
     } else if (parityMode()) {
         // Parity restriction VUI (set.c:234-242,462-472): mv lengths use
-        // x264's default i_mv_range=512: (int)(log2f(512*4-1))+1 = 11.
+        // the range assigned from x264_levels for the selected level.
         // Reorder follows set.c:147 (no B here); buffering = num_ref_frames
         // (0 when keyint_max==1, set.c:154-158).
         bits(0u, 3); bits(1u, 1); // no HRD/pic_struct, bitstream_restriction present
         bits(1u, 1); // motion_vectors_over_pic_boundaries_flag
-        ue(0u); ue(0u); ue(11u); ue(11u);
+        ue(0u); ue(0u); ue(parityLog2MaxMvLength()); ue(parityLog2MaxMvLength());
         ue(0u); // max_num_reorder_frames
         ue(pc.gop == 1u ? 0u : numRefFramesSps());
     } else {

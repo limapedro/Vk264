@@ -226,8 +226,9 @@ void main() {
             else if (cnt == 1) mvp = refL == 0 ? mvL : (refT == 0 ? mvT : mvTR);
             else if (refT == -2 && refTR == -2 && refL != -2) mvp = mvL;
             else mvp = medianMv(mvL, mvT, mvTR);
-            // MV limits (encoder/analyse.c:330-396, i_mv_range=512, border 6)
-            int fmv = 4 * 512;
+            // MV limits (encoder/analyse.c:330-396), using the range assigned
+            // from x264_levels for pc.levelIdc and the standard border 6.
+            int fmv = 4 * parityMvRange();
             int mnx = max(4 * (-16 * int(mbx) - 24), -fmv);
             int mxx = min(4 * (16 * int(pc.mbWidth - mbx - 1u) + 24), fmv - 1);
             int mny = max(4 * (-16 * int(mby) - 24), -fmv);

@@ -224,10 +224,87 @@ void testParitySei() {
           "SEI follows PPS");
     const auto duplicate = insertParitySei(output.data(), static_cast<std::uint32_t>(output.size()), sei);
     check(duplicate.size() == output.size(), "existing SEI is not duplicated");
+    bool duplicateInserted = true, duplicatePresent = false;
+    (void)insertParitySei(output.data(), static_cast<std::uint32_t>(output.size()), sei,
+                          &duplicateInserted, &duplicatePresent);
+    check(!duplicateInserted && duplicatePresent, "SEI insertion reports an existing SEI");
+    const unsigned char multiPpsBytes[] = {
+        0, 0, 0, 1, 0x68, 0xce,       // first PPS
+        0, 0, 0, 1, 0x68, 0xcf,       // repeated PPS at a later IDR
+        0, 0, 1, 0x65, 0x88,
+    };
+    const char* multiPpsBegin = reinterpret_cast<const char*>(multiPpsBytes);
+    const std::vector<char> multiPpsInput(multiPpsBegin, multiPpsBegin + sizeof(multiPpsBytes));
+    bool multiInserted = false, multiPresent = false;
+    const auto multi = insertParitySei(multiPpsInput.data(), static_cast<std::uint32_t>(multiPpsInput.size()),
+                                       sei, &multiInserted, &multiPresent);
+    check(multiInserted && !multiPresent && multi.size() == multiPpsInput.size() + sei.size() &&
+          std::equal(sei.begin(), sei.end(), multi.begin() + 6),
+          "only the first repeated PPS receives the settings SEI");
     const auto withoutAud = stripParityAud(input.data(), static_cast<std::uint32_t>(input.size()));
     check(withoutAud.size() == input.size() - 6, "AUD removal size");
     check(withoutAud.size() >= 5 && static_cast<unsigned char>(withoutAud[4]) == 0x67,
           "AUD removal preserves the following SPS start code");
+    const unsigned char pBytes[] = { 0, 0, 1, 0x41, 0x88 };
+    const char* pBegin = reinterpret_cast<const char*>(pBytes);
+    const std::vector<char> pInput(pBegin, pBegin + sizeof(pBytes));
+    const auto normalized = normalizeParityStartCodes(pInput.data(), static_cast<std::uint32_t>(pInput.size()));
+    check(normalized.size() == pInput.size() + 1 && normalized[3] == 1 && normalized[4] == 0x41,
+          "P slice start code is normalized to four bytes");
+
+    // A word-aligned PPS slot can have a zero padding byte before a four-byte
+    // SEI prefix.  x264 instead keeps the five-byte PPS RBSP and uses a short
+    // SEI prefix; normalization must remove the padding without changing RBSP.
+    const unsigned char paddedBytes[] = {
+        0, 0, 0, 1, 0x68, 0xce, 0x03, 0x1c, 0x80, 0,
+        0, 0, 0, 1, 0x06, 0x05,
+    };
+    const char* paddedBegin = reinterpret_cast<const char*>(paddedBytes);
+    const std::vector<char> paddedInput(paddedBegin, paddedBegin + sizeof(paddedBytes));
+    const auto canonical = normalizeParityStartCodes(paddedInput.data(), static_cast<std::uint32_t>(paddedInput.size()));
+    const unsigned char canonicalBytes[] = {
+        0, 0, 0, 1, 0x68, 0xce, 0x03, 0x1c, 0x80,
+        0, 0, 1, 0x06, 0x05,
+    };
+    check(canonical.size() == sizeof(canonicalBytes) &&
+          std::equal(canonical.begin(), canonical.end(), reinterpret_cast<const char*>(canonicalBytes)),
+          "parity normalization removes slot padding and canonicalizes SEI prefix");
+
+    const unsigned char twoSliceBytes[] = {
+        0, 0, 0, 1, 0x41, 0x88,       // first P slice: long start code
+        0, 0, 1, 0x41, 0x99,          // later slice: short start code
+    };
+    const char* twoSliceBegin = reinterpret_cast<const char*>(twoSliceBytes);
+    const std::vector<char> twoSliceInput(twoSliceBegin, twoSliceBegin + sizeof(twoSliceBytes));
+    const auto twoSlices = normalizeParityStartCodes(twoSliceInput.data(), static_cast<std::uint32_t>(twoSliceInput.size()));
+    const unsigned char twoSliceExpected[] = {
+        0, 0, 0, 1, 0x41, 0x88,
+        0, 0, 1, 0x41, 0x99,
+    };
+    check(twoSlices.size() == sizeof(twoSliceExpected) &&
+          std::equal(twoSlices.begin(), twoSlices.end(), reinterpret_cast<const char*>(twoSliceExpected)),
+          "only the first access-unit NAL receives a long start code");
+
+    // CABAC slice payloads are length-delimited and may end in zero. The GPU
+    // emits short slice prefixes, so a payload zero immediately before the
+    // next prefix must not be mistaken for a four-byte start code or trimmed.
+    const unsigned char cabacZeroBytes[] = {
+        0, 0, 0, 1, 0x09, 0x80,       // AUD: long prefix
+        0, 0, 1, 0x41, 0x88, 0,       // first slice: short prefix, zero payload tail
+        0, 0, 1, 0x41, 0x99,          // later slice: short prefix
+    };
+    const char* cabacZeroBegin = reinterpret_cast<const char*>(cabacZeroBytes);
+    const std::vector<char> cabacZeroInput(cabacZeroBegin, cabacZeroBegin + sizeof(cabacZeroBytes));
+    const auto cabacWithoutAud = stripParityAud(cabacZeroInput.data(), static_cast<std::uint32_t>(cabacZeroInput.size()));
+    const auto cabacNormalized = normalizeParityStartCodes(cabacWithoutAud.data(),
+                                                            static_cast<std::uint32_t>(cabacWithoutAud.size()), true);
+    const unsigned char cabacZeroExpected[] = {
+        0, 0, 0, 1, 0x41, 0x88, 0,    // first AU NAL: long prefix, payload preserved
+        0, 0, 1, 0x41, 0x99,
+    };
+    check(cabacNormalized.size() == sizeof(cabacZeroExpected) &&
+          std::equal(cabacNormalized.begin(), cabacNormalized.end(), reinterpret_cast<const char*>(cabacZeroExpected)),
+          "CABAC normalization preserves a zero payload byte before the next prefix");
 }
 } // namespace
 

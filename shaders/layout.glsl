@@ -56,12 +56,30 @@ layout(std430, binding=13) buffer MacroblockBodies { uint mbBody[]; };
 // [4] poc_lsb, [5] collocated slot, [6] mv scale (128 = 2:1 temporal direct).
 layout(std430, binding=14) buffer BAux { uint bWords[]; };
 // bit 17 marks a B picture, bit 19 marks a stream that uses B pictures.
+// bit 18 is the host's per-frame parallel entropy path decision (see gpu.cpp).
 bool bEnabled() { return (pc.aq & (1u << 19u)) != 0u; }
 // bit 20: native CABAC entropy (vs CAVLC). Set by the host CLI (--cabac 1).
 bool cabacMode() { return (pc.aq & (1u << 20u)) != 0u; }
 bool transform8Mode() { return (pc.aq & (1u << 24u)) != 0u; } // x264 b_transform_8x8 (never set yet)
 bool intra46Mode() { return (pc.aq & (1u << 25u)) != 0u; } // parity: x264 analyse I4x4/I8x8 flags set
 uint paritySubme() { return (pc.aq >> 26u) & 15u; } // parity: x264 i_subpel_refine
+
+// x264 assigns analyse.i_mv_range from the selected x264_levels entry. Keep
+// the level-dependent range in one place for both SPS VUI and motion limits.
+int parityMvRange() {
+    uint level = pc.levelIdc;
+    if (level <= 10u) return 64;
+    if (level <= 20u) return 128;
+    if (level <= 30u) return 256;
+    if (level <= 52u) return 512;
+    return 8192;
+}
+int parityLog2MaxMvLength() {
+    int value = parityMvRange() * 4 - 1;
+    int log2Value = 0;
+    while (value > 1) { value >>= 1; ++log2Value; }
+    return log2Value + 1; // x264 set.c: (int)log2f(range*4-1) + 1
+}
 bool trellisMode() { return (pc.aq & (1u << 21u)) != 0u; }
 bool bFrame() { return bWords[0] != 0u || (pc.aq & (1u << 17u)) != 0u; }
 uint bList0() { return bWords[1]; }
@@ -126,9 +144,10 @@ bool paritySerialMode() { return (pc.aq & (1u << 30u)) != 0u; }
 // slices) so the serial CABAC chains run in parallel; prediction/context
 // neighbours then follow the same slice boundaries as a decoder sees.
 bool idrWholeFrame() { return idr() && (parityMode() || (pc.gop > 1u && !cabacMode())); }
-// Partitioned parity P pictures are assembled as one whole-frame CAVLC slice.
+// Partitioned parity P pictures are assembled as one whole-frame entropy slice.
 // This keeps all neighbour lookups in the same slice, as in the x264 reference.
 bool parityWholeFrame() { return parityMode() && !bFrame() && pc.partitions != 0u; }
+bool parityCabacWholeFrame() { return parityWholeFrame() && cabacMode(); }
 bool separateIdrBudget() { return idr() && pc.gop > 1u; }
 int frameQp() {
     // SHADER-ABI: the offline planner pushes every frame's QP up front, so no
@@ -147,7 +166,13 @@ int frameQp() {
     return clamp(int(pc.initialQp) + offset, 0, 51);
 }
 uint residualWave() { return pc.idrWave; }
-bool pairedRows() { return pc.sliceRows >= 2u && (!idr() || cabacMode()) && pc.partitions == 0u; }
+bool pairedRows() {
+    // Parity collapses nonpartitioned P pictures to one whole-frame slice,
+    // even when the override makes sliceRows equal to mbHeight (including 1).
+    // Keep slot/body mapping on that same whole-frame layout.
+    return (pc.sliceRows >= 2u || (parityMode() && pc.partitions == 0u)) &&
+           (!idr() || cabacMode()) && pc.partitions == 0u;
+}
 // SHADER-ABI: bit 0 is the AQ toggle; bit 16 carries the host's causal
 // duplicate-frame signal (see presets.hpp).  No new push-constant field.
 bool pictureAq() { return (pc.aq & 1u) != 0u && pairedRows(); }
