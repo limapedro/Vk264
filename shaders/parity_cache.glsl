@@ -20,7 +20,7 @@ void vfExternalValue(uint nmb, int rx, int ry, out ivec2 mv, out int ref) {
     else if (shape == 2u) slot = 5u + uint(ry >> 1);
     else if (shape == 3u) slot = 7u + uint(rx >> 1);
     mv = matches[base + slot].mv;
-    ref = int(referenceIndex(nmb));
+    ref = int(partitionReferenceIndex(nmb, slot));
 }
 
 void vfCacheValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
@@ -40,12 +40,16 @@ void vfCacheValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
     } else vfExternalValue(nmb, rx, ry, mv, ref);
 }
 
-void vfCacheSet(int x, int y, int width, int height, ivec2 mv) {
+void vfCacheSetRef(int x, int y, int width, int height, ivec2 mv, int ref) {
     for (int yy = y; yy < y + height; ++yy)
         for (int xx = x; xx < x + width; ++xx) {
             vfCacheMv[yy * 4 + xx] = mv;
-            vfCacheRef[yy * 4 + xx] = 0;
+            vfCacheRef[yy * 4 + xx] = ref;
         }
+}
+
+void vfCacheSet(int x, int y, int width, int height, ivec2 mv) {
+    vfCacheSetRef(x, y, width, height, mv, 0);
 }
 
 void vfFinalValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
@@ -65,7 +69,7 @@ void vfFinalValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
     else if (shape == 2u) slot = 5u + uint(ry >> 1);
     else if (shape == 3u) slot = 7u + uint(rx >> 1);
     mv = matches[base + slot].mv;
-    ref = int(referenceIndex(nmb));
+    ref = int(partitionReferenceIndex(nmb, slot));
 }
 
 void vfPredict(uint mb, int index, int width, int partitionKind, out ivec2 mvp) {
@@ -101,7 +105,7 @@ void vfPredictFinal(uint mb, int index, int width, int partitionKind, out ivec2 
     vfFinalValue(mb, x - 1, y, a, ra);
     vfFinalValue(mb, x, y - 1, b, rb);
     vfFinalValue(mb, x + width, y - 1, c, rc);
-    int ref = isIntraMb(mb) ? -1 : int(referenceIndex(mb));
+    int ref = isIntraMb(mb) ? -1 : int(partitionPredictionReferenceIndex(mb, index, partitionKind));
     if ((index & 3) >= 2 + (width & 1) || rc == -2)
         vfFinalValue(mb, x - 1, y - 1, c, rc);
     if (partitionKind == 2) {

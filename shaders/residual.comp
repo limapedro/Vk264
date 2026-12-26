@@ -1388,7 +1388,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     if (lane < 24 && !(i4Chosen && lane < 16)) {
         uint matchIndex = matchBase + (!mbIntra && partitioned ? partitionSlot(uint(partShape), plane, blockX, blockY) : 0u);
         ivec2 mv = mbIntra ? ivec2(0) : matches[matchIndex].mv;
-        uint ref = mbIntra ? 0u : referenceIndex(mb);
+        uint ref = mbIntra ? 0u : partitionReferenceIndex(mb, matchIndex - matchBase);
         // First B milestone: every B macroblock is B_L0_16x16 with a zero
         // motion vector.  MVD syntax carries the negated predictor, so no
         // collocated/direct-MV machinery or second half-pel bank is needed.

@@ -237,6 +237,20 @@ uint parityPreviousMirrorIndex() {
 }
 uint motionSeedIndex(uint mb) { return motionSeedIndexForRef(0u, mb); }
 uint referenceIndex(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 1u) & 15u; }
+// Slot zero owns the MB-level reference bits.  Partition slots use the same
+// bit field in their otherwise-unused mode word so multi-reference analysis
+// can retain a reference for every partition without changing the buffer ABI.
+uint partitionReferenceIndex(uint mb, uint slot) {
+    if (slot == 0u) return referenceIndex(mb);
+    return (matches[MATCH_STRIDE * mb + slot].mode >> 1u) & 15u;
+}
+uint partitionPredictionReferenceIndex(uint mb, int index, int partitionKind) {
+    uint slot = 0u;
+    if (partitionKind == 1) slot = 1u + uint(index / 4);
+    else if (partitionKind == 2) slot = 5u + uint(index / 8);
+    else if (partitionKind == 3) slot = 7u + uint(index / 4);
+    return partitionReferenceIndex(mb, slot);
+}
 bool isIntraMb(uint mb) { return (matches[MATCH_STRIDE * mb].mode & mbIntraMode) != 0u; }
 // SHADER: H.264 table 7-11 / x264 encoder/cavlc.c:310-311 encode the I16x16
 // prediction mode additively into mb_type; carry it out of the residual stage.
