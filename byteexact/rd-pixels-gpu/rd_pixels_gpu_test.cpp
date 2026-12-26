@@ -4,6 +4,7 @@
 #include "../rd-pixels/rd_pixels.hpp"
 #include "../rd-cost/rd_cost.hpp"
 #include "../rd-pixels/intra_mb0_fixture.inc"
+#include "../rd-pixels/intra_mb1_fixture.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -537,9 +538,11 @@ IntraRdCosts compareIntraCase(const char* spv, const rd_pixels::IntraInput& inpu
     return {gpuRdCavlc.cost,gpuRdCabac.cost};
 }
 
-void checkIntraDecision(const char* spv, const IntraRdCosts& i16, const IntraRdCosts& i4) {
+void checkIntraDecision(const char* spv, const IntraRdCosts& i16, const IntraRdCosts& i4,
+                        int expectedType = 0, int onlyMode = -1) {
     constexpr std::uint32_t costMax = 0x10000000u;
     for (int mode=0; mode<2; ++mode) {
+        if (onlyMode >= 0 && mode != onlyMode) continue;
         const int rd16 = mode == 0 ? i16.cavlc : i16.cabac;
         const int rd4 = mode == 0 ? i4.cavlc : i4.cabac;
         std::vector<std::uint32_t> input(12,0);
@@ -566,8 +569,8 @@ void checkIntraDecision(const char* spv, const IntraRdCosts& i16, const IntraRdC
         expectEq(result[0],rd16,(std::string(label)+" decision RD16").c_str());
         expectEq(result[1],rd4,(std::string(label)+" decision RD4").c_str());
         expectEq(result[2],costMax,(std::string(label)+" decision RD8 gate").c_str());
-        expectEq(result[3],0,(std::string(label)+" decision selects I4").c_str());
-        expectEq(result[4],rd4,(std::string(label)+" decision cost").c_str());
+        expectEq(result[3],expectedType,(std::string(label)+" decision selected type").c_str());
+        expectEq(result[4],expectedType == 0 ? rd4 : rd16,(std::string(label)+" decision cost").c_str());
         expectEq(result[7],1,(std::string(label)+" decision MBRD").c_str());
     }
 }
@@ -646,6 +649,18 @@ int main(int argc, char** argv) {
         const auto mb0I16 = compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I16x16),"mb0-i16");
         const auto mb0I4 = compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I4x4),"mb0-i4");
         if (argc == 3) checkIntraDecision(argv[2],mb0I16,mb0I4);
+        const auto mb1CavlcI16 = compareIntraCase(argv[1], intra_mb1_fixture::make_input(
+            intra_mb1_fixture::make_cavlc(), rd_pixels::IntraType::I16x16), "mb1-cavlc-i16");
+        const auto mb1CavlcI4 = compareIntraCase(argv[1], intra_mb1_fixture::make_input(
+            intra_mb1_fixture::make_cavlc(), rd_pixels::IntraType::I4x4), "mb1-cavlc-i4");
+        const auto mb1CabacI16 = compareIntraCase(argv[1], intra_mb1_fixture::make_input(
+            intra_mb1_fixture::make_cabac(), rd_pixels::IntraType::I16x16), "mb1-cabac-i16");
+        const auto mb1CabacI4 = compareIntraCase(argv[1], intra_mb1_fixture::make_input(
+            intra_mb1_fixture::make_cabac(), rd_pixels::IntraType::I4x4), "mb1-cabac-i4");
+        if (argc == 3) {
+            checkIntraDecision(argv[2], mb1CavlcI16, mb1CavlcI4, 2, 0);
+            checkIntraDecision(argv[2], mb1CabacI16, mb1CabacI4, 0, 1);
+        }
         compareIntraCase(argv[1],makeAcOnlyIntra(),"ac-only-i16");
         compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,0),"synthetic-i16-qp0");
         compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,51),"synthetic-i16-qp51");
@@ -663,6 +678,6 @@ int main(int argc, char** argv) {
         std::printf("rd_pixels_gpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=15 plus repeat\n", checks);
+    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=19 plus repeat\n", checks);
     return 0;
 }

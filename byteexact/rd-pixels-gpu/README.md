@@ -112,7 +112,7 @@ Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
 Radeon RX 7600:
 
 ```text
-rd_pixels_gpu: PASS checks=387 failures=0 cases=15 plus repeat
+rd_pixels_gpu: PASS checks=503 failures=0 cases=19 plus repeat
 100% tests passed, 0 tests failed out of 1
 ```
 
@@ -124,13 +124,17 @@ planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD comparisons, and deterministic
 repeated dispatch. Intra coverage includes the canonical MB 0 I16/I4 replay,
 explicit predictions, the separate I16 DC coefficients, an AC-only/zero-DC
 regression, and synthetic QP 0/26/51 cases; both entropy writers and RD are
-checked from GPU-produced state.
+checked from GPU-produced state.  The shared strict MB 1 fixture also replays
+CAVLC and CABAC I16/I4 candidates with their captured neighbour NNZ, QP/CBP
+history, and CABAC context state.
 
 When `analyse.spv` is supplied, the canonical MB 0 I16/I4 RD costs measured
 from the GPU-produced state are also dispatched through the Vulkan `intra_rd`
 decision task. Both CAVLC and CABAC select I4 with the measured cost, closing
-the isolated pixel → entropy/RD → decision chain. This still is not production
-`residual.comp` integration or a full-stream parity claim.
+the isolated pixel → entropy/RD → decision chain.  The strict MB 1 pair checks
+the opposite entropy-dependent outcomes as well: CAVLC selects I16 (`3538`
+versus `3568`) and CABAC selects I4 (`2498` versus `2618`).  This still is not
+production `residual.comp` integration or a full-stream parity claim.
 
 An ignored canonical core-164 replay also passed all four frame-2 refs=2
 cases (MB 0 and MB 1, CAVLC and CABAC) through the real Vulkan shader.  The

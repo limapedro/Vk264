@@ -174,6 +174,7 @@ inventing pixels.
 * `rd_pixels_test.cpp` — deterministic primitive, golden, branch, profile, and
   boundary tests.
 * `intra_mb1_replay_test.cpp` — strict later-MB CAVLC/CABAC intra replay.
+* `intra_mb1_fixture.hpp` — shared captured MB 1 planes and entropy history.
 * `CMakeLists.txt` — standalone C/C++ build; no Vulkan dependency.
 * `.gitignore` — keeps `.build/` and compiler artifacts out of version control.
 
