@@ -4,66 +4,219 @@
 // reference budget, produce the sequence of pictures to encode, with the
 // frame_num / POC / reference-slot metadata the GPU side channel needs.
 // No Vulkan types here so the schedule is unit-testable on any machine.
-// Extracted verbatim from the former main.cpp loop (behaviour-preserving).
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <stdexcept>
+#include <utility>
 #include <vector>
+
+enum class PicType : std::uint8_t {
+    Auto,
+    I,
+    IDR,
+    P,
+    B,
+    BRef,
+};
 
 struct Pic {
     std::uint32_t display;
     bool b;
     std::uint32_t frameNum, poc, l0, l1, col;
+    PicType type = PicType::Auto;
 };
 
-// Without B frames: plain display order, frameNum = display % gop.
-// With one B per pair: GOPs are emitted I,P,B,P,B... in *encode* order so a
-// B can predict from its future anchor (its L1 reference).
-inline std::vector<Pic> buildSchedule(std::uint32_t frameCount, std::uint32_t gop,
-                                      std::uint32_t references, bool bFrames) {
-    std::vector<Pic> order;
-    if (!bFrames) {
-        for (std::uint32_t d = 0; d < frameCount; ++d)
-            order.push_back({d, false, d % gop, 0u, 0u, 0u, 0u});
-        return order;
-    }
+inline bool picTypeIsB(PicType type) {
+    return type == PicType::B || type == PicType::BRef;
+}
 
-    const std::uint32_t slotCount = references + 1u;
-    std::uint32_t anchorCount = 0;
-    std::uint32_t anchorSlot = 0; // GPU slot of the most recent anchor picture
-    for (std::uint32_t base = 0; base < frameCount; base += gop) {
-        const std::uint32_t end = std::min(frameCount, base + gop);
-        for (std::uint32_t d = base; d < end; ++d) {
-            const bool last = d + 1u >= end;
-            const bool anchor = ((d - base) % 2u == 0u) || last;
-            if (anchor) {
-                order.push_back({d, false, anchorCount, 2u * d, 0u, 0u, 0u});
-                ++anchorCount;
-                anchorSlot = (anchorSlot + 1u) % slotCount;
-            } else {
-                // This B is displayed before the next anchor; that anchor
-                // is its L1 reference and has not been encoded at schedule
-                // build time, so its slot is the next one in the ring.
-                // H.264 B list0 is ordered by POC, so the older (past)
-                // anchor is list0[0] and the just-encoded future anchor
-                // is list1[0].
-                const std::uint32_t prevSlot = (anchorSlot + slotCount - 1u) % slotCount;
-                // A non-reference B repeats the frame_num of the anchor
-                // just decoded before it (the next anchor in display
-                // order), which is anchorCount after that anchor's push.
-                order.push_back({d, true, anchorCount, 2u * d,
-                                 prevSlot, anchorSlot, anchorSlot});
+// x264's lookahead emits a minigop as its future anchor first, followed by
+// any B-references and then the remaining B-pictures.  This is the reorder
+// at the end of x264_slicetype_decide(), not the display-order GOP layout.
+// requestedTypes is optional: when omitted, keyframes are IDRs and all other
+// pictures are decided by the non-adaptive max-B rule.  Callers with an
+// adaptive slice-type decision can supply the decided types explicitly.
+inline std::vector<Pic> buildX264Schedule(
+    std::uint32_t frameCount, std::uint32_t gop, std::uint32_t references,
+    std::uint32_t maxBFrames, bool bPyramid,
+    const std::vector<PicType>& requestedTypes = {}) {
+    if (gop == 0u) throw std::invalid_argument("schedule GOP must be nonzero");
+    if (references == 0u) throw std::invalid_argument("schedule needs a reference slot");
+    if (frameCount == 0u) return {};
+    if (!requestedTypes.empty() && requestedTypes.size() != frameCount)
+        throw std::invalid_argument("schedule slice-type vector must match frame count");
+
+    std::vector<PicType> types(frameCount, PicType::Auto);
+    for (std::uint32_t d = 0; d < frameCount; ++d)
+        if (d % gop == 0u) types[d] = PicType::IDR;
+    if (!requestedTypes.empty()) types = requestedTypes;
+    // The keyint limit closes a GOP with an IDR even if the adaptive decision
+    // left an earlier picture marked as a B or P.
+    for (std::uint32_t d = 0; d < frameCount; d += gop) types[d] = PicType::IDR;
+
+    std::vector<std::pair<std::uint32_t, PicType>> resolved;
+    resolved.reserve(frameCount);
+
+    auto emitGroup = [&](std::uint32_t anchor, std::vector<std::uint32_t> bs) {
+        if (anchor >= frameCount) return;
+        for (const auto d : bs)
+            if (types[d] == PicType::Auto) types[d] = PicType::B;
+        if (!bPyramid) {
+            for (const auto d : bs)
+                if (types[d] == PicType::BRef) types[d] = PicType::B;
+        } else if (bs.size() > 1u) {
+            const bool haveBRef = std::any_of(bs.begin(), bs.end(), [&](std::uint32_t d) {
+                return types[d] == PicType::BRef;
+            });
+            if (!haveBRef) {
+                // x264 uses (bframes-1)/2, i.e. the lower middle B for an
+                // even number of B-pictures.
+                const auto middle = bs[(bs.size() - 1u) / 2u];
+                types[middle] = PicType::BRef;
             }
         }
-    }
-    // Reorder to encode order: a B displayed before an anchor must wait
-    // for that anchor (its L1 reference) to be encoded first.
-    std::vector<Pic> encodeOrder;
-    encodeOrder.reserve(order.size());
-    for (std::size_t i = 0; i < order.size(); ++i)
-        if (!order[i].b) {
-            encodeOrder.push_back(order[i]);
-            if (i > 0u && order[i - 1u].b) encodeOrder.push_back(order[i - 1u]);
+        if (types[anchor] == PicType::Auto || picTypeIsB(types[anchor]))
+            types[anchor] = PicType::P;
+        resolved.push_back({anchor, types[anchor]});
+        // B-references precede ordinary Bs in decode order, while retaining
+        // display order within each class.
+        for (const auto d : bs)
+            if (types[d] == PicType::BRef) resolved.push_back({d, types[d]});
+        for (const auto d : bs)
+            if (types[d] == PicType::B) resolved.push_back({d, types[d]});
+    };
+
+    std::size_t d = 0;
+    while (d < frameCount) {
+        if (types[d] == PicType::IDR) {
+            resolved.push_back({static_cast<std::uint32_t>(d), PicType::IDR});
+            ++d;
+            continue;
         }
-    return encodeOrder;
+
+        std::vector<std::uint32_t> bs;
+        while (d < frameCount && bs.size() < maxBFrames &&
+               types[d] != PicType::IDR && types[d] != PicType::I &&
+               types[d] != PicType::P) {
+            bs.push_back(static_cast<std::uint32_t>(d));
+            ++d;
+        }
+
+        if (d < frameCount && types[d] == PicType::IDR) {
+            // An IDR closes the preceding minigop.  x264 changes the last B
+            // before the IDR into the P anchor and emits the IDR separately.
+            if (!bs.empty()) {
+                const auto anchor = bs.back();
+                bs.pop_back();
+                types[anchor] = PicType::P;
+                emitGroup(anchor, std::move(bs));
+            }
+            continue;
+        }
+
+        if (d < frameCount) {
+            // A P/I picture, or the picture at the max-B boundary, is the
+            // future anchor for the group just collected.
+            const auto anchor = static_cast<std::uint32_t>(d++);
+            if (types[anchor] == PicType::Auto || picTypeIsB(types[anchor]))
+                types[anchor] = PicType::P;
+            emitGroup(anchor, std::move(bs));
+            continue;
+        }
+
+        if (!bs.empty()) {
+            // At end of stream the final picture is forced to P rather than
+            // leaving a B without a future reference anchor.
+            const auto anchor = bs.back();
+            bs.pop_back();
+            types[anchor] = PicType::P;
+            emitGroup(anchor, std::move(bs));
+        }
+    }
+
+    // Assign decode-order metadata in the same order as the bitstream.  Only
+    // reference pictures increment frame_num; ordinary B-pictures reuse the
+    // current value.  POC restarts at each IDR.
+    std::vector<Pic> order;
+    order.reserve(resolved.size());
+    std::deque<std::uint32_t> referencePool; // most recently decoded first
+    std::vector<std::uint32_t> referenceSlot(frameCount, 0u);
+    const std::uint32_t slotCount = references + 1u;
+    std::uint32_t slotCounter = 0u;
+    std::uint32_t nextFrameNum = 0u;
+    std::uint32_t lastIdr = 0u;
+
+    for (const auto& item : resolved) {
+        const auto display = item.first;
+        const auto type = item.second;
+        Pic pic{};
+        pic.display = display;
+        pic.type = type;
+        pic.b = picTypeIsB(type);
+        if (type == PicType::IDR) {
+            lastIdr = display;
+            referencePool.clear();
+            nextFrameNum = 0u;
+        }
+        pic.poc = 2u * (display - lastIdr);
+        pic.frameNum = nextFrameNum;
+
+        if (pic.b) {
+            std::vector<std::uint32_t> past, future;
+            for (const auto ref : referencePool) {
+                if (ref < display) past.push_back(ref);
+                else if (ref > display) future.push_back(ref);
+            }
+            const auto distance = [display](std::uint32_t ref) {
+                return ref > display ? ref - display : display - ref;
+            };
+            std::stable_sort(past.begin(), past.end(),
+                             [&](std::uint32_t a, std::uint32_t b) {
+                                 return distance(a) < distance(b);
+                             });
+            std::stable_sort(future.begin(), future.end(),
+                             [&](std::uint32_t a, std::uint32_t b) {
+                                 return distance(a) < distance(b);
+                             });
+            if (!past.empty()) pic.l0 = referenceSlot[past.front()];
+            if (!future.empty()) {
+                pic.l1 = referenceSlot[future.front()];
+                pic.col = pic.l1;
+            }
+        }
+
+        order.push_back(pic);
+        if (type == PicType::B) continue; // disposable B: no DPB entry
+
+        const auto slot = slotCounter++ % slotCount;
+        referenceSlot[display] = slot;
+        referencePool.push_front(display);
+        if (referencePool.size() > slotCount) referencePool.pop_back();
+        if (type == PicType::IDR) nextFrameNum = 1u;
+        else ++nextFrameNum;
+    }
+    return order;
+}
+
+// Compatibility wrapper for the existing CLI.  Its boolean B mode is x264's
+// one-B, no-pyramid case; the generalized entry point above is used for
+// medium's multi-B and B-pyramid schedules.
+inline std::vector<Pic> buildSchedule(std::uint32_t frameCount, std::uint32_t gop,
+                                      std::uint32_t references, bool bFrames) {
+    if (bFrames) return buildX264Schedule(frameCount, gop, references, 1u, false);
+
+    std::vector<Pic> order;
+    order.reserve(frameCount);
+    for (std::uint32_t d = 0; d < frameCount; ++d) {
+        Pic pic{};
+        pic.display = d;
+        pic.b = false;
+        pic.frameNum = d % gop;
+        pic.poc = 0u;
+        pic.type = d % gop == 0u ? PicType::IDR : PicType::P;
+        order.push_back(pic);
+    }
+    return order;
 }

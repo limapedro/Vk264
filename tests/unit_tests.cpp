@@ -49,10 +49,11 @@ void testScheduleB() {
     const Pic& b = order[2];
     check(b.l1 == b.col, "B list1 == col slot");
     check(b.l0 != b.l1, "B list0 != list1");
-    // Anchors keep monotonic frame_num; the B repeats its next anchor's.
+    // Reference pictures increment frame_num; the disposable B reuses the
+    // value after the just-encoded P anchor, as in the x264 slice header.
     check(order[0].frameNum == 0 && order[1].frameNum == 1 && order[3].frameNum == 2,
           "anchor frame_num monotonic");
-    check(b.frameNum == 1, "B frame_num repeats following anchor");
+    check(b.frameNum == 2, "B frame_num follows the reference counter");
 }
 
 void testScheduleBPartialGop() {
@@ -62,6 +63,49 @@ void testScheduleBPartialGop() {
     const std::uint32_t expectDisplay[6] = {0, 2, 1, 3, 4, 5};
     for (int i = 0; i < 6; ++i) check(order[i].display == expectDisplay[i], "partial GOP order");
     check(!order.back().b, "last frame of short GOP is an anchor");
+}
+
+void testScheduleX264NonAdaptivePyramid() {
+    // Canonical core-164 trace for 12 frames, keyint 8, subme 7,
+    // b-adapt 0 and b-pyramid normal.  Each group is anchor, B-ref(s), B(s).
+    const auto order = buildX264Schedule(12, 8, 3, 3, true);
+    const std::uint32_t expectedDisplay[12] = {0, 4, 2, 1, 3, 7, 5, 6, 8, 11, 9, 10};
+    const PicType expectedType[12] = {
+        PicType::IDR, PicType::P, PicType::BRef, PicType::B,
+        PicType::B, PicType::P, PicType::BRef, PicType::B,
+        PicType::IDR, PicType::P, PicType::BRef, PicType::B,
+    };
+    const std::uint32_t expectedFrameNum[12] = {0, 1, 2, 3, 3, 3, 4, 5, 0, 1, 2, 3};
+    const std::uint32_t expectedPoc[12] = {0, 8, 4, 2, 6, 14, 10, 12, 0, 6, 2, 4};
+    check(order.size() == 12, "x264 non-adaptive schedule length");
+    for (std::size_t i = 0; i < order.size() && i < 12; ++i) {
+        check(order[i].display == expectedDisplay[i], "x264 non-adaptive encode order");
+        check(order[i].type == expectedType[i], "x264 non-adaptive slice type");
+        check(order[i].frameNum == expectedFrameNum[i], "x264 non-adaptive frame_num");
+        check(order[i].poc == expectedPoc[i], "x264 non-adaptive IDR-relative POC");
+    }
+}
+
+void testScheduleX264AdaptiveMediumTrace() {
+    // The default medium adaptive decision for the same fixture produces a
+    // shorter second minigop.  Supply those decided types explicitly; the
+    // scheduler must not invent a fixed GOP pattern.
+    const std::vector<PicType> types = {
+        PicType::IDR, PicType::B, PicType::BRef, PicType::B, PicType::P, PicType::B,
+        PicType::P, PicType::P, PicType::IDR, PicType::BRef, PicType::B, PicType::P,
+    };
+    const auto order = buildX264Schedule(12, 8, 3, 3, true, types);
+    const std::uint32_t expectedDisplay[12] = {0, 4, 2, 1, 3, 6, 5, 7, 8, 11, 9, 10};
+    const std::uint32_t expectedFrameNum[12] = {0, 1, 2, 3, 3, 3, 4, 4, 0, 1, 2, 3};
+    const std::uint32_t expectedPoc[12] = {0, 8, 4, 2, 6, 12, 10, 14, 0, 6, 2, 4};
+    check(order.size() == 12, "x264 adaptive medium schedule length");
+    for (std::size_t i = 0; i < order.size() && i < 12; ++i) {
+        check(order[i].display == expectedDisplay[i], "x264 adaptive medium encode order");
+        check(order[i].frameNum == expectedFrameNum[i], "x264 adaptive medium frame_num");
+        check(order[i].poc == expectedPoc[i], "x264 adaptive medium IDR-relative POC");
+    }
+    check(order[2].type == PicType::BRef && order[10].type == PicType::BRef,
+          "adaptive medium preserves explicit B-references");
 }
 
 void testPlannerConstant() {
@@ -347,6 +391,8 @@ int main() {
     testScheduleNoB();
     testScheduleB();
     testScheduleBPartialGop();
+    testScheduleX264NonAdaptivePyramid();
+    testScheduleX264AdaptiveMediumTrace();
     testPlannerConstant();
     testPlannerDuplicatePinning();
     testPlannerThrowsOnEmpty();
