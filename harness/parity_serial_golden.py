@@ -7,7 +7,8 @@ core-164 options used by harness/parity.py: QP 22, GOP 4, one thread, no B,
 scene-cut, AQ, weighted prediction, 8x8 DCT or deblocking. The veryfast cases
 also pin partitioned P analysis and level-dependent MV ranges at levels 1.1
 and 3.0. Ultrafast cases pin QP 22/30/38 with IDR and P pictures in both
-constrained and pure default-stream modes.
+constrained and pure default-stream modes. Superfast cases pin the same QP
+sweep for the constrained profile.
 """
 from __future__ import annotations
 
@@ -51,6 +52,12 @@ ULTRAFAST_PURE_QP_EXPECTED = {
     ("cabac", 30): (20473, "2715ae0e3955fa1503a2b9ba860afe15eef6e7393bb5bce5be7084984399ff3b"),
     ("cavlc", 38): (14892, "595e5727576ce8de4d60fbbeb60bab6a0c2e854d4d941faad1651d45f77412b1"),
     ("cabac", 38): (12916, "9e2756df8b762d376b12cbe1a9ca3b74d3da32b9e52c633ca9a3ad41e9f98a58"),
+}
+SUPERFAST_QP_EXPECTED = {
+    ("cavlc", 30): (24519, "8b6c86cb1283a895af7f56aa21e76a11795abe9b87960306fc25cf9711a3b830"),
+    ("cabac", 30): (20046, "0fbc9a47ce9716948f1eb705238f021f8aebe75a338c3773040d0733fc6d6a2a"),
+    ("cavlc", 38): (14401, "5e27842cf829ec9344f626a054df5ac0b63e8d60ef45617a307f02446a4b16f3"),
+    ("cabac", 38): (12702, "299c373c03c96c3445908698c7a9ea58d7f406f74c78c3a10ef6f433c3e7c99a"),
 }
 
 
@@ -127,6 +134,9 @@ def main():
             config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
             run_case(args, root, source, config, "ultrafast-pure", entropy, expected,
                      label=f"pure-qp{qp}")
+        for (entropy, qp), expected in SUPERFAST_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "superfast", entropy, expected, label=f"qp{qp}")
         level30_source = root / "input-level30.yuv"
         make_source(level30_source, *LEVEL30_CONFIG[:3], "motion")
         for (preset, entropy), expected in LEVEL30_EXPECTED.items():
