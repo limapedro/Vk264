@@ -1,0 +1,463 @@
+#include "rd_pixels.hpp"
+#include "rd_pixels_internal.hpp"
+#include "c_oracle.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+namespace {
+
+int checks = 0;
+int failures = 0;
+
+void expect(bool condition, const char* label, int id = -1) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::fprintf(stderr, "FAIL id=%d: %s\n", id, label);
+    }
+}
+
+void expect_eq(std::int64_t actual, std::int64_t expected, const char* label, int id = -1) {
+    ++checks;
+    if (actual != expected) {
+        ++failures;
+        std::fprintf(stderr, "FAIL id=%d: %s (got %lld, expected %lld)\n", id, label,
+                     static_cast<long long>(actual), static_cast<long long>(expected));
+    }
+}
+
+template <typename Function>
+void expect_invalid(Function&& function, const char* label, int id = -1) {
+    ++checks;
+    try {
+        function();
+    } catch (const std::exception&) {
+        return;
+    } catch (...) {
+        ++failures;
+        std::fprintf(stderr, "FAIL id=%d: %s (non-standard exception)\n", id, label);
+        return;
+    }
+    ++failures;
+    std::fprintf(stderr, "FAIL id=%d: %s (no exception)\n", id, label);
+}
+
+using Block = rd_pixels::detail::Block16;
+
+std::uint32_t hash_bytes(const std::uint8_t* data, std::size_t size) {
+    std::uint32_t hash = 2166136261u;
+    for (std::size_t i = 0; i < size; ++i)
+        hash = (hash ^ data[i]) * 16777619u;
+    return hash;
+}
+
+std::uint32_t hash_plane(const rd_pixels::Plane& plane) {
+    std::uint32_t hash = 2166136261u;
+    for (int y = 0; y < plane.height; ++y)
+        for (int x = 0; x < plane.width; ++x)
+            hash = (hash ^ plane.at(x, y)) * 16777619u;
+    return hash;
+}
+
+std::uint32_t hash_coefficients(const x264_rd::MbState& mb) {
+    std::uint32_t hash = 2166136261u;
+    for (int block = 0; block < 48; ++block)
+        for (int i = 0; i < 16; ++i)
+            hash = (hash ^ static_cast<std::uint32_t>(mb.luma4[0][block][i])) * 16777619u;
+    for (int channel = 0; channel < 2; ++channel)
+        for (int i = 0; i < 8; ++i)
+            hash = (hash ^ static_cast<std::uint32_t>(mb.chroma_dc[channel][i])) * 16777619u;
+    return hash;
+}
+
+std::uint32_t hash_cabac(const x264_rd::CabacState& state) {
+    std::uint32_t hash = 2166136261u;
+    for (int i = 0; i < 460; ++i)
+        hash = (hash ^ state.state[i]) * 16777619u;
+    return hash;
+}
+
+rd_pixels::Plane pattern_plane(int width, int height, int seed) {
+    rd_pixels::Plane plane(width, height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            plane.at(x, y) = static_cast<std::uint8_t>((seed + 17*x + 31*y + 7*x*y) % 256);
+    return plane;
+}
+
+rd_pixels::P16Input make_fixture() {
+    rd_pixels::P16Input input;
+    input.source_y = pattern_plane(16, 16, 3);
+    input.source_u = pattern_plane(8, 8, 9);
+    input.source_v = pattern_plane(8, 8, 17);
+
+    rd_pixels::Reference ref0;
+    ref0.y = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 11), 8);
+    ref0.u = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 23), 8);
+    ref0.v = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 29), 8);
+    rd_pixels::Reference ref1;
+    ref1.y = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 47), 8);
+    ref1.u = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 53), 8);
+    ref1.v = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 59), 8);
+    input.references = {ref0, ref1};
+    input.reference = 1;
+    input.mv = {5, -3};
+    input.mvp = {1, 1};
+    input.qp = 26;
+    return input;
+}
+
+OracleBlock to_c_oracle(const Block& block) {
+    OracleBlock result{};
+    std::copy(block.begin(), block.end(), result.v);
+    return result;
+}
+
+void expect_block_equal(const Block& actual, const OracleBlock& expected,
+                        const char* label, int id) {
+    ++checks;
+    if (!std::equal(actual.begin(), actual.end(), expected.v)) {
+        ++failures;
+        std::fprintf(stderr, "FAIL id=%d: %s\n", id, label);
+        for (int i = 0; i < 16; ++i) {
+            if (actual[i] != expected.v[i])
+                std::fprintf(stderr, "  index %d: C++=%d C=%d\n", i, actual[i], expected.v[i]);
+        }
+    }
+}
+
+void check_primitive_case(const Block& input, int qp, bool chroma, int id) {
+    const Block cpp_dct = rd_pixels::detail::dct4x4_oracle(input);
+    const OracleBlock c_input = to_c_oracle(input);
+    OracleBlock c_dct{};
+    rd_pixels_c_dct4x4(&c_input, &c_dct);
+    expect_block_equal(cpp_dct, c_dct, "C oracle DCT4x4", id);
+
+    const Block cpp_idct = rd_pixels::detail::idct4x4_oracle(cpp_dct);
+    OracleBlock c_idct{};
+    rd_pixels_c_idct4x4(&c_dct, &c_idct);
+    expect_block_equal(cpp_idct, c_idct, "C oracle IDCT4x4", id);
+
+    const Block cpp_scan = rd_pixels::detail::scan4_oracle(cpp_dct);
+    OracleBlock c_scan{};
+    rd_pixels_c_scan4(&c_dct, &c_scan);
+    expect_block_equal(cpp_scan, c_scan, "C oracle scan4", id);
+
+    Block cpp_quant = cpp_dct;
+    OracleBlock c_quant = c_dct;
+    const bool cpp_nz = rd_pixels::detail::quant4x4_oracle(cpp_quant, qp, chroma);
+    const int c_nz = rd_pixels_c_quant4x4(&c_quant, qp, chroma ? 1 : 0);
+    expect_eq(cpp_nz ? 1 : 0, c_nz, "C oracle quant nonzero", id);
+    expect_block_equal(cpp_quant, c_quant, "C oracle quant4x4", id);
+
+    rd_pixels::detail::dequant4x4_oracle(cpp_quant, qp, chroma);
+    rd_pixels_c_dequant4x4(&c_quant, qp, chroma ? 1 : 0);
+    expect_block_equal(cpp_quant, c_quant, "C oracle dequant4x4", id);
+
+    const int cpp_score = rd_pixels::detail::decimate_score_oracle(cpp_scan.data(), 16);
+    const int c_score = rd_pixels_c_decimate_score(c_scan.v, 16);
+    expect_eq(cpp_score, c_score, "C oracle decimate score", id);
+}
+
+void test_c_oracle_primitives() {
+    const int qps[] = {0, 1, 6, 12, 24, 26, 30, 51};
+    int id = 100;
+    for (int pattern = 0; pattern < 6; ++pattern) {
+        Block input{};
+        for (int i = 0; i < 16; ++i)
+            input[i] = ((pattern * 53 + i * 29 + 17) % 511) - 255;
+        for (int qp : qps) {
+            check_primitive_case(input, qp, false, id++);
+            check_primitive_case(input, qp, true, id++);
+        }
+    }
+}
+
+void check_mc_case(const rd_pixels::Plane& reference, rd_pixels::MV mv,
+                   bool chroma, int id) {
+    const int size = chroma ? 8 : 16;
+    rd_pixels::Plane cpp_destination(size, size);
+    if (chroma)
+        rd_pixels::detail::mc_chroma_oracle(reference, mv, cpp_destination);
+    else
+        rd_pixels::detail::mc_luma_oracle(reference, mv, cpp_destination);
+    std::vector<std::uint8_t> c_destination(size * size, 0);
+    if (chroma)
+        rd_pixels_c_mc_chroma(reference.pixels.data(), reference.width, reference.height,
+                              reference.stride, reference.padding, mv.x, mv.y,
+                              c_destination.data());
+    else
+        rd_pixels_c_mc_luma(reference.pixels.data(), reference.width, reference.height,
+                            reference.stride, reference.padding, mv.x, mv.y,
+                            c_destination.data());
+    ++checks;
+    bool equal = true;
+    for (int y = 0; y < size && equal; ++y)
+        for (int x = 0; x < size; ++x) {
+            if (cpp_destination.at(x, y) != c_destination[y * size + x]) {
+                equal = false;
+                std::fprintf(stderr, "FAIL id=%d: C oracle MC at %d,%d got %d expected %d\n",
+                             id, x, y, cpp_destination.at(x, y), c_destination[y * size + x]);
+                break;
+            }
+        }
+    if (!equal)
+        ++failures;
+}
+
+void test_c_oracle_mc() {
+    const rd_pixels::Plane luma = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 71), 8);
+    const rd_pixels::Plane chroma = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 83), 8);
+    const rd_pixels::MV mvs[] = {
+        {0,0}, {4,0}, {-4,0}, {1,0}, {-1,0}, {2,2}, {-2,-2},
+        {3,3}, {-3,-3}, {5,-3}, {7,7}, {-7,-7}, {15,-15}, {-15,15}
+    };
+    int id = 1000;
+    for (rd_pixels::MV mv : mvs) {
+        check_mc_case(luma, mv, false, id++);
+        check_mc_case(chroma, mv, true, id++);
+    }
+}
+
+void check_rd_rounding(const rd_pixels::P16RdResult& result, int id) {
+    std::int64_t expected_bit_cost = 0;
+    if (result.mode == rd_pixels::EntropyMode::Cavlc) {
+        expected_bit_cost = static_cast<std::int64_t>(
+            (static_cast<std::uint64_t>(result.cavlc.bits) *
+             static_cast<std::uint64_t>(result.lambda2) + 128) >> 8);
+        expect_eq(result.rd.bits, result.cavlc.bits, "selected CAVLC bit count", id);
+    } else {
+        expected_bit_cost = static_cast<std::int64_t>(
+            (static_cast<std::uint64_t>(result.cabac.f8_bits_encoded) *
+             static_cast<std::uint64_t>(result.lambda2) + 32768) >> 16);
+        expect_eq(result.rd.f8_bits, result.cabac.f8_bits_encoded,
+                  "selected CABAC fixed-point bit count", id);
+    }
+    expect_eq(result.rd.bit_cost, expected_bit_cost, "independent RD bit rounding", id);
+    const std::int64_t expected_cost = std::min<std::int64_t>(
+        result.ssd + expected_bit_cost, x264_rd::COST_MAX);
+    expect_eq(result.rd.cost, expected_cost, "SSD plus entropy bit cost", id);
+}
+
+void test_pattern_golden() {
+    const rd_pixels::P16Input input = make_fixture();
+    const auto cavlc = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    const auto cabac = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
+    const int id = 2000;
+
+    expect_eq(cavlc.cbp_luma, 15, "pattern CBP luma", id);
+    expect_eq(cavlc.cbp_chroma, 2, "pattern CBP chroma", id);
+    expect_eq(cavlc.mb.cbp, 1583, "pattern packed CBP/NNZ", id);
+    expect_eq(cavlc.chroma_qp, 26, "pattern chroma QP", id);
+    expect_eq(cavlc.lambda2, 5851, "pattern lambda2", id);
+    expect_eq(cavlc.ssd_luma, 8056, "pattern luma SSD", id);
+    expect_eq(cavlc.ssd_chroma_u, 1661, "pattern U SSD", id);
+    expect_eq(cavlc.ssd_chroma_v, 2087, "pattern V SSD", id);
+    expect_eq(cavlc.ssd, 11804, "pattern total SSD with no-psy offset", id);
+    expect_eq(hash_plane(cavlc.prediction.y), 0xe2df0587u, "pattern prediction Y hash", id);
+    expect_eq(hash_plane(cavlc.prediction.u), 0x597178aau, "pattern prediction U hash", id);
+    expect_eq(hash_plane(cavlc.prediction.v), 0xabdd3bfeu, "pattern prediction V hash", id);
+    expect_eq(hash_plane(cavlc.reconstructed_y), 0x18e4394fu, "pattern reconstruction Y hash", id);
+    expect_eq(hash_plane(cavlc.reconstructed_u), 0x73c4f5bcu, "pattern reconstruction U hash", id);
+    expect_eq(hash_plane(cavlc.reconstructed_v), 0xd4506cb8u, "pattern reconstruction V hash", id);
+    expect_eq(hash_coefficients(cavlc.mb), 0x3b12c073u, "pattern coefficient hash", id);
+    expect_eq(cavlc.cavlc.bits, 2226, "pattern CAVLC bits", id);
+    expect_eq(cavlc.cavlc.bit_length, 2226, "pattern CAVLC unaligned length", id);
+    expect_eq(cavlc.cavlc.bytes.size(), 279, "pattern CAVLC byte count", id);
+    expect_eq(hash_bytes(cavlc.cavlc.bytes.data(), cavlc.cavlc.bytes.size()),
+              0xd4bbe324u, "pattern CAVLC RBSP hash", id);
+    expect_eq(cabac.cabac.f8_bits_encoded, 612808, "pattern CABAC f8 bits", id);
+    expect_eq(hash_cabac(cabac.cabac), 0xbdba1b64u, "pattern CABAC state hash", id);
+    expect_eq(cavlc.rd.cost, 62680, "pattern CAVLC RD cost", id);
+    expect_eq(cabac.rd.cost, 66515, "pattern CABAC RD cost", id);
+    expect(!cavlc.luma_decimated && !cavlc.chroma_dc_only && !cavlc.chroma_early_terminated,
+           "pattern takes full residual path", id);
+    check_rd_rounding(cavlc, id);
+    check_rd_rounding(cabac, id);
+    expect_eq(hash_plane(cabac.reconstructed_y), hash_plane(cavlc.reconstructed_y),
+              "entropy mode does not change reconstruction", id);
+    expect_eq(cabac.ssd, cavlc.ssd, "entropy mode does not change SSD", id);
+}
+
+rd_pixels::P16Input make_zero_fixture() {
+    rd_pixels::P16Input input = make_fixture();
+    const auto prediction = rd_pixels::motion_compensate_p16(input);
+    input.source_y = prediction.y;
+    input.source_u = prediction.u;
+    input.source_v = prediction.v;
+    return input;
+}
+
+void test_zero_and_early_chroma() {
+    const auto zero_cavlc = rd_pixels::produce_p16_rd(
+        make_zero_fixture(), rd_pixels::EntropyMode::Cavlc);
+    const auto zero_cabac = rd_pixels::produce_p16_rd(
+        make_zero_fixture(), rd_pixels::EntropyMode::Cabac);
+    const int id = 3000;
+    expect_eq(zero_cavlc.cbp_luma, 0, "zero residual CBP luma", id);
+    expect_eq(zero_cavlc.cbp_chroma, 0, "zero residual CBP chroma", id);
+    expect_eq(zero_cavlc.mb.cbp, 0, "zero residual packed CBP", id);
+    expect_eq(zero_cavlc.ssd, 0, "zero residual measured SSD", id);
+    expect_eq(hash_plane(zero_cavlc.reconstructed_y), hash_plane(zero_cavlc.prediction.y),
+              "zero residual reconstruction Y", id);
+    expect_eq(hash_coefficients(zero_cavlc.mb), 0x3f07b505u, "zero residual coefficient hash", id);
+    expect_eq(zero_cavlc.cavlc.bits, 17, "zero residual CAVLC bits", id);
+    expect_eq(zero_cabac.cabac.f8_bits_encoded, 5501, "zero residual CABAC f8 bits", id);
+    expect_eq(zero_cavlc.rd.cost, 389, "zero residual CAVLC RD", id);
+    expect_eq(zero_cabac.rd.cost, 491, "zero residual CABAC RD", id);
+    expect(zero_cavlc.chroma_early_terminated, "zero residual exercises chroma early termination", id);
+    check_rd_rounding(zero_cavlc, id);
+    check_rd_rounding(zero_cabac, id);
+
+    // Constant residuals exercise the early chroma DC-only path and a case
+    // where the reconstructed planes happen to equal the source exactly.
+    rd_pixels::P16Input input = make_fixture();
+    input.reference = 0;
+    input.mv = {0, 0};
+    input.qp = 26;
+    input.references[0].y = rd_pixels::Plane(32, 32, 8, 100);
+    input.references[0].u = rd_pixels::Plane(16, 16, 8, 120);
+    input.references[0].v = rd_pixels::Plane(16, 16, 8, 140);
+    input.source_y = rd_pixels::Plane(16, 16, 0, 103);
+    input.source_u = rd_pixels::Plane(8, 8, 0, 123);
+    input.source_v = rd_pixels::Plane(8, 8, 0, 137);
+    const auto dc = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    expect_eq(dc.cbp_luma, 15, "constant residual CBP luma", id + 10);
+    expect_eq(dc.cbp_chroma, 1, "constant residual DC-only chroma CBP", id + 10);
+    expect_eq(dc.ssd, 0, "constant residual exact reconstruction SSD", id + 10);
+    expect_eq(dc.cavlc.bits, 99, "constant residual CAVLC bits", id + 10);
+    expect_eq(dc.rd.cost, 2263, "constant residual CAVLC RD", id + 10);
+    expect(dc.chroma_dc_only && dc.chroma_early_terminated,
+           "constant residual takes early DC-only path", id + 10);
+}
+
+void test_qp_decimation_and_determinism() {
+    const rd_pixels::P16Input input = make_fixture();
+    rd_pixels::P16Input high = input;
+    high.qp = 51;
+    const auto high_result = rd_pixels::produce_p16_rd(high, rd_pixels::EntropyMode::Cavlc);
+    const int id = 4000;
+    expect_eq(high_result.chroma_qp, 39, "QP51 chroma QP mapping", id);
+    expect_eq(high_result.cbp_luma, 8, "QP51 luma decimation CBP", id);
+    expect_eq(high_result.cbp_chroma, 2, "QP51 chroma CBP", id);
+    expect_eq(high_result.mb.cbp, 1576, "QP51 packed CBP/NNZ", id);
+    expect_eq(high_result.ssd, 2214290, "QP51 measured SSD", id);
+    expect_eq(high_result.cavlc.bits, 391, "QP51 CAVLC bits", id);
+    expect_eq(high_result.rd.cost, 5097054, "QP51 CAVLC RD", id);
+    expect(high_result.luma_decimated, "QP51 exercises luma decimation", id);
+    check_rd_rounding(high_result, id);
+
+    const int qps[] = {0, 1, 6, 12, 18, 24, 26, 30, 39, 51};
+    for (int qp : qps) {
+        rd_pixels::P16Input current = input;
+        current.qp = qp;
+        const auto first = rd_pixels::produce_p16_rd(current, rd_pixels::EntropyMode::Cavlc);
+        const auto second = rd_pixels::produce_p16_rd(current, rd_pixels::EntropyMode::Cavlc);
+        expect_eq(first.ssd, second.ssd, "deterministic SSD", id + qp);
+        expect_eq(first.cavlc.bits, second.cavlc.bits, "deterministic CAVLC", id + qp);
+        expect_eq(hash_plane(first.reconstructed_y), hash_plane(second.reconstructed_y),
+                  "deterministic reconstruction", id + qp);
+        expect_eq(hash_coefficients(first.mb), hash_coefficients(second.mb),
+                  "deterministic coefficients", id + qp);
+    }
+}
+
+void test_references_and_profile() {
+    rd_pixels::P16Input input = make_fixture();
+    const int id = 5000;
+    expect_eq(rd_pixels::kSubme, 6, "subme=6 profile", id);
+    // --no-psy clears b_psy and selects offset 256.  --psy-rd 0:0 alone does
+    // not clear b_psy in this snapshot and must not be used as this oracle.
+    expect_eq(rd_pixels::kNoPsyChromaLambda2Offset, 256, "no-psy chroma offset", id);
+    expect_eq(rd_pixels::kP16Profile.psy_enabled, 0, "profile psy disabled", id);
+    // subme=6 is below the snapshot's subme>=9 deblock-RDO condition.
+    expect_eq(rd_pixels::kP16Profile.deblock_rdo, 0, "profile deblock RDO disabled", id);
+    expect_eq(rd_pixels::kP16Profile.weighted_prediction, 0, "profile weighted prediction disabled", id);
+    expect_eq(rd_pixels::kP16Profile.transform_8x8, 0, "profile 4x4 transform", id);
+
+    const auto second = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    expect_eq(second.mb.fref[0], 2, "two-reference count", id);
+    expect_eq(second.mb.ref[0][x264_rd::cache_index(x264_rd::scan8(0))], 1,
+              "selected second reference cache", id);
+    expect_eq(second.mb.mvd[0][0][0], 4, "MVD x", id);
+    expect_eq(second.mb.mvd[0][0][1], -4, "MVD y", id);
+
+    input.reference = 0;
+    const auto first = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    expect(hash_plane(first.prediction.y) != hash_plane(second.prediction.y),
+           "reference selection changes real pixels", id);
+    expect_eq(first.mb.ref[0][x264_rd::cache_index(x264_rd::scan8(0))], 0,
+              "selected first reference cache", id);
+    input.references.resize(1);
+    const auto one = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
+    expect_eq(one.mb.fref[0], 1, "one-reference count", id);
+
+    static constexpr int expected_chroma_qp[52] = {
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,
+        29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39
+    };
+    for (int qp = 0; qp <= 51; ++qp)
+        expect_eq(rd_pixels::chroma_qp_for_luma_qp(qp), expected_chroma_qp[qp],
+                  "chroma QP mapping table", id + qp);
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_c_oracle_primitives();
+        test_c_oracle_mc();
+        test_pattern_golden();
+        test_zero_and_early_chroma();
+        test_qp_decimation_and_determinism();
+        test_references_and_profile();
+        // Invalid-input checks are kept separate so a fixture error cannot be
+        // mistaken for a successful boundary test.
+        rd_pixels::P16Input input = make_fixture();
+        input.references.clear();
+        expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
+                       "empty references rejected", 6000);
+        input = make_fixture();
+        input.references.push_back(input.references[0]);
+        expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
+                       "three references rejected", 6001);
+        input = make_fixture();
+        input.reference = 2;
+        expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
+                       "reference index rejected", 6002);
+        input = make_fixture();
+        input.qp = 52;
+        expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
+                       "QP upper bound rejected", 6003);
+        input = make_fixture();
+        input.source_y = rd_pixels::Plane(15, 16);
+        expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
+                       "source dimensions rejected", 6004);
+        input = make_fixture();
+        input.references[1].y = rd_pixels::Plane(16, 16);
+        input.mv = {4, 0};
+        expect_invalid([&] { rd_pixels::motion_compensate_p16(input); },
+                       "missing reference border rejected", 6005);
+        expect_invalid([] { rd_pixels::chroma_qp_for_luma_qp(-1); },
+                       "negative chroma QP rejected", 6006);
+        expect_invalid([] { rd_pixels::chroma_qp_for_luma_qp(52); },
+                       "large chroma QP rejected", 6007);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "rd_pixels_cpu fatal exception: %s\n", error.what());
+        return 2;
+    }
+
+    if (failures) {
+        std::printf("rd_pixels_cpu: FAIL checks=%d failures=%d\n", checks, failures);
+        return 1;
+    }
+    std::printf("rd_pixels_cpu: PASS checks=%d failures=0 groups=7\n", checks);
+    return 0;
+}
