@@ -156,6 +156,10 @@ inline std::vector<Pic> buildX264Schedule(
     // feature and must not be inferred from this boolean wrapper.
     const std::uint32_t dpbSize = gop == 1u ? 0u : std::min<std::uint32_t>(16u,
         std::max({references, 1u + reorderFrames, bPyramid ? 4u : 1u, 1u}));
+    const std::uint32_t spsRefFrames = std::min<std::uint32_t>(16u, dpbSize);
+    const std::uint32_t maxFrameNum = spsRefFrames * (bPyramid ? 2u : 1u) + 1u;
+    int log2MaxFrameNum = 4;
+    while ((1 << log2MaxFrameNum) <= static_cast<int>(maxFrameNum)) ++log2MaxFrameNum;
     std::uint32_t slotCounter = 0u;
     std::uint32_t nextFrameNum = 0u;
     std::uint32_t lastIdr = 0u;
@@ -178,6 +182,7 @@ inline std::vector<Pic> buildX264Schedule(
         pic.refInfo = x264_reference::buildPictureReferenceInfo(
             dpb, referenceHistory, display, static_cast<std::int32_t>(pic.poc),
             references, maxList1References, true);
+        x264_reference::applyReferenceReorder(pic.refInfo, pic.frameNum, log2MaxFrameNum, pic.b);
 
         if (pic.b) {
             std::vector<std::uint32_t> past, future;
@@ -211,7 +216,7 @@ inline std::vector<Pic> buildX264Schedule(
         referenceSlot[display] = slot;
         referencePool.push_front(display);
         if (referencePool.size() > slotCount) referencePool.pop_back();
-        dpb.push_back({display, slot, static_cast<std::int32_t>(pic.poc)});
+        dpb.push_back({display, slot, static_cast<std::int32_t>(pic.poc), pic.frameNum});
         if (dpb.size() > dpbSize) dpb.erase(dpb.begin());
         if (type == PicType::IDR) nextFrameNum = 1u;
         else ++nextFrameNum;

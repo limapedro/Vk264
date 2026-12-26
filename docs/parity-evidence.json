@@ -1737,6 +1737,14 @@
     },
     "note": "Constrained native encoder checkpoint only. Default medium still lacks subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and broader full-stream coverage."
   },
+  "reference_reorder_metadata": {
+    "status": "host_metadata_unit_test_pass",
+    "full_medium_parity": false,
+    "shader_integration": false,
+    "scenarios": 3,
+    "coverage": "pre-limit reorder detection, P/B default-order rules, packed idc/arg operations, and zero-difference masking",
+    "note": "Host-side x264 reference-list reorder metadata foundation only. P/B prediction addressing and slice-header integration remain pending; no stream parity claim."
+  },
   "b_direct_upstream_oracle": {
     "status": "component_oracle_pass",
     "full_medium_parity": false,

@@ -457,6 +457,45 @@ void testReferenceListMetadata() {
     check(limited.list[0].count == 1 && limited.list[1].count == 1,
           "reference and reorder limits are applied after sorting");
 
+    check(x264ReferenceMetadataWords == 358, "reference metadata includes reorder flags and operations");
+    {
+        PictureReferenceInfo info;
+        auto& l0 = info.list[0];
+        l0.availableCount = 3;
+        l0.count = 2; // the third entry must still participate in reorder detection
+        l0.entries[0].poc = 6; l0.entries[0].frameNum = 2;
+        l0.entries[1].poc = 4; l0.entries[1].frameNum = 3;
+        l0.entries[2].poc = 5; l0.entries[2].frameNum = 4;
+        auto& l1 = info.list[1];
+        l1.availableCount = l1.count = 2;
+        l1.entries[0].poc = 8; l1.entries[0].frameNum = 1;
+        l1.entries[1].poc = 10; l1.entries[1].frameNum = 2;
+        applyReferenceReorder(info, 5, 4, true);
+        check(info.reorderFlags[0] == 1 && info.reorderFlags[1] == 0,
+              "B reorder detection uses pre-limit POC order and list-specific defaults");
+        check(info.reorderOps[0][0] == 2 && info.reorderOps[0][1] == 0x10000u,
+              "B reorder operations use frame_num deltas and idc");
+        const auto reorderedPacked = packPictureReferenceInfo(info);
+        check(reorderedPacked[324] == 1 && reorderedPacked[326] == 2 &&
+              reorderedPacked[327] == 0x10000u,
+              "BAux metadata packs reorder flags and operations");
+        l0.entries[0].frameNum = 5;
+        applyReferenceReorder(info, 5, 4, true);
+        check((info.reorderOps[0][0] & 0xffffu) == 15,
+              "zero frame_num difference uses the masked -1 argument");
+    }
+    {
+        PictureReferenceInfo info;
+        auto& l0 = info.list[0];
+        l0.availableCount = l0.count = 2;
+        l0.entries[0].frameNum = 2;
+        l0.entries[1].frameNum = 4;
+        applyReferenceReorder(info, 5, 4, false);
+        check(info.reorderFlags[0] == 1 && info.reorderOps[0][0] == 2 &&
+              info.reorderOps[0][1] == 0x10001u,
+              "P reorder detection and operations use frame_num order");
+    }
+
     history[4].list[0].entries[0].poc = 4;
     const auto spatial = buildPictureReferenceInfo(dpb, history, 3, 6, 3, 2, false);
     check(!spatial.directSpatial, "matching first L0 POC preserves requested temporal direct");

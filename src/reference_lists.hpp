@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace x264_reference {
@@ -17,17 +18,22 @@ struct ReferenceListEntry {
     std::uint32_t display = x264InvalidReference;
     std::uint32_t slot = x264InvalidReference;
     std::int32_t poc = 0;
+    std::uint32_t frameNum = 0;
 };
 
 struct ReferenceListInfo {
     std::array<ReferenceListEntry, x264MaxReferenceCount> entries{};
     std::uint32_t count = 0;
+    // Number of sorted entries before the active-list limit.  x264 checks
+    // reorder before limiting, but emits operations for the limited list.
+    std::uint32_t availableCount = 0;
 };
 
 struct ReferencePicture {
     std::uint32_t display = 0;
     std::uint32_t slot = 0;
     std::int32_t poc = 0;
+    std::uint32_t frameNum = 0;
 };
 
 struct PictureReferenceInfo {
@@ -42,6 +48,9 @@ struct PictureReferenceInfo {
     std::array<std::int32_t, 16> colList0Poc{};
     std::uint32_t colList0Count = 0;
     bool directSpatial = true;
+    // ref_pic_list_modification flags and packed (idc<<16)|arg operations.
+    std::array<std::uint32_t, 2> reorderFlags{};
+    std::array<std::array<std::uint32_t, x264MaxReferenceCount>, 2> reorderOps{};
 
     PictureReferenceInfo() {
         colToList0.fill(-2);
@@ -52,7 +61,9 @@ struct PictureReferenceInfo {
     }
 };
 
-inline constexpr std::uint32_t x264ReferenceMetadataWords = 68 + 256;
+inline constexpr std::uint32_t x264ReferenceMetadataWords = 68 + 256 + 2 + 2 * 16;
+inline constexpr std::uint32_t x264ReorderFlagsOffset = 324;
+inline constexpr std::uint32_t x264ReorderOpsOffset = 326;
 
 // BAux metadata relative words: counts, L0/L1 slots, colToList0, temporal
 // scales, and the 16x16 implicit bipred-weight table.  The host places this
@@ -73,6 +84,11 @@ packPictureReferenceInfo(const PictureReferenceInfo& info) {
         out[52 + i] = static_cast<std::uint32_t>(info.temporalScale[i]);
     for (std::uint32_t i = 0; i < 256; ++i)
         out[68 + i] = static_cast<std::uint32_t>(info.bipredWeight[i]);
+    for (std::uint32_t list = 0; list < 2; ++list) {
+        out[x264ReorderFlagsOffset + list] = info.reorderFlags[list];
+        for (std::uint32_t i = 0; i < x264MaxReferenceCount; ++i)
+            out[x264ReorderOpsOffset + list * x264MaxReferenceCount + i] = info.reorderOps[list][i];
+    }
     return out;
 }
 
@@ -154,12 +170,14 @@ inline PictureReferenceInfo buildPictureReferenceInfo(
             list == 0 ? frameReferences : maxList1References,
             x264MaxReferenceCount);
         auto& output = result.list[list];
-        output.count = static_cast<std::uint32_t>(std::min<std::size_t>(
-            limit, selected.size()));
-        for (std::uint32_t i = 0; i < output.count; ++i) {
+        output.availableCount = static_cast<std::uint32_t>(std::min<std::size_t>(
+            selected.size(), x264MaxReferenceCount));
+        output.count = std::min(limit, output.availableCount);
+        for (std::uint32_t i = 0; i < output.availableCount; ++i) {
             output.entries[i].display = selected[i].display;
             output.entries[i].slot = selected[i].slot;
             output.entries[i].poc = selected[i].poc;
+            output.entries[i].frameNum = selected[i].frameNum;
         }
     }
 
@@ -200,6 +218,45 @@ inline PictureReferenceInfo buildPictureReferenceInfo(
         }
     }
     return result;
+}
+
+// Match encoder.c reference_check_reorder() followed by slice_header_init()'s
+// ref_pic_list_order construction.  The sorted list is checked before active
+// list limits; operations are emitted only for the limited active entries.
+inline void applyReferenceReorder(PictureReferenceInfo& info,
+                                  std::uint32_t currentFrameNum,
+                                  int log2MaxFrameNum, bool isB) {
+    info.reorderFlags.fill(0);
+    for (auto& operations : info.reorderOps) operations.fill(0);
+    if (log2MaxFrameNum < 1 || log2MaxFrameNum > 31) return;
+    const std::uint32_t mask = (std::uint32_t(1) << log2MaxFrameNum) - 1u;
+    const int listCount = isB ? 2 : 1;
+    for (int list = 0; list < listCount; ++list) {
+        const auto& listInfo = info.list[list];
+        const std::uint32_t available = listInfo.availableCount ? listInfo.availableCount : listInfo.count;
+        bool reorder = false;
+        for (std::uint32_t i = 0; i + 1 < available; ++i) {
+            const int frameDifference = static_cast<int>(listInfo.entries[i + 1].frameNum) -
+                                        static_cast<int>(listInfo.entries[i].frameNum);
+            const int pocDifference = listInfo.entries[i + 1].poc - listInfo.entries[i].poc;
+            if ((!isB && frameDifference > 0) ||
+                (isB && ((list == 0 && pocDifference > 0) || (list == 1 && pocDifference < 0)))) {
+                reorder = true;
+                break;
+            }
+        }
+        info.reorderFlags[list] = reorder ? 1u : 0u;
+        if (!reorder) continue;
+        std::uint32_t predictedFrameNum = currentFrameNum;
+        for (std::uint32_t i = 0; i < listInfo.count; ++i) {
+            const int difference = static_cast<int>(listInfo.entries[i].frameNum) -
+                                   static_cast<int>(predictedFrameNum);
+            const int argument = std::abs(difference) - 1;
+            info.reorderOps[list][i] = (difference > 0 ? 0x10000u : 0u) |
+                                       (static_cast<std::uint32_t>(argument) & mask);
+            predictedFrameNum = listInfo.entries[i].frameNum;
+        }
+    }
 }
 
 } // namespace x264_reference
