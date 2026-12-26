@@ -7,8 +7,10 @@
 // Input binding 0: 32 uint32 words per case.
 //   [0] operation: 0=in-search {2,2}, 1=final {0,0}
 //   [1..2] initial MV (quarter-pel)  [3] initial cost  [4] initial costMv
-//   [5..6] MVP (quarter-pel)         [7] refCost (reported only)
+//   [5..6] MVP (quarter-pel)         [7] refCost (final P16 subtraction)
 //   [8] threshold                    [9] thresholdEnabled
+// Operation 0 starts with cost excluding refCost; operation 1 starts with
+// the winner cost including refCost.
 //   [10..11] minQpel                 [12..13] maxQpel
 //   [14] ref index (reported only)   [15..31] unused
 // Output binding 1: 8 uint32 words per case:
@@ -130,6 +132,7 @@ void main() {
     state.cost = int(inputWords[base + 3u]);
     state.costMv = int(inputWords[base + 4u]);
     ivec2 mvp = ivec2(int(inputWords[base + 5u]), int(inputWords[base + 6u]));
+    int refCost = int(inputWords[base + 7u]);
     int threshold = int(inputWords[base + 8u]);
     bool thresholdEnabled = int(inputWords[base + 9u]) != 0;
     ivec2 minQpel = ivec2(int(inputWords[base + 10u]), int(inputWords[base + 11u]));
@@ -140,7 +143,9 @@ void main() {
         refine(state, mvp, minQpel, maxQpel, 2, 2, false,
                thresholdEnabled, threshold, earlyExit);
     } else {
-        // subme=6 final row is {0,0}; P16 does not subtract refCost.
+        // PIXEL_16x16=0 <= PIXEL_8x8=3: x264_me_refine_qpel subtracts
+        // i_ref_cost before the subme=6 {0,0} refine epilogue.
+        state.cost -= refCost;
         refine(state, mvp, minQpel, maxQpel, 0, 0, true,
                false, threshold, earlyExit);
     }
@@ -152,6 +157,6 @@ void main() {
     outputWords[outBase + 3u] = uint(state.costMv);
     outputWords[outBase + 4u] = uint(earlyExit ? 1 : 0);
     outputWords[outBase + 5u] = uint(threshold);
-    outputWords[outBase + 6u] = uint(inputWords[base + 7u]);
+    outputWords[outBase + 6u] = uint(refCost);
     outputWords[outBase + 7u] = uint(operation);
 }

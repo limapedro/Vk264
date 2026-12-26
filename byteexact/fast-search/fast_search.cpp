@@ -385,9 +385,11 @@ MultiResult searchP16(const std::vector<RefInput>& inputs, CostModel& model,
 
 MeState finalRefineQpelP16(const RefInput& input, MeState state, CostModel& model,
                            Trace* trace) {
-    // x264_me_refine_qpel reads {0,0} for subme=6.  P16 does not subtract
-    // i_ref_cost (that is only for i_pixel <= PIXEL_8x8), and b_refine_qpel
-    // suppresses the SATD reseed and threshold path.
+    // PIXEL_16x16 is 0 and PIXEL_8x8 is 3, so x264_me_refine_qpel
+    // subtracts i_ref_cost for P16 before calling refine_subpel.  The input
+    // state is the winner cost including refCost.  The {0,0} row then leaves
+    // the MV unchanged, and b_refine_qpel suppresses reseed/threshold work.
+    state.cost -= input.refCost;
     RefineOutcome outcome = refineImplWithModel(
         input, model, state, kFinalHpelIterations, kFinalQpelIterations,
         true, nullptr, trace);

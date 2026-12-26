@@ -85,7 +85,7 @@ void expectEval(const Trace& trace, std::size_t index, Phase phase, MV mv,
     CHECK(e.ref == 0);
 }
 
-void testIterationRowAndFinalNoOp() {
+void testIterationRowAndFinalRefCost() {
     CHECK(fast_search::kSubme6 == 6);
     CHECK(fast_search::kFinalHpelIterations == 0);
     CHECK(fast_search::kFinalQpelIterations == 0);
@@ -105,8 +105,8 @@ void testIterationRowAndFinalNoOp() {
     Trace trace;
     MeState result = fast_search::finalRefineQpelP16(input, state, model, &trace);
 
-    CHECK(result.mv == state.mv);
-    CHECK(result.cost == state.cost); // P16 does not subtract i_ref_cost
+    CHECK(result.mv == V(7, -5)); // unchanged MV with nonzero refCost
+    CHECK(result.cost == 1184);   // 1234 - 50: P16 subtracts i_ref_cost
     CHECK(result.costMv == 17);
     CHECK(trace.empty());
 }
@@ -436,7 +436,7 @@ void testDeterministicSweep() {
             refs[result.bestRef], winner, model, &finalTrace);
         CHECK(finalTrace.empty());
         CHECK(final.mv == winner.mv);
-        CHECK(final.cost == winner.cost);
+        CHECK(final.cost == winner.cost - refs[result.bestRef].refCost);
         CHECK(final.costMv == model.motionCost(result.bestRef, winner.mv, refs[result.bestRef].mvp));
     }
 }
@@ -445,7 +445,7 @@ void testDeterministicSweep() {
 
 int main() {
     try {
-        testIterationRowAndFinalNoOp();
+        testIterationRowAndFinalRefCost();
         testRefineScheduleAndDirectionGate();
         testThreshold();
         testFullHexAndPredictors();

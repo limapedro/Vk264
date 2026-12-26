@@ -26,10 +26,12 @@ The reference follows `x264-vulkan/encoder/me.c` and the P16 caller in
   threshold before the search, adds it back afterward, adds it to `m.cost`,
   and uses strict `<` for the winner (`analyse.c:1260-1314`).  Exact total
   ties therefore keep the earliest reference.
-- `x264_me_refine_qpel` reads the first pair `{0,0}` at subme=6.  For P16 it
-  performs no half-pel or quarter-pel distortion evaluations and does not
-  take the `i_pixel <= PIXEL_8x8` reference-cost subtraction.  Its normal
-  epilogue still refreshes `cost_mv` (`me.c:801-810`, `me.c:985-992`).
+- `x264_me_refine_qpel` reads the first pair `{0,0}` at subme=6.  Since
+  `PIXEL_16x16=0 <= PIXEL_8x8=3`, P16 subtracts `i_ref_cost` before the
+  zero-iteration epilogue.  It performs no half-pel or quarter-pel distortion
+  evaluations and leaves the MV unchanged; the resulting cost excludes
+  `i_ref_cost`, and the normal epilogue still refreshes `cost_mv`
+  (`me.c:801-810`, `me.c:985-992`).
 
 The current `shaders/faster.glsl` is a subme=4 profile and is not copied or
 modified here.  Its final two-qpel-iteration path is deliberately not used as
@@ -40,7 +42,7 @@ the subme=6 rule.
 - `fast_search.hpp` — public types and the standalone API.
 - `fast_search.cpp` — CPU implementation of predictor handling, HEX, in-search
   refinement, one/two-reference selection, threshold handling, and the final
-  no-op helper.
+  zero-iteration/ref-cost-subtraction helper.
 - `fast_search_test.cpp` — dependency-free targeted and deterministic tests.
 - `fast_search_refine.comp` — optional syntax-only GLSL companion for the
   refinement helper, using an analytic synthetic cost; it is not a complete
@@ -113,7 +115,8 @@ no Vulkan dispatch is part of this milestone.
 
 The test executable covers:
 
-1. The `{0,0,2,2}` row and the zero-evaluation final P16 helper.
+1. The `{0,0,2,2}` row and the zero-evaluation final P16 helper, including
+   nonzero refCost subtraction with an unchanged MV.
 2. Exact half-pel/SATD/quarter-pel trace order, two iterations, and the
    opposite-direction gate.
 3. Strict threshold early-exit/tightening boundaries and preservation of
@@ -121,8 +124,8 @@ The test executable covers:
 4. Initial HEX-ring and square-refine targets, plus subpel predictor survival.
 5. One/two-reference ref-cost totals, strict cross-reference ties, threshold
    adjustment, and early termination.
-6. A 24-case deterministic one-/two-reference sweep with cost and final-no-op
-   invariants.
+6. A 24-case deterministic one-/two-reference sweep with cost, unchanged-MV,
+   and final refCost-subtraction invariants.
 
 Validation performed in this worktree:
 
@@ -143,7 +146,8 @@ In particular, x264 `fast` sets subme=6 and two references
 `i_mbrd = (subme>=6) + ...`, so the normal fast P path enters the **mandatory
 macroblock RD layer** (`analyse.c:296-303`, `analyse.c:3119-3126`).  The
 standalone `finalRefineQpelP16` helper documents the zero-iteration SATD
-helper; it is **not** a replacement for that RD layer or for
+helper and its P16 refCost subtraction; it is **not** a replacement for that
+RD layer or for
 `x264_me_refine_qpel_rd`.
 
 To integrate, supply actual per-reference predictors, MV limits, MVD costs,

@@ -151,10 +151,11 @@ RefResult refineSubpelP16(const RefInput& input, MeState state, CostModel& model
                           int* halfpelThreshold, Trace* trace = nullptr);
 
 // Standalone equivalent of x264_me_refine_qpel for P16 at subme=6.
-// The final row is {0,0}: there are no distortion evaluations and MV/cost are
-// unchanged.  P16 does not take the <=PIXEL_8x8 ref-cost subtraction; costMv
-// is refreshed by refine_subpel's normal epilogue.  This helper is not the
-// mandatory macroblock RD layer used by x264 fast P slices.
+// The input state.cost includes refCost.  PIXEL_16x16=0 <= PIXEL_8x8=3, so
+// refCost is subtracted before the {0,0} refine epilogue.  There are no
+// distortion evaluations and MV is unchanged; the resulting cost excludes
+// refCost, and costMv is refreshed by refine_subpel's normal epilogue.  This
+// helper is not the mandatory macroblock RD layer used by x264 fast P slices.
 MeState finalRefineQpelP16(const RefInput& input, MeState state, CostModel& model,
                            Trace* trace = nullptr);
 
