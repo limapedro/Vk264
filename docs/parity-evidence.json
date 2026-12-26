@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-23",
+  "updated_utc": "2026-12-26",
   "fixture": {
     "path": "D:\\Videos\\vk264-encode-test\\audit-wave26\\src120.yuv",
     "sha256": "8246e94e22decac68d017e503e913fd941597845f30c626a62fb404e18284448",
@@ -32,14 +32,14 @@
     "build": "x264 core 164",
     "status": "canonical source revision pinned; retained local core-164 golden streams used for this matrix"
   },
-  "policy": "Full Annex-B and SEI-stripped comparisons are both reported. The early matrix passes at QP30; veryfast partitioned checkpoints pass full byte identity, clean decode, exact reconstruction, and deterministic repeats across QP 22/30/38 and a two-GOP case; CABAC payload-zero framing and level-dependent MV ranges are covered by pinned golden tests. The default partitioned P wave/count scheduler remains a bounded heuristic; exact raster serial and broader corpus/CI reference regeneration remain open.",
+  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles pass the expanded pinned serial/wave suites, including QP 22/30/38, CAVLC/CABAC, AUD removal, automatic level/MV-range selection, and pure-default psy_rd SEI text. Fresh and retained long full-gate cases and the short corpus matrix are recorded separately. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
   "summary": {
-    "cases": 22,
-    "full_byte_identical": 22,
-    "sei_stripped_identical": 22,
-    "decode_clean": 22,
-    "reconstruction_equal": 22,
-    "deterministic": 22
+    "cases": 26,
+    "full_byte_identical": 26,
+    "sei_stripped_identical": 26,
+    "decode_clean": 26,
+    "reconstruction_equal": 26,
+    "deterministic": 26
   },
   "cases": [
     {
@@ -47,6 +47,9 @@
       "entropy": "cavlc",
       "frames": 1,
       "gop": 120,
+      "qp": 30,
+      "profile": "constrained",
+      "verification": "retained",
       "vk264_flags": [
         "--preset",
         "fast",
@@ -65,7 +68,7 @@
         "--cabac",
         "0"
       ],
-      "x264_golden": "x_idr1u.h264",
+      "x264_golden": "D:\\Videos\\vk264-encode-test\\audit-wave26\\parity-matrix\\x_idr1u.h264",
       "vk264_sha256": "7031f8e30afe0bda03c6db59ffedaea5e593e39263a14ecdf8fa121532fd5fdf",
       "x264_sha256": "7031f8e30afe0bda03c6db59ffedaea5e593e39263a14ecdf8fa121532fd5fdf",
       "full_byte_identical": true,
@@ -81,6 +84,9 @@
       "entropy": "cabac",
       "frames": 1,
       "gop": 120,
+      "qp": 30,
+      "profile": "constrained",
+      "verification": "retained",
       "vk264_flags": [
         "--preset",
         "fast",
@@ -99,7 +105,7 @@
         "--cabac",
         "1"
       ],
-      "x264_golden": "x_cab1.h264",
+      "x264_golden": "D:\\Videos\\vk264-encode-test\\audit-wave26\\parity-matrix\\x_cab1.h264",
       "vk264_sha256": "43eb775b1a24635912ea428c6899b6fb5d5c9d657354bdc0c35b6165fdc42993",
       "x264_sha256": "43eb775b1a24635912ea428c6899b6fb5d5c9d657354bdc0c35b6165fdc42993",
       "full_byte_identical": true,
@@ -191,6 +197,9 @@
       "entropy": "cavlc",
       "frames": 120,
       "gop": 120,
+      "qp": 30,
+      "profile": "constrained",
+      "verification": "retained",
       "vk264_flags": [
         "--preset",
         "fast",
@@ -209,7 +218,7 @@
         "--cabac",
         "0"
       ],
-      "x264_golden": "x_p120.h264",
+      "x264_golden": "D:\\Videos\\vk264-encode-test\\audit-wave26\\parity-matrix\\x_p120.h264",
       "vk264_sha256": "82a39cc7ea2e1b5fbebb83f7456e2bd63d7fedd8f99c85e4b05facf2ba461c69",
       "x264_sha256": "82a39cc7ea2e1b5fbebb83f7456e2bd63d7fedd8f99c85e4b05facf2ba461c69",
       "full_byte_identical": true,
@@ -225,6 +234,9 @@
       "entropy": "cabac",
       "frames": 120,
       "gop": 120,
+      "qp": 30,
+      "profile": "constrained",
+      "verification": "retained",
       "vk264_flags": [
         "--preset",
         "fast",
@@ -243,7 +255,7 @@
         "--cabac",
         "1"
       ],
-      "x264_golden": "x_cab120.h264",
+      "x264_golden": "D:\\Videos\\vk264-encode-test\\audit-wave26\\parity-matrix\\x_cab120.h264",
       "vk264_sha256": "26a93fccdf0831cb3756cbaca3cfa1e998c9d8a8f488ac758451ccfaf2332f91",
       "x264_sha256": "26a93fccdf0831cb3756cbaca3cfa1e998c9d8a8f488ac758451ccfaf2332f91",
       "full_byte_identical": true,
@@ -903,6 +915,175 @@
       "decode_clean": true,
       "reconstruction_equal": true,
       "deterministic": true
+    },
+    {
+      "preset": "ultrafast",
+      "entropy": "cavlc",
+      "frames": 120,
+      "gop": 120,
+      "qp": 22,
+      "profile": "constrained",
+      "verification": "fresh",
+      "vk264_flags": [
+        "--preset",
+        "fast",
+        "--ref",
+        "1",
+        "--deblock",
+        "0",
+        "--subpel",
+        "0",
+        "--parity",
+        "1",
+        "--qp",
+        "22",
+        "--gop",
+        "120",
+        "--cabac",
+        "0"
+      ],
+      "x264_golden": "C:\\Users\\multi\\.vibe\\worktrees\\Vk264-5903e2b2d5f1\\x264-parity\\build\\parity\\qp22-120-reference\\x264_ultrafast_cavlc_120.h264",
+      "vk264_sha256": "6de91129ec76441a940092ed2d1694fdfd68eba7013d0a0ec797fc36443bdca1",
+      "x264_sha256": "6de91129ec76441a940092ed2d1694fdfd68eba7013d0a0ec797fc36443bdca1",
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
+      "sei_stripped_identical": true,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "deterministic": true
+    },
+    {
+      "preset": "ultrafast",
+      "entropy": "cabac",
+      "frames": 120,
+      "gop": 120,
+      "qp": 22,
+      "profile": "constrained",
+      "verification": "fresh",
+      "vk264_flags": [
+        "--preset",
+        "fast",
+        "--ref",
+        "1",
+        "--deblock",
+        "0",
+        "--subpel",
+        "0",
+        "--parity",
+        "1",
+        "--qp",
+        "22",
+        "--gop",
+        "120",
+        "--cabac",
+        "1"
+      ],
+      "x264_golden": "C:\\Users\\multi\\.vibe\\worktrees\\Vk264-5903e2b2d5f1\\x264-parity\\build\\parity\\qp22-120-reference\\x264_ultrafast_cabac_120.h264",
+      "vk264_sha256": "5e546e9e27030829e6093c98672147d97af59db83e95d25163ebc3225f1584db",
+      "x264_sha256": "5e546e9e27030829e6093c98672147d97af59db83e95d25163ebc3225f1584db",
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
+      "sei_stripped_identical": true,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "deterministic": true
+    },
+    {
+      "preset": "ultrafast",
+      "entropy": "cavlc",
+      "frames": 120,
+      "gop": 120,
+      "qp": 38,
+      "profile": "constrained",
+      "verification": "retained",
+      "vk264_flags": [
+        "--preset",
+        "fast",
+        "--ref",
+        "1",
+        "--deblock",
+        "0",
+        "--subpel",
+        "0",
+        "--parity",
+        "1",
+        "--qp",
+        "38",
+        "--gop",
+        "120",
+        "--cabac",
+        "0"
+      ],
+      "x264_golden": "C:/Users/multi/.vibe/worktrees/Vk264-5903e2b2d5f1/x264-parity/build/parity/qp38-120-pass4/x264_ultrafast_cavlc_120.h264",
+      "vk264_sha256": "f14820d189081224d3f6778798c79e62d234e223d1db64e9931eacc209fe7f63",
+      "x264_sha256": "f14820d189081224d3f6778798c79e62d234e223d1db64e9931eacc209fe7f63",
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
+      "sei_stripped_identical": true,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "deterministic": true
+    },
+    {
+      "preset": "ultrafast",
+      "entropy": "cabac",
+      "frames": 120,
+      "gop": 120,
+      "qp": 38,
+      "profile": "constrained",
+      "verification": "retained",
+      "vk264_flags": [
+        "--preset",
+        "fast",
+        "--ref",
+        "1",
+        "--deblock",
+        "0",
+        "--subpel",
+        "0",
+        "--parity",
+        "1",
+        "--qp",
+        "38",
+        "--gop",
+        "120",
+        "--cabac",
+        "1"
+      ],
+      "x264_golden": "C:/Users/multi/.vibe/worktrees/Vk264-5903e2b2d5f1/x264-parity/build/parity/qp38-120-pass4/x264_ultrafast_cabac_120.h264",
+      "vk264_sha256": "58e4988255e365659b6f60d9d5e607ca505b2a2be82dea1b32cec9ddbe0d795f",
+      "x264_sha256": "58e4988255e365659b6f60d9d5e607ca505b2a2be82dea1b32cec9ddbe0d795f",
+      "full_byte_identical": true,
+      "first_full_byte_difference": -1,
+      "first_full_nal_difference": null,
+      "sei_stripped_identical": true,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "deterministic": true
     }
-  ]
+  ],
+  "short_ultrafast_matrix": {
+    "cases": 18,
+    "all_ok": true,
+    "serial": true,
+    "output": "build/parity/ultrafast-broad-2",
+    "fixture": "194x130 deterministic motion; frames 1/3/6; QP 22/30/38; GOP 4; CAVLC/CABAC"
+  },
+  "expanded_golden_suites": {
+    "harness": "harness/parity_serial_golden.py",
+    "cases_per_mode": 20,
+    "ultrafast_cases_per_mode": 14,
+    "pure_ultrafast_cases_per_mode": 8,
+    "serial": {
+      "exit_code": 0,
+      "output": "build/parity/ultrafast-golden-serial"
+    },
+    "wave": {
+      "exit_code": 0,
+      "output": "build/parity/ultrafast-golden-wave"
+    }
+  }
 }

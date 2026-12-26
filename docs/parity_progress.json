@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-23",
+  "updated_utc": "2026-12-26",
   "base_branch": "v0.3-asuka",
   "reference": "Vendored x264 c24e06c2 (core 164); CI golden regeneration pending",
   "reference_label": "CORE 164",
@@ -9,9 +9,9 @@
     "total_presets": 10,
     "verified_work_packages": 0,
     "total_work_packages": 11,
-    "golden_cases": 22,
-    "sei_stripped_verified_cases": 22,
-    "full_byte_identical_cases": 22,
+    "golden_cases": 26,
+    "sei_stripped_verified_cases": 26,
+    "full_byte_identical_cases": 26,
     "corpus_selected": 7
   },
   "presets": [
@@ -19,7 +19,7 @@
       "name": "ultrafast",
       "status": "in_progress",
       "verified": false,
-      "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"
+      "note": "8 long cases plus 18 short QP cases and 14 pinned ultrafast cases per scheduler pass; pure-default AUD/level/SEI handling included; CI and broader corpus verification pending"
     },
     {
       "name": "superfast",
@@ -95,7 +95,7 @@
       "name": "Early preset ladder",
       "status": "in_progress",
       "verified": false,
-      "note": "Ultrafast/superfast full local golden matrix passes; veryfast partitioned CAVLC and CABAC match 14 local cases through 120 frames and two GOPs"
+      "note": "Ultrafast constrained and pure-default serial/wave golden suites pass; superfast and veryfast local matrices remain green; broader corpus/CI verification is still open"
     },
     {
       "id": "P3",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. The early matrix matches full x264 streams locally across QP and multi-GOP cases; the default partitioned P wave/count scheduler is still a bounded heuristic. Broader corpus diversity, exact-serial convergence coverage, and CI reference regeneration remain open."
+  "note": "No preset is counted as fully verified yet. Ultrafast now has expanded constrained and pure-default byte-exact evidence across QP and scheduler modes; the default partitioned P wave/count scheduler remains a bounded heuristic. Broader corpus diversity, exact-serial convergence coverage, and CI reference regeneration remain open."
 }

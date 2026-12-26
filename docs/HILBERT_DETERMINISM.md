@@ -160,6 +160,18 @@ CI reference regeneration remain separate gates.
 |veryslow|TBD|TBD|pending: UMH/subme=10/QPRD/ref=16/bframes=8|—|
 |placebo|TBD|TBD|pending: TESA/subme=11/bframes=16|—|
 
+### Ultrafast default-stream update
+
+The constrained ultrafast profile remains byte-exact with the pinned reference
+options. The pure-default mode (`--parity-default 1`) now also matches pure
+x264 `ultrafast` pinned fixed-QP streams: it removes AUD NALs, selects the automatic
+level and MV range, and emits the default `psy_rd=1.00:0.00` settings SEI.
+The expanded `harness/parity_serial_golden.py` suite passes 20 cases in both
+serial and wave modes, including QP 22/30/38, CAVLC/CABAC, and pure-default
+level 1.1/3.0 streams. A separate 18-case short QP matrix also passes. The
+same-name `--preset ultrafast` CLI alias and broader corpus/CI regeneration
+remain separate integration gates.
+
 Cross-cutting gaps (all presets): SEI emission for higher presets and rate-control
 modes; I8x8 signalling with transform8 on; RD (`i_mbrd>0`); trellis; B-frames;
 weighted pred; AQ/ABR; broader QP/corpus and CI reference regeneration. The default
