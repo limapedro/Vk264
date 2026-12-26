@@ -25,6 +25,16 @@ The golden fixtures are in `test_header_cases.inc` and
 `test_residual_cases.inc`; they are deterministic and require no external
 files.  `test_rd_cost.cpp` contains the fixture construction and assertions.
 
+## Direct-prediction supplement
+
+`direct_prediction.hpp/.cpp` is a progressive CPU reference for x264 spatial
+and temporal direct MV prediction.  It includes neighbour median selection,
+`col_zero_flag`, collocated L0-to-current-L0 remapping, temporal distance
+scaling, negative rounding, and partition sampling.  `direct_prediction_cpu_test`
+covers these rules; the existing `byteexact/mvpred-b` unit remains the broader
+GPU/dispatcher harness.  These are reference components, not a claim of
+production B-frame or preset parity.
+
 ## Build and run
 
 From the repository root, using a standalone build directory:

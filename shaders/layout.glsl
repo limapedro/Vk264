@@ -53,7 +53,8 @@ layout(std430, binding=12) buffer MacroblockSyntax { uvec2 mbSyntax[]; }; // CBP
 layout(std430, binding=13) buffer MacroblockBodies { uint mbBody[]; };
 // B-picture side channel: 16 config words updated by the host per picture.
 // [0] isB, [1] list0 word offset, [2] list1 word offset, [3] frame_num,
-// [4] poc_lsb, [5] collocated slot, [6] mv scale (128 = 2:1 temporal direct).
+// [4] poc_lsb, [5] collocated slot, [6] mv scale (128 = 2:1 temporal direct),
+// [7] motion-history slot, [8] motion-history enable, [9] B-reference.
 layout(std430, binding=14) buffer BAux { uint bWords[]; };
 // bit 17 marks a B picture, bit 19 marks a stream that uses B pictures.
 // bit 18 is the host's per-frame parallel entropy path decision (see gpu.cpp).

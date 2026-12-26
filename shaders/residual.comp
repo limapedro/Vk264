@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "layout.glsl"
+#include "history.glsl"
 #include "transform.glsl"
 #include "rdcost.glsl"
 #include "cabac_tables.glsl"
@@ -1878,6 +1879,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             reconstructed[offset] = p.x | (p.y << 8) | (p.z << 16) | (p.w << 24);
         }
     }
+    if (lane == 0) writeMotionHistory(mb);
     // DETERMINISM: consecutive macroblocks in a slice are ordered by the
     // runner loop.  Publish this MB's coefficients (nC context), match/mode
     // (motion predictor), and reconstruction before the workgroup starts the

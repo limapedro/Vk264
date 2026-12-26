@@ -177,7 +177,7 @@ void prefix(bool intra) {
 
 void sliceHeader(uint first, bool intra, uint activeRefs) {
     bool isB = bFrame();
-    nalSlice(isB ? 0x01u : (intra ? 0x65u : 0x41u)); // B is non-reference (nal_ref_idc 0)
+    nalSlice(isB ? (bWords[9] != 0u ? 0x41u : 0x01u) : (intra ? 0x65u : 0x41u));
     ue(first); ue(isB ? 6u : (intra ? 7u : 5u)); ue(0u);
     bits(bEnabled() ? bFrameNum() : (pc.frameIndex % pc.gop), log2MaxFrameNum());
     if (intra) ue((pc.frameIndex / pc.gop) & 1u);
@@ -188,7 +188,8 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
         bits(1u, 1); // direct_spatial_mv_pred_flag: spatial direct, no colocated DPB need
         bits(0u, 1); // num_ref_idx_active_override_flag (PPS defaults: 1/list)
         bits(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
-        // No dec_ref_pic_marking(): nal_ref_idc == 0.
+        if (bWords[9] != 0u) bits(0u, 1); // B-reference: adaptive marking = false
+        // Disposable B pictures have no dec_ref_pic_marking().
     } else {
         bool ovr = activeRefs != (bEnabled() ? 1u : pc.references);
         bits(uint(ovr), 1);

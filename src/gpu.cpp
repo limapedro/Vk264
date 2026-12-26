@@ -369,7 +369,9 @@ struct EncoderGpu::Impl {
         // B side channel: 16 config words, host-written per picture.
         createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
-        createBuffer(Vectors, mbCount * (10 + c.references) * 16, storage | transferSrc, deviceMemory); // MATCH_STRIDE(9) + per-reference seeds + parity prev-frame ref0 mirror, 16B/entry
+        const VkDeviceSize vectorEntries = mbCount * (10 + c.references);
+        const VkDeviceSize historyEntries = VkDeviceSize(c.references + 2) * mbCount * 36;
+        createBuffer(Vectors, (vectorEntries + historyEntries) * 16, storage | transferSrc, deviceMemory); // matches/seeds/mirror + per-picture motion history
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, (paired || parityCabacPartitions) ? mbCount * 8 : 8, storage, deviceMemory);
@@ -775,13 +777,15 @@ struct EncoderGpu::Impl {
             vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 0);
         }
         auto slotCount = c.references + 2; // last slot is the B scratch slot
-        auto slot = isB ? slotCount - 1u : (anchorCounter++ % (c.references + 1u));
+        auto slot = (isB && pic.disposable) ? slotCount - 1u
+                                           : (anchorCounter++ % (c.references + 1u));
         auto previousSlot = isB ? pic.list0Slot
                                 : (slot + c.references) % (c.references + 1u);
         c.referenceStrideWords = static_cast<std::uint32_t>(referenceStride / 4);
         c.previousWords = previousSlot * c.referenceStrideWords;
         // BAux config: [0]=isB, [1]=list0 words, [2]=list1 words,
-        // [3]=frame_num, [4]=poc_lsb, [5]=col slot, [6]=dist scale.
+        // [3]=frame_num, [4]=poc_lsb, [5]=col slot, [6]=dist scale,
+        // [7]=motion-history slot, [8]=motion-history enable, [9]=B-reference.
         std::array<std::uint32_t, 16> aux{};
         aux[0] = isB ? 1u : 0u;
         aux[1] = pic.list0Slot * c.referenceStrideWords;
@@ -790,6 +794,9 @@ struct EncoderGpu::Impl {
         aux[4] = pic.pocLsb;
         aux[5] = pic.colSlot;
         aux[6] = 128u;
+        aux[7] = slot;
+        aux[8] = bEnabled ? 1u : 0u;
+        aux[9] = isB && !pic.disposable ? 1u : 0u; // B-reference NAL/marking
         vkCmdUpdateBuffer(commands, buffers[BAux].handle, 0, sizeof(aux), aux.data());
         barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, read | write);
 #ifdef WX_RING

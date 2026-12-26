@@ -1,5 +1,7 @@
 #pragma once
 
+#include "reference_lists.hpp"
+
 // Pure encode-order scheduling: given a display-order frame count / GOP /
 // reference budget, produce the sequence of pictures to encode, with the
 // frame_num / POC / reference-slot metadata the GPU side channel needs.
@@ -26,6 +28,7 @@ struct Pic {
     bool b;
     std::uint32_t frameNum, poc, l0, l1, col;
     PicType type = PicType::Auto;
+    x264_reference::PictureReferenceInfo refInfo;
 };
 
 inline bool picTypeIsB(PicType type) {
@@ -142,8 +145,17 @@ inline std::vector<Pic> buildX264Schedule(
     std::vector<Pic> order;
     order.reserve(resolved.size());
     std::deque<std::uint32_t> referencePool; // most recently decoded first
+    std::vector<x264_reference::ReferencePicture> dpb; // decode-order DPB
+    std::vector<x264_reference::PictureReferenceInfo> referenceHistory(frameCount);
     std::vector<std::uint32_t> referenceSlot(frameCount, 0u);
     const std::uint32_t slotCount = references + 1u;
+    const std::uint32_t reorderFrames = bPyramid ? 2u : (maxBFrames ? 1u : 0u);
+    const std::uint32_t maxList1References = std::min(reorderFrames, references);
+    // encoder/set.c: num_ref_frames/max_dec_frame_buffering.  The scheduler
+    // models normal (non-strict) B-pyramid operation; strict MMCO is a later
+    // feature and must not be inferred from this boolean wrapper.
+    const std::uint32_t dpbSize = gop == 1u ? 0u : std::min<std::uint32_t>(16u,
+        std::max({references, 1u + reorderFrames, bPyramid ? 4u : 1u, 1u}));
     std::uint32_t slotCounter = 0u;
     std::uint32_t nextFrameNum = 0u;
     std::uint32_t lastIdr = 0u;
@@ -158,10 +170,14 @@ inline std::vector<Pic> buildX264Schedule(
         if (type == PicType::IDR) {
             lastIdr = display;
             referencePool.clear();
+            dpb.clear();
             nextFrameNum = 0u;
         }
         pic.poc = 2u * (display - lastIdr);
         pic.frameNum = nextFrameNum;
+        pic.refInfo = x264_reference::buildPictureReferenceInfo(
+            dpb, referenceHistory, display, static_cast<std::int32_t>(pic.poc),
+            references, maxList1References, true);
 
         if (pic.b) {
             std::vector<std::uint32_t> past, future;
@@ -188,12 +204,15 @@ inline std::vector<Pic> buildX264Schedule(
         }
 
         order.push_back(pic);
+        referenceHistory[display] = pic.refInfo;
         if (type == PicType::B) continue; // disposable B: no DPB entry
 
         const auto slot = slotCounter++ % slotCount;
         referenceSlot[display] = slot;
         referencePool.push_front(display);
         if (referencePool.size() > slotCount) referencePool.pop_back();
+        dpb.push_back({display, slot, static_cast<std::int32_t>(pic.poc)});
+        if (dpb.size() > dpbSize) dpb.erase(dpb.begin());
         if (type == PicType::IDR) nextFrameNum = 1u;
         else ++nextFrameNum;
     }

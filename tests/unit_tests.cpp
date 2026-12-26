@@ -385,6 +385,86 @@ void testParitySei() {
           std::equal(cabacNormalized.begin(), cabacNormalized.end(), reinterpret_cast<const char*>(cabacZeroExpected)),
           "CABAC normalization preserves a zero payload byte before the next prefix");
 }
+void testReferenceListMetadata() {
+    using namespace x264_reference;
+    check(x264TemporalDistanceScale(6, 0, 8) == 192,
+          "temporal scale uses x264 POC ratio");
+    check(x264TemporalDistanceScale(2, 0, 8) == 64,
+          "temporal scale rounds before shifting");
+    check(x264TemporalDistanceScale(6, 4, 8) == 128,
+          "temporal scale uses current L0 POC");
+    check(x264TemporalDistanceScale(2, 8, 0) == 192,
+          "temporal scale handles negative POC distance");
+    check(x264TemporalDistanceScale(6, 0, 0) == 256,
+          "zero temporal distance uses unity scale");
+
+    std::vector<ReferencePicture> dpb;
+    dpb.push_back({0, 0, 0});
+    dpb.push_back({4, 1, 8});
+    dpb.push_back({2, 2, 4});
+    std::vector<PictureReferenceInfo> history(5);
+    history[2].list[0].count = 1;
+    history[2].list[0].entries[0].poc = 0;
+    history[4].list[0].count = 1;
+    history[4].list[0].entries[0].poc = 0;
+
+    const auto first = buildPictureReferenceInfo(dpb, history, 1, 2, 3, 2, false);
+    check(first.list[0].count == 1 && first.list[0].entries[0].display == 0,
+          "reference list0 contains past pictures");
+    check(first.list[1].count == 2 && first.list[1].entries[0].display == 2 &&
+          first.list[1].entries[1].display == 4,
+          "reference list1 is stable-sorted by display distance");
+    check(first.colList0Count == 1 && first.colToList0[2] == 0,
+          "collocated L0 POC maps to current L0");
+    check(first.temporalScale[0] == 128, "scheduler metadata carries temporal scale");
+    check(!first.directSpatial, "matching first L0 POC preserves requested temporal direct");
+
+    const auto second = buildPictureReferenceInfo(dpb, history, 3, 6, 3, 2, false);
+    check(second.list[0].count == 2 && second.list[0].entries[0].display == 2 &&
+          second.list[0].entries[1].display == 0,
+          "reference list0 uses nearest-first order");
+    check(second.colToList0[2] == 1,
+          "collocated POC remapping uses current list order");
+    check(second.temporalScale[0] == 128 && second.temporalScale[1] == 192,
+          "each current L0 reference gets its own temporal scale");
+    check(second.directSpatial, "POC mismatch forces spatial direct");
+
+    const auto limited = buildPictureReferenceInfo(dpb, history, 3, 6, 1, 1, true);
+    check(limited.list[0].count == 1 && limited.list[1].count == 1,
+          "reference and reorder limits are applied after sorting");
+
+    history[4].list[0].entries[0].poc = 4;
+    const auto spatial = buildPictureReferenceInfo(dpb, history, 3, 6, 3, 2, false);
+    check(!spatial.directSpatial, "matching first L0 POC preserves requested temporal direct");
+}
+
+void testSchedulerReferenceMetadata() {
+    const auto order = buildX264Schedule(6, 4, 3, 3, true);
+    const Pic* bRef = nullptr;
+    const Pic* ordinaryB = nullptr;
+    const Pic* anchor = nullptr;
+    for (const auto& pic : order) {
+        if (pic.display == 1) bRef = &pic;
+        if (pic.display == 2) ordinaryB = &pic;
+        if (pic.display == 3) anchor = &pic;
+    }
+    check(bRef && ordinaryB && anchor, "scheduler metadata fixture contains B pictures");
+    if (!bRef || !ordinaryB || !anchor) return;
+    check(bRef->refInfo.list[1].count == 1 &&
+          bRef->refInfo.list[1].entries[0].display == 3,
+          "B-reference receives its future anchor list");
+    check(bRef->refInfo.colToList0[2] == 0 &&
+          bRef->refInfo.temporalScale[0] == 85,
+          "B-reference carries collocated mapping and scale");
+    check(ordinaryB->refInfo.list[0].count == 2 &&
+          ordinaryB->refInfo.list[0].entries[0].display == 1,
+          "later B sees the encoded B-reference in L0");
+    check(ordinaryB->refInfo.colToList0[2] == 1,
+          "later B remaps the anchor collocated L0 POC");
+    check(anchor->refInfo.list[1].count == 0 && anchor->refInfo.list[0].count == 1,
+          "P anchor has no future list");
+}
+
 } // namespace
 
 int main() {
@@ -393,6 +473,8 @@ int main() {
     testScheduleBPartialGop();
     testScheduleX264NonAdaptivePyramid();
     testScheduleX264AdaptiveMediumTrace();
+    testReferenceListMetadata();
+    testSchedulerReferenceMetadata();
     testPlannerConstant();
     testPlannerDuplicatePinning();
     testPlannerThrowsOnEmpty();

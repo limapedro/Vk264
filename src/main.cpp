@@ -774,7 +774,7 @@ static int runMain(int argc, char** argv) try {
             frameConfig.twoPass = 1u;
         }
 #ifdef WX_RING
-        if (!pic.b) gpu.beginFrame(config.frameIndex);
+        if (pic.type != PicType::B) gpu.beginFrame(config.frameIndex);
 #endif
         const unsigned char* pixels = source.frame(config.frameIndex);
         sampleThumbnail(pixels, config.width, config.width, config.height, thumbnail);
@@ -793,8 +793,10 @@ static int runMain(int argc, char** argv) try {
     };
     hooks.pictureInfo = [](const Pic& pic) {
         PictureInfo info{};
-        info.b = pic.b; info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
+        info.b = pic.b; info.disposable = pic.type == PicType::B;
+        info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
         info.list0Slot = pic.l0; info.list1Slot = pic.l1; info.colSlot = pic.col;
+        info.refInfo = pic.refInfo;
         return info;
     };
     hooks.consume = [&](const EncodedFrame& frame, const Pic& completed) {
@@ -833,7 +835,7 @@ static int runMain(int argc, char** argv) try {
         WX_PROF_START(h264Write);
         if (frame.bytes && !output.write(annexB, annexBSize)) throw std::runtime_error("Could not write H.264 frame");
         WX_PROF_ADD(h264Write);
-        if (!completed.b) lastAnchorQp = frame.qp;
+        if (completed.type != PicType::B) lastAnchorQp = frame.qp;
         WX_PROF_START(reconWrite);
         if (bFrames) {
             if (frame.reconstruction)

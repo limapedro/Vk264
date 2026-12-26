@@ -1,0 +1,151 @@
+#pragma once
+
+// Progressive x264 reference-list and temporal-direct metadata.
+// This is host-side, fixed-size data: no Vulkan or encoder state is required.
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace x264_reference {
+
+inline constexpr std::uint32_t x264MaxReferenceCount = 16;
+inline constexpr std::uint32_t x264InvalidReference = 0xffffffffu;
+
+struct ReferenceListEntry {
+    std::uint32_t display = x264InvalidReference;
+    std::uint32_t slot = x264InvalidReference;
+    std::int32_t poc = 0;
+};
+
+struct ReferenceListInfo {
+    std::array<ReferenceListEntry, x264MaxReferenceCount> entries{};
+    std::uint32_t count = 0;
+};
+
+struct ReferencePicture {
+    std::uint32_t display = 0;
+    std::uint32_t slot = 0;
+    std::int32_t poc = 0;
+};
+
+struct PictureReferenceInfo {
+    ReferenceListInfo list[2];
+    // Indexed by collocated L0 ref + 2, covering -2..15.
+    std::array<std::int32_t, 18> colToList0{};
+    // dist_scale_factor[current L0 ref][collocated L1 ref 0].
+    std::array<std::int32_t, 16> temporalScale{};
+    std::array<std::int32_t, 16> colList0Poc{};
+    std::uint32_t colList0Count = 0;
+    bool directSpatial = true;
+
+    PictureReferenceInfo() {
+        colToList0.fill(-2);
+        colToList0[0] = -2; // ref -2
+        colToList0[1] = -1; // ref -1
+        temporalScale.fill(256);
+    }
+};
+
+inline std::int32_t x264ClipInt(std::int32_t value, std::int32_t low,
+                                std::int32_t high) {
+    return value < low ? low : (value > high ? high : value);
+}
+
+// Arithmetic right shift, including negative values, as used by x264 C on
+// its supported compilers.  The wide intermediate keeps the helper total for
+// all metadata inputs.
+inline std::int32_t x264ShiftRightFloor(std::int64_t value, unsigned bits) {
+    const std::int64_t divisor = std::int64_t(1) << bits;
+    if (value >= 0) return static_cast<std::int32_t>(value / divisor);
+    return static_cast<std::int32_t>(-((-value + divisor - 1) / divisor));
+}
+
+// x264_macroblock_bipred_init for progressive frames, with list1 ref 0.
+inline std::int32_t x264TemporalDistanceScale(std::int32_t currentPoc,
+                                               std::int32_t poc0,
+                                               std::int32_t poc1) {
+    const std::int32_t td = x264ClipInt(poc1 - poc0, -128, 127);
+    if (td == 0) return 256;
+    const std::int32_t tb = x264ClipInt(currentPoc - poc0, -128, 127);
+    const std::int32_t tx = (16384 + (td < 0 ? -td : td) / 2) / td;
+    return x264ClipInt(x264ShiftRightFloor(std::int64_t(tb) * tx + 32, 6),
+                       -1024, 1023);
+}
+
+// Build the two progressive reference lists from the DPB in decode order.
+// x264 splits by POC, stable-sorts by display distance, and only then applies
+// the list limits.  history is indexed by display and contains the metadata
+// captured when each earlier picture was encoded.
+inline PictureReferenceInfo buildPictureReferenceInfo(
+    const std::vector<ReferencePicture>& dpb,
+    const std::vector<PictureReferenceInfo>& history,
+    std::uint32_t currentDisplay, std::int32_t currentPoc,
+    std::uint32_t frameReferences, std::uint32_t maxList1References,
+    bool requestedDirectSpatial = true) {
+    PictureReferenceInfo result;
+    result.directSpatial = requestedDirectSpatial;
+
+    for (int list = 0; list < 2; ++list) {
+        std::vector<ReferencePicture> selected;
+        selected.reserve(dpb.size());
+        for (const auto& ref : dpb) {
+            if ((list == 0 && ref.poc < currentPoc) ||
+                (list == 1 && ref.poc > currentPoc))
+                selected.push_back(ref);
+        }
+        const auto distance = [currentDisplay](const ReferencePicture& ref) {
+            return ref.display > currentDisplay ? ref.display - currentDisplay
+                                                : currentDisplay - ref.display;
+        };
+        std::stable_sort(selected.begin(), selected.end(),
+                         [&](const ReferencePicture& a, const ReferencePicture& b) {
+                             return distance(a) < distance(b);
+                         });
+        const std::uint32_t limit = std::min<std::uint32_t>(
+            list == 0 ? frameReferences : maxList1References,
+            x264MaxReferenceCount);
+        auto& output = result.list[list];
+        output.count = static_cast<std::uint32_t>(std::min<std::size_t>(
+            limit, selected.size()));
+        for (std::uint32_t i = 0; i < output.count; ++i) {
+            output.entries[i].display = selected[i].display;
+            output.entries[i].slot = selected[i].slot;
+            output.entries[i].poc = selected[i].poc;
+        }
+    }
+
+    if (result.list[1].count == 0) return result;
+    const std::uint32_t colDisplay = result.list[1].entries[0].display;
+    if (colDisplay >= history.size()) return result;
+    const auto& col = history[colDisplay];
+
+    result.colList0Count = std::min(col.list[0].count, x264MaxReferenceCount);
+    for (std::uint32_t i = 0; i < result.colList0Count; ++i) {
+        const std::int32_t poc = col.list[0].entries[i].poc;
+        result.colList0Poc[i] = poc;
+        std::int32_t mapped = -2;
+        for (std::uint32_t j = 0; j < result.list[0].count; ++j) {
+            if (result.list[0].entries[j].poc == poc) {
+                mapped = static_cast<std::int32_t>(j);
+                break; // first POC match wins
+            }
+        }
+        result.colToList0[i + 2] = mapped;
+    }
+
+    // x264 forces spatial direct when the collocated picture's first L0 POC
+    // differs from the current picture's first L0 POC.
+    if (col.list[0].count != 0 && result.list[0].count != 0 &&
+        col.list[0].entries[0].poc != result.list[0].entries[0].poc)
+        result.directSpatial = true;
+
+    const std::int32_t poc1 = result.list[1].entries[0].poc;
+    for (std::uint32_t i = 0; i < result.list[0].count; ++i)
+        result.temporalScale[i] = x264TemporalDistanceScale(
+            currentPoc, result.list[0].entries[i].poc, poc1);
+    return result;
+}
+
+} // namespace x264_reference
