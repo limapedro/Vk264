@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VK264_HISTORY_READ_ONLY
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Frame {
+    uint mbWidth, mbHeight, references;
+} pc;
+
+struct MotionMatch { ivec2 mv; uint cost; uint mode; };
+layout(std430, binding = 0) buffer Motion { MotionMatch matches[]; };
+layout(std430, binding = 1) buffer BAux { uint bWords[]; };
+
+#include "reference_metadata.glsl"
+#include "history.glsl"
+#include "direct_math.glsl"
+
+void main() {
+    const uint mb = gl_GlobalInvocationID.x;
+    if (mb >= pc.mbWidth * pc.mbHeight) return;
+    const bool useTemporal = !bDirectSpatial() && bReferenceCount(1) != 0u;
+    DirectResult result = useTemporal ? directTemporal(mb) : directSpatial(mb);
+    directWriteResult(mb, result);
+}

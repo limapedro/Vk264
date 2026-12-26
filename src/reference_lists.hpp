@@ -48,6 +48,27 @@ struct PictureReferenceInfo {
     }
 };
 
+inline constexpr std::uint32_t x264ReferenceMetadataWords = 68;
+
+// BAux metadata relative words: counts, L0/L1 slots, colToList0, and
+// temporal scales.  The host places this array after the existing parity
+// counter region; keeping the layout here makes it testable without Vulkan.
+inline std::array<std::uint32_t, x264ReferenceMetadataWords>
+packPictureReferenceInfo(const PictureReferenceInfo& info) {
+    std::array<std::uint32_t, x264ReferenceMetadataWords> out{};
+    out[0] = info.list[0].count;
+    out[1] = info.list[1].count;
+    for (std::uint32_t list = 0; list < 2; ++list) {
+        for (std::uint32_t i = 0; i < info.list[list].count; ++i)
+            out[2 + list * 16 + i] = info.list[list].entries[i].slot;
+    }
+    for (std::uint32_t i = 0; i < 18; ++i)
+        out[34 + i] = static_cast<std::uint32_t>(info.colToList0[i]);
+    for (std::uint32_t i = 0; i < 16; ++i)
+        out[52 + i] = static_cast<std::uint32_t>(info.temporalScale[i]);
+    return out;
+}
+
 inline std::int32_t x264ClipInt(std::int32_t value, std::int32_t low,
                                 std::int32_t high) {
     return value < low ? low : (value > high ? high : value);

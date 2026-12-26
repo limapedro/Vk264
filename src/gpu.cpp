@@ -103,6 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
+    VkPipeline bDirect{};
     VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
@@ -141,6 +142,7 @@ struct EncoderGpu::Impl {
             if (sliceBodies) vkDestroyPipeline(device, sliceBodies, nullptr);
             for (auto pipeline : sliceEpb) if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
+            if (bDirect) vkDestroyPipeline(device, bDirect, nullptr);
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
             if (repack) vkDestroyPipeline(device, repack, nullptr);
             if (parityCounts) vkDestroyPipeline(device, parityCounts, nullptr);
@@ -367,11 +369,15 @@ struct EncoderGpu::Impl {
         // Keep it host-visible so it can be cleared deterministically.
         createBuffer(Rate, 9 * sizeof(std::int32_t), storage, hostMemory);
         // B side channel: 16 config words, host-written per picture.
-        createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
+        createBuffer(BAux, (16 + mbCount + x264_reference::x264ReferenceMetadataWords) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // config, parity counts, ordered reference metadata
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
         const VkDeviceSize vectorEntries = mbCount * (10 + c.references);
-        const VkDeviceSize historyEntries = VkDeviceSize(c.references + 2) * mbCount * 36;
-        createBuffer(Vectors, (vectorEntries + historyEntries) * 16, storage | transferSrc, deviceMemory); // matches/seeds/mirror + per-picture motion history
+        // 36 packed words per MB = 9 MotionMatch entries.  Reserve history
+        // for anchors plus the B scratch slot, and one direct-result record
+        // for the current picture.
+        const VkDeviceSize historyEntries = VkDeviceSize(c.references + 2) * mbCount * 9;
+        const VkDeviceSize directEntries = mbCount * 9;
+        createBuffer(Vectors, (vectorEntries + historyEntries + directEntries) * 16, storage | transferSrc, deviceMemory); // matches/seeds/mirror + history + direct results
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, (paired || parityCabacPartitions) ? mbCount * 8 : 8, storage, deviceMemory);
@@ -446,6 +452,8 @@ struct EncoderGpu::Impl {
             pipelines[i] = makePipeline(shaderNames[i]);
         }
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
+        if ((c.aq & (1u << 19)) != 0u || envFlag("VK264_B_DIRECT_PIPELINE"))
+            bDirect = makePipeline("b_direct");
         // CABAC slice-entropy pipeline: created only for CABAC-configured
         // encoders (aq bit 20) or the VK264_CABAC_PIPELINE env override;
         // creating it unconditionally cost a shader load + pipeline compile
@@ -785,7 +793,8 @@ struct EncoderGpu::Impl {
         c.previousWords = previousSlot * c.referenceStrideWords;
         // BAux config: [0]=isB, [1]=list0 words, [2]=list1 words,
         // [3]=frame_num, [4]=poc_lsb, [5]=col slot, [6]=dist scale,
-        // [7]=motion-history slot, [8]=motion-history enable, [9]=B-reference.
+        // [7]=motion-history slot, [8]=history enable, [9]=B-reference,
+        // [10]=spatial-direct selection.
         std::array<std::uint32_t, 16> aux{};
         aux[0] = isB ? 1u : 0u;
         aux[1] = pic.list0Slot * c.referenceStrideWords;
@@ -797,7 +806,14 @@ struct EncoderGpu::Impl {
         aux[7] = slot;
         aux[8] = bEnabled ? 1u : 0u;
         aux[9] = isB && !pic.disposable ? 1u : 0u; // B-reference NAL/marking
+        aux[10] = pic.refInfo.directSpatial ? 1u : 0u;
         vkCmdUpdateBuffer(commands, buffers[BAux].handle, 0, sizeof(aux), aux.data());
+        const auto referenceMetadata = x264_reference::packPictureReferenceInfo(pic.refInfo);
+        const VkDeviceSize metadataOffset =
+            (16 + VkDeviceSize(c.mbWidth) * c.mbHeight) * sizeof(std::uint32_t);
+        vkCmdUpdateBuffer(commands, buffers[BAux].handle, metadataOffset,
+                          referenceMetadata.size() * sizeof(std::uint32_t),
+                          referenceMetadata.data());
         barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, read | write);
 #ifdef WX_RING
         auto setIndex = ringActive ? ringIndex * referenceSlots + slot : slot;
@@ -866,6 +882,13 @@ struct EncoderGpu::Impl {
         vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, sizeof(c), &c);
         barrier(compute, write, compute, read | write);
+        // Direct prediction is a separate post-residual pass: current-frame
+        // history is complete, so spatial neighbours are final as well.
+        // Residual/entropy still use the existing milestone in this checkpoint.
+        if (isB && bDirect != VK_NULL_HANDLE) {
+            dispatchPipeline(bDirect, (mbCount + 63) / 64);
+            barrier(compute, write, compute, read | write);
+        }
         bool flatIntra = paired && c.flatIntra && !parity; // parity: x264 has no flat-intra conversion stage
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
         if (flatIntra) barrier(compute, write, compute, read | write);

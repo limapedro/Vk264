@@ -18,6 +18,13 @@ uint historyBase(uint slot, uint mb) {
     return 4u * vectorEntries + (slot * mbCount + mb) * HISTORY_STRIDE;
 }
 
+uint directBase(uint mb) {
+    const uint mbCount = pc.mbWidth * pc.mbHeight;
+    const uint vectorEntries = (10u + pc.references) * mbCount;
+    const uint historyWords = (pc.references + 2u) * mbCount * HISTORY_STRIDE;
+    return 4u * vectorEntries + historyWords + mb * HISTORY_STRIDE;
+}
+
 uint historyGetWord(uint index) {
     const uint entry = index >> 2u;
     const uint part = index & 3u;
@@ -65,6 +72,7 @@ ivec2 historyMv(uint slot, uint mb, int list, int block) {
     return historyUnpackMv(historyGetWord(index));
 }
 
+#ifndef VK264_HISTORY_READ_ONLY
 // Write the final cache representation used by x264_macroblock_cache_save.
 // P/I and the current B_L0 milestone are representable now.  B L1/BI/direct
 // history is deliberately not guessed; it remains a separate implementation
@@ -122,5 +130,6 @@ void writeMotionHistory(uint mb) {
     }
     historySetWord(base + 35u, 0u);
 }
+#endif
 
 #endif

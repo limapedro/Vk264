@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "layout.glsl"
+#include "history.glsl"
+#include "direct_math.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+    const uint mb = gl_GlobalInvocationID.x;
+    if (mb >= pc.mbWidth * pc.mbHeight) return;
+    const bool useTemporal = !bDirectSpatial() && bReferenceCount(1) != 0u;
+    DirectResult result = useTemporal ? directTemporal(mb) : directSpatial(mb);
+    directWriteResult(mb, result);
+}

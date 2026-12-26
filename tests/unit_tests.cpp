@@ -429,6 +429,17 @@ void testReferenceListMetadata() {
           "each current L0 reference gets its own temporal scale");
     check(second.directSpatial, "POC mismatch forces spatial direct");
 
+    const auto packed = packPictureReferenceInfo(second);
+    check(packed[0] == 2 && packed[1] == 1, "BAux metadata list counts");
+    check(packed[2] == second.list[0].entries[0].slot &&
+          packed[18] == second.list[1].entries[0].slot,
+          "BAux metadata ordered reference slots");
+    check(static_cast<std::int32_t>(packed[36]) == 1,
+          "BAux metadata preserves signed collocated mapping");
+    check(static_cast<std::int32_t>(packed[52]) == 128 &&
+          static_cast<std::int32_t>(packed[53]) == 192,
+          "BAux metadata temporal scale array");
+
     const auto limited = buildPictureReferenceInfo(dpb, history, 3, 6, 1, 1, true);
     check(limited.list[0].count == 1 && limited.list[1].count == 1,
           "reference and reorder limits are applied after sorting");

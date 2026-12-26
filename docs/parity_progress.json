@@ -114,7 +114,7 @@
       "name": "B-frames + lookahead",
       "status": "in_progress",
       "verified": false,
-      "note": "Scheduler, ordered reference-list/temporal metadata, BREF slot/NAL handling, and motion-history storage have host tests and shader compilation. B L0/L1/BI prediction, complete BREF stream integration, lookahead, and full-stream parity gates remain open."
+      "note": "Scheduler, ordered reference-list/temporal metadata, BREF slot/NAL handling, motion-history storage, and a post-residual direct-prediction stage are implemented. The standalone direct stage passes 211 checks; B L0/L1/BI prediction/RD, complete BREF stream integration, lookahead, and full-stream parity gates remain open."
     },
     {
       "id": "P6",
