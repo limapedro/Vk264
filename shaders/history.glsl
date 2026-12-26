@@ -72,11 +72,36 @@ ivec2 historyMv(uint slot, uint mb, int list, int block) {
     return historyUnpackMv(historyGetWord(index));
 }
 
+// Direct records use the same packed representation but live at directBase,
+// not in a picture-history slot.  Refs are quadrant values; MVs are stored per
+// 4x4 block and are uniform within each 8x8 quadrant after x264 expansion.
+bool directRecordAvailable(uint mb) {
+    return historyGetWord(directBase(mb) + 35u) != 0u;
+}
+int directRecordPartition(uint mb) {
+    return int((historyGetWord(directBase(mb)) >> 8u) & 255u);
+}
+int directRecordRef(uint mb, int list, int quadrant) {
+    const uint packed = historyGetWord(directBase(mb) + 1u + uint(list));
+    const int value = int((packed >> (8u * uint(quadrant))) & 255u);
+    return value >= 128 ? value - 256 : value;
+}
+ivec2 directRecordMv(uint mb, int list, int block) {
+    const uint index = directBase(mb) + 3u + uint(list) * 16u + uint(block);
+    return historyUnpackMv(historyGetWord(index));
+}
+int directQuadrantBlock(int quadrant) {
+    return (quadrant >> 1) * 8 + (quadrant & 1) * 2;
+}
+ivec2 directRecordQuadrantMv(uint mb, int list, int quadrant) {
+    return directRecordMv(mb, list, directQuadrantBlock(quadrant));
+}
+
 #ifndef VK264_HISTORY_READ_ONLY
 // Write the final cache representation used by x264_macroblock_cache_save.
-// P/I and the current B_L0 milestone are representable now.  B L1/BI/direct
-// history is deliberately not guessed; it remains a separate implementation
-// task.  The caller invokes this once per MB after residual finalization.
+// P/I, the current B_L0 milestone, and direct records are representable now.
+// B L1/BI history remains a separate implementation task.  The caller invokes
+// this once per MB after residual finalization.
 void writeMotionHistory(uint mb) {
     if (!historyEnabled()) return;
     const uint slot = historySlot();
@@ -97,7 +122,9 @@ void writeMotionHistory(uint mb) {
     } else {
         type = 4; // P_L0
     }
-    const int partitionType = intra || shape == 0u ? 16 :
+    const bool directHistory = bFrame() && type == 7 && directRecordAvailable(mb);
+    const int partitionType = directHistory ? directRecordPartition(mb) :
+                              intra || shape == 0u ? 16 :
                               shape == 1u ? 13 : shape == 2u ? 14 : 15;
     historySetWord(base, uint(type) | (uint(partitionType) << 8u));
 
@@ -105,7 +132,9 @@ void writeMotionHistory(uint mb) {
     for (int list = 0; list < 2; ++list) {
         for (int quadrant = 0; quadrant < 4; ++quadrant) {
             int ref = -1;
-            if (!intra && (!bFrame() || type == 8)) {
+            if (directHistory) {
+                ref = directRecordRef(mb, list, quadrant);
+            } else if (!intra && (!bFrame() || type == 8)) {
                 const int bx = (quadrant & 1) * 2;
                 const int by = (quadrant >> 1) * 2;
                 const uint part = partitionSlot(shape, 0, bx, by);
@@ -119,7 +148,9 @@ void writeMotionHistory(uint mb) {
     for (int list = 0; list < 2; ++list) {
         for (int block = 0; block < 16; ++block) {
             ivec2 mv = ivec2(0);
-            if (!intra && (!bFrame() || type == 8)) {
+            if (directHistory) {
+                mv = directRecordMv(mb, list, block);
+            } else if (!intra && (!bFrame() || type == 8)) {
                 const int bx = block & 3;
                 const int by = block >> 2;
                 const uint part = partitionSlot(shape, 0, bx, by);

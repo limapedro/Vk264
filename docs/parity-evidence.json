@@ -1736,5 +1736,30 @@
       "ctest": "54/54 passed with one pre-existing skip"
     },
     "note": "Constrained native encoder checkpoint only. Default medium still lacks subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and broader full-stream coverage."
+  },
+  "b_wave_smoke": {
+    "status": "constrained_integration_checkpoint",
+    "full_medium_parity": false,
+    "profile": "fixed-QP CAVLC, one-B compatibility schedule, no deblock, VK264_B_WAVE=1",
+    "fixture": "194x130 deterministic motion; 6 frames at 24 fps; GOP 4; QP 22; refs=3",
+    "idr_fix": "Scheduler-declared IDR is propagated through PictureInfo and BAux[12], so later GOP boundaries emit IDR instead of a non-IDR P picture with reset frame_num/POC.",
+    "wave": {
+      "bytes": 51656,
+      "sha256": "3315ca9a93bdd324151502258a5075883790a1b041980fae616cac237c70311a",
+      "frames_decoded": 6,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "deterministic_repeat": true,
+      "serial_equal": true
+    },
+    "legacy_idr_control": {
+      "bytes": 52568,
+      "sha256": "d982116b8ebac7f96390edd2733af3e95240052ac3495bd5150633d14555e7e9",
+      "frames_decoded": 6,
+      "decode_clean": true,
+      "reconstruction_equal": true
+    },
+    "artifacts": "build/parity/b-wave/ (ignored)",
+    "note": "Constrained spatial-direct B smoke only. It does not establish B L0/L1/BI RD, CABAC, multi-B/BREF integration, default medium, or full preset parity."
   }
 }

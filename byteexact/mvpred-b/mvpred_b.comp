@@ -248,7 +248,7 @@ void main() {
                           colType0, colType1, colPart0, colPart1,
                           fdecPoc, fdecD0, fdecD1, colPoc, colD0, colD1, true);
     int tRef0[4], tMv0x[4], tMv0y[4], tMv1x[4], tMv1y[4], tIref[4];
-    for (int p = 0; p < 4; p++) { // list1 cache preset to ref 1 (mv untouched)
+    for (int p = 0; p < 4; p++) { // list1 cache preset to ref 0 (mvpred.c:233)
         tRef0[p] = 7777; tMv0x[p] = 7777; tMv0y[p] = 7777; tMv1x[p] = 7777; tMv1y[p] = 7777;
         tIref[p] = 7777;
     }
@@ -287,8 +287,8 @@ void main() {
         put(o, 56+p*2, tMv0x[p]); put(o, 57+p*2, tMv0y[p]);
         put(o, 64+p*2, tMv1x[p]); put(o, 65+p*2, tMv1y[p]);
     }
-    // temporal list1 refs are preset 1 for untouched slots; store separately
-    for (int p = 0; p < 4; p++) put(o, 72+p, 1);
+    // temporal list1 refs are preset 0 for untouched slots (mvpred.c:233)
+    for (int p = 0; p < 4; p++) put(o, 72+p, 0);
 
     // ---- dispatcher x264_mb_predict_mv_direct16x16 (mvpred.c:454-516) ----
     int mode = I(b, 0);
@@ -307,12 +307,12 @@ void main() {
         if (mode == 1) {
             avail = tRet != 0 && tRet == 1; part = tc.partEff;
             for (int p = 0; p < 4; p++) {
-                cacheRef[0][p] = tRef0[p]; cacheRef[1][p] = 1;
+                cacheRef[0][p] = tRef0[p]; cacheRef[1][p] = 0;
                 if (tRef0[p] == 7777) { cacheRef[0][p] = 7777; }
                 cacheMv[0][p] = ivec2(tMv0x[p], tMv0y[p]);
                 cacheMv[1][p] = ivec2(tMv1x[p], tMv1y[p]);
             }
-            // intra partitions in temporal have list1 ref untouched(=1 from preset)
+            // intra partitions in temporal have list1 ref untouched(=0 from preset)
         } else {
             avail = spRet == 1; part = sc.partEff;
             for (int p = 0; p < 4; p++) {

@@ -185,8 +185,16 @@ void sliceHeader(uint first, bool intra, uint activeRefs) {
     if (intra) {
         bits(0u, 2); // keep prior output, short-term reference
     } else if (isB) {
-        bits(1u, 1); // direct_spatial_mv_pred_flag: spatial direct, no colocated DPB need
-        bits(0u, 1); // num_ref_idx_active_override_flag (PPS defaults: 1/list)
+        if (bWaveMode()) {
+            bits(bDirectSpatial() ? 1u : 0u, 1); // direct_spatial_mv_pred_flag
+            const uint refs0 = bReferenceCount(0), refs1 = bReferenceCount(1);
+            const bool overrideRefs = refs0 != 1u || refs1 != 1u;
+            bits(uint(overrideRefs), 1);
+            if (overrideRefs) { ue(refs0 - 1u); ue(refs1 - 1u); }
+        } else {
+            bits(1u, 1); // legacy milestone: spatial direct
+            bits(0u, 1); // PPS defaults: one reference per list
+        }
         bits(0u, 2); // ref_pic_list_modification_flag_l0 / _l1
         if (bWords[9] != 0u) bits(0u, 1); // B-reference: adaptive marking = false
         // Disposable B pictures have no dec_ref_pic_marking().

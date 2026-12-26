@@ -7,7 +7,8 @@
 layout(local_size_x = 64) in;
 
 void main() {
-    const uint mb = gl_GlobalInvocationID.x;
+    const uint index = gl_GlobalInvocationID.x;
+    const uint mb = bWaveMode() ? bWaveMb(index) : index;
     if (mb >= pc.mbWidth * pc.mbHeight) return;
     const bool useTemporal = !bDirectSpatial() && bReferenceCount(1) != 0u;
     DirectResult result = useTemporal ? directTemporal(mb) : directSpatial(mb);

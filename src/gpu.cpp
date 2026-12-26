@@ -710,20 +710,32 @@ struct EncoderGpu::Impl {
         constexpr auto write = VK_ACCESS_SHADER_WRITE_BIT;
         constexpr auto read = VK_ACCESS_SHADER_READ_BIT;
         bool isB = pic.b;
+        const bool bWave = isB && (c.aq & (1u << 19u)) != 0u &&
+                           (c.aq & (1u << 20u)) == 0u && (c.aq & 1u) == 0u &&
+                           c.targetBits == 0u && c.partitions == 0u && c.deblock == 0u &&
+                           pic.refInfo.list[0].count != 0u && pic.refInfo.list[1].count != 0u &&
+                           parallelCapable && bDirect != VK_NULL_HANDLE && envFlag("VK264_B_WAVE");
         if (isB) {
             c.aq |= 1u << 17;
-            // B pictures use the paired 4-row slice layout; FrameConfig still
-            // carries one slice per MB row, which makes entropy write headers
-            // for slices with no macroblocks.
-            c.sliceCount = (c.mbHeight + c.sliceRows - 1u) / c.sliceRows;
-            c.slotWords = pairedSlotWords(c);
+            if (bWave) {
+                // x264's B slice is one whole-picture slice.  The wavefront
+                // below supplies raster-causal neighbours explicitly.
+                c.sliceCount = 1u;
+                c.sliceRows = std::max(2u, c.mbHeight);
+                c.slotWords = idrSlotWords(c);
+            } else {
+                // Legacy B milestone: paired 4-row slices and post-residual
+                // direct prediction.  Keep this path unchanged for existing
+                // smoke artifacts until the new path is fully verified.
+                c.sliceCount = (c.mbHeight + c.sliceRows - 1u) / c.sliceRows;
+                c.slotWords = pairedSlotWords(c);
+            }
         } else c.aq &= ~(1u << 17);
-        // B streams keep a single IDR at frame 0.  Further GOP boundaries are
-        // ordinary P anchors: repeated IDRs reset FFmpeg's frame_num/POC state
-        // while the B reference schedule assumes a continuous decode order.
+        // The scheduler supplies IDR metadata for every GOP boundary.  B
+        // pictures reuse frame_num, while actual IDRs reset it and POC together.
         bool bEnabled = (c.aq & (1u << 19)) != 0u;
-        bool intra = !isB && (bEnabled ? c.frameIndex == 0u
-                                       : c.frameIndex % c.gop == 0u);
+        bool intra = !isB && (pic.idr || (bEnabled ? c.frameIndex == 0u
+                                                   : c.frameIndex % c.gop == 0u));
         bool paired = !intra && !isB && c.sliceRows >= 2 && c.partitions == 0;
         bool parity = (c.aq & (1u << 22)) != 0u;
         const bool cabacPartitions = parity && (c.aq & (1u << 20)) != 0u && c.partitions != 0u;
@@ -794,7 +806,8 @@ struct EncoderGpu::Impl {
         // BAux config: [0]=isB, [1]=list0 words, [2]=list1 words,
         // [3]=frame_num, [4]=poc_lsb, [5]=col slot, [6]=dist scale,
         // [7]=motion-history slot, [8]=history enable, [9]=B-reference,
-        // [10]=spatial-direct selection.
+        // [10]=spatial-direct selection, [11]=B wavefront mode,
+        // [12]=scheduler-declared IDR.
         std::array<std::uint32_t, 16> aux{};
         aux[0] = isB ? 1u : 0u;
         aux[1] = pic.list0Slot * c.referenceStrideWords;
@@ -807,6 +820,8 @@ struct EncoderGpu::Impl {
         aux[8] = bEnabled ? 1u : 0u;
         aux[9] = isB && !pic.disposable ? 1u : 0u; // B-reference NAL/marking
         aux[10] = pic.refInfo.directSpatial ? 1u : 0u;
+        aux[11] = bWave ? 1u : 0u;
+        aux[12] = pic.idr ? 1u : 0u;
         vkCmdUpdateBuffer(commands, buffers[BAux].handle, 0, sizeof(aux), aux.data());
         const auto referenceMetadata = x264_reference::packPictureReferenceInfo(pic.refInfo);
         const VkDeviceSize metadataOffset =
@@ -829,7 +844,26 @@ struct EncoderGpu::Impl {
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;
-        if (parityP) {
+        if (bWave) {
+            // Spatial direct prediction reads final motion history from
+            // left/top/topright neighbours.  The skewed wavefront w=2*y+x
+            // places every one of those neighbours in an earlier wave.
+            const std::uint32_t waves = c.mbWidth + 2u * (c.mbHeight - 1u);
+            for (std::uint32_t wave = 0; wave < waves; ++wave) {
+                const std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
+                const std::uint32_t yMax = std::min(c.mbHeight - 1u, wave / 2u);
+                const std::uint32_t count = yMax - yMin + 1u;
+                FrameConfig serial = c;
+                serial.idrWave = wave;
+                vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(serial), &serial);
+                dispatchPipeline(bDirect, (count + 63u) / 64u);
+                barrier(compute, write, compute, read | write);
+                vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
+                vkCmdDispatch(commands, count, 1, 1);
+                barrier(compute, write, compute, read | write);
+            }
+        } else if (parityP) {
             if (envFlag("VK264_PARITY_SERIAL")) {
                 // Exact raster order without the combined shader.  Each
                 // standalone dispatch handles one MB; the host barrier makes
@@ -885,7 +919,7 @@ struct EncoderGpu::Impl {
         // Direct prediction is a separate post-residual pass: current-frame
         // history is complete, so spatial neighbours are final as well.
         // Residual/entropy still use the existing milestone in this checkpoint.
-        if (isB && bDirect != VK_NULL_HANDLE) {
+        if (isB && !bWave && bDirect != VK_NULL_HANDLE) {
             dispatchPipeline(bDirect, (mbCount + 63) / 64);
             barrier(compute, write, compute, read | write);
         }

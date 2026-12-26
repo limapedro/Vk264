@@ -397,6 +397,16 @@ void testReferenceListMetadata() {
           "temporal scale handles negative POC distance");
     check(x264TemporalDistanceScale(6, 0, 0) == 256,
           "zero temporal distance uses unity scale");
+    check(x264BipredWeight(2, 0, 8) == 48,
+          "bipred weight uses the list0 POC ratio");
+    check(x264BipredWeight(6, 4, 8) == 32,
+          "equal list weights use the unweighted average");
+    check(x264BipredWeight(2, 8, 0) == 16,
+          "negative POC distance preserves signed bipred rounding");
+    check(x264BipredWeight(6, 0, 0) == 32,
+          "zero bipred distance uses the unweighted average");
+    check(x264BipredWeight(2, 0, 8, false) == 32,
+          "disabled weighted bipred always uses 32");
 
     std::vector<ReferencePicture> dpb;
     dpb.push_back({0, 0, 0});
@@ -439,6 +449,9 @@ void testReferenceListMetadata() {
     check(static_cast<std::int32_t>(packed[52]) == 128 &&
           static_cast<std::int32_t>(packed[53]) == 192,
           "BAux metadata temporal scale array");
+    check(static_cast<std::int32_t>(packed[68]) == 32 &&
+          static_cast<std::int32_t>(packed[68 + 16]) == 16,
+          "BAux metadata packs the L0/L1 bipred-weight table");
 
     const auto limited = buildPictureReferenceInfo(dpb, history, 3, 6, 1, 1, true);
     check(limited.list[0].count == 1 && limited.list[1].count == 1,

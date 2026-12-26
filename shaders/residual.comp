@@ -102,6 +102,41 @@ int approximateMvBits(ivec2 mv) {
     return 2 * (findMSB(uint(2 * magnitude.x + 1)) + findMSB(uint(2 * magnitude.y + 1)));
 }
 
+// Direct prediction is expanded by x264 to one ref/MV pair per 8x8 quadrant.
+// Luma 4x4 blocks and chroma 4x4 blocks therefore share the quadrant value.
+int directQuadrantForBlock(int blockX, int blockY, bool chroma) {
+    return chroma ? blockY * 2 + blockX : (blockY >> 1) * 2 + (blockX >> 1);
+}
+
+int directPredictionSample(int plane, ivec2 xy, uint mb, int quadrant) {
+    const int ref0 = directRecordRef(mb, 0, quadrant);
+    const int ref1 = directRecordRef(mb, 1, quadrant);
+    const bool valid0 = ref0 >= 0 && ref0 < int(bReferenceCount(0));
+    const bool valid1 = ref1 >= 0 && ref1 < int(bReferenceCount(1));
+    int p0 = 0, p1 = 0;
+    if (valid0)
+        p0 = prediction(plane, xy, directRecordQuadrantMv(mb, 0, quadrant),
+                        bReferenceAddress(0, ref0));
+    if (valid1)
+        p1 = prediction(plane, xy, directRecordQuadrantMv(mb, 1, quadrant),
+                        bReferenceAddress(1, ref1));
+    if (valid0 && valid1) {
+        // x264_macroblock_bipred_init: weight is for list0 and the two
+        // weights sum to 64.  The host packs the exact progressive table.
+        const int weight0 = bBipredWeight(ref0, ref1);
+        return clamp((p0 * weight0 + p1 * (64 - weight0) + 32) >> 6, 0, 255);
+    }
+    if (valid0) return p0;
+    if (valid1) return p1;
+    return 128;
+}
+
+int bDirectPrediction(int plane, ivec2 xy, uint mb, int blockX, int blockY) {
+    const bool chroma = plane != 0;
+    const int quadrant = directQuadrantForBlock(blockX, blockY, chroma);
+    return directPredictionSample(plane, xy, mb, quadrant);
+}
+
 // Wave22 RD: exact-syntax motion pricing helpers (residual.comp only).
 // interPredictorRd mirrors pairedPredictor (macroblock_syntax.glsl:95-110,
 // the predictor mb_entropy.comp / cabac.comp actually signal against on the
@@ -455,11 +490,31 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     int lane = int(gl_LocalInvocationID.x);
     uint mbBase = mb * mbCoefficients;
     uint matchBase = MATCH_STRIDE * mb;
+    if (bWaveMode() && lane == 0) {
+        // Seed the existing MB state with the direct record.  The residual
+        // path below uses directRecord* for actual MC; these fields preserve
+        // the mode for entropy and for the next picture's history.
+        partitioned = false;
+        partShape = 0;
+        if (directRecordAvailable(mb)) {
+            const int ref0 = directRecordRef(mb, 0, 0);
+            matches[matchBase].mode = (1u << 8u) | ((uint(ref0) & 15u) << 1u);
+            matches[matchBase].mv = directRecordQuadrantMv(mb, 0, 0);
+            matches[matchBase].cost = 0u;
+        } else {
+            // Direct prediction can be unavailable for a collocated partition.
+            // Retain the old B_L0 zero-MV milestone for this constrained path.
+            matches[matchBase].mode = 0u;
+            matches[matchBase].mv = ivec2(0);
+            matches[matchBase].cost = 0u;
+        }
+    }
+    barrier();
     // DETERMINISM/ABI: neighbour availability follows the emitted slice
     // layout.  Whole-frame IDR has the full frame as one slice; paired slices
     // only have a top neighbour on rows after the first row of the slice; the
     // legacy slice grid has no top neighbour inside a slice.
-    const bool haveTop = (idrWholeFrame() || parityWholeFrame()) ? (mb >= pc.mbWidth)
+    const bool haveTop = (bWaveMode() || idrWholeFrame() || parityWholeFrame()) ? (mb >= pc.mbWidth)
                         : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
     // Wave26: the P-skip candidate copies the *predicted*-MV reference, which
     // is what the decoder reconstructs for a skipped MB.  Computing it once per
@@ -523,7 +578,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     }
     int cqp = chromaQp(qp);
 
-    if (!intra && lane == 0) {
+    if (!intra && lane == 0 && !bWaveMode()) {
         partitioned = false;
         partShape = 0;
         if (pc.partitions != 0u && pc.motionRadius != 0u) {
@@ -1390,17 +1445,18 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         uint matchIndex = matchBase + (!mbIntra && partitioned ? partitionSlot(uint(partShape), plane, blockX, blockY) : 0u);
         ivec2 mv = mbIntra ? ivec2(0) : matches[matchIndex].mv;
         uint ref = mbIntra ? 0u : partitionReferenceIndex(mb, matchIndex - matchBase);
-        // First B milestone: every B macroblock is B_L0_16x16 with a zero
-        // motion vector.  MVD syntax carries the negated predictor, so no
-        // collocated/direct-MV machinery or second half-pel bank is needed.
-        uint address = bFrame() ? bList0() : (ref == 0u ? pc.previousWords : referenceOffset(ref));
-        if (bFrame()) mv = ivec2(0);
+        const bool directMb = bWaveMode() && directRecordAvailable(mb);
+        // Legacy B milestone: every B macroblock is B_L0_16x16 with a zero
+        // motion vector.  The opt-in wave path instead consumes direct records.
+        uint address = bFrame() && !directMb ? bList0() : (ref == 0u ? pc.previousWords : referenceOffset(ref));
+        if (bFrame() && !directMb) mv = ivec2(0);
         for (int y = 0; y < 4; ++y) {
             ivec4 residual;
             for (int x = 0; x < 4; ++x) {
                 ivec2 xy = origin + ivec2(x, y);
                 int p = mbIntra ? (plane == 0 ? predictI16(chosenMode, blockX * 4 + x, blockY * 4 + y)
                                            : predictChroma(chosenChromaMode, plane - 1, blockX * 4 + x, blockY * 4 + y))
+                              : directMb ? bDirectPrediction(plane, xy, mb, blockX, blockY)
                               : prediction(plane, xy, mv, address);
                 predicted[y][x] = p;
                 residual[x] = srcPixel(plane, xy) - p;
@@ -1728,8 +1784,10 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
             for (uint ref = firstRef; ref < motionSeedCount(); ++ref)
                 matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }
-        matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
-                                         : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
+        const bool directMb = bWaveMode() && directRecordAvailable(mb);
+        if (!directMb)
+            matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
+                                             : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
         // Wave26 chroma: never discard chroma coefficients the quantizer
         // produced.  The legacy rdBitCost screen above (which still sets the
         // skip tradeoff) was pricing a chroma AC block near its full syntax
@@ -1903,6 +1961,13 @@ void main() {
         uint y = yMin + index;
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, true, x != 0u, qp);
+    } else if (bWaveMode()) {
+        // B direct prediction and residual share the same skewed wavefront.
+        // Each workgroup owns one MB; direct records from earlier waves are
+        // visible to spatial prediction through the host barrier.
+        const uint mb = bWaveMb(gl_WorkGroupID.x);
+        if (mb < pc.mbWidth * pc.mbHeight)
+            processMb(mb, false, mb % pc.mbWidth != 0u, qp);
     } else if (parityMode() && !idr() && !bFrame()) {
         // Parity P: the combined shader supplies a raster MB index; the
         // wave path remains available for the original parallel scheduler.

@@ -78,7 +78,8 @@ void setMb(std::vector<std::uint32_t>& words, std::uint32_t slot, std::uint32_t 
 
 struct Fixture {
     std::vector<std::uint32_t> motion = std::vector<std::uint32_t>(TOTAL_WORDS, 0);
-    std::vector<std::uint32_t> aux = std::vector<std::uint32_t>(16 + MB + 68, 0);
+    std::vector<std::uint32_t> aux = std::vector<std::uint32_t>(
+        16 + MB + x264_reference::x264ReferenceMetadataWords, 0);
 };
 
 Fixture makeFixture(bool spatial) {

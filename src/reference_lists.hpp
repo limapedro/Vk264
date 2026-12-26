@@ -36,6 +36,9 @@ struct PictureReferenceInfo {
     std::array<std::int32_t, 18> colToList0{};
     // dist_scale_factor[current L0 ref][collocated L1 ref 0].
     std::array<std::int32_t, 16> temporalScale{};
+    // Implicit bipred weight for every current L0/L1 reference pair.
+    // Indexed as list0 * 16 + list1; 32 is the unweighted average.
+    std::array<std::int32_t, 256> bipredWeight{};
     std::array<std::int32_t, 16> colList0Poc{};
     std::uint32_t colList0Count = 0;
     bool directSpatial = true;
@@ -45,13 +48,15 @@ struct PictureReferenceInfo {
         colToList0[0] = -2; // ref -2
         colToList0[1] = -1; // ref -1
         temporalScale.fill(256);
+        bipredWeight.fill(32);
     }
 };
 
-inline constexpr std::uint32_t x264ReferenceMetadataWords = 68;
+inline constexpr std::uint32_t x264ReferenceMetadataWords = 68 + 256;
 
-// BAux metadata relative words: counts, L0/L1 slots, colToList0, and
-// temporal scales.  The host places this array after the existing parity
+// BAux metadata relative words: counts, L0/L1 slots, colToList0, temporal
+// scales, and the 16x16 implicit bipred-weight table.  The host places this
+// array after the existing parity
 // counter region; keeping the layout here makes it testable without Vulkan.
 inline std::array<std::uint32_t, x264ReferenceMetadataWords>
 packPictureReferenceInfo(const PictureReferenceInfo& info) {
@@ -66,6 +71,8 @@ packPictureReferenceInfo(const PictureReferenceInfo& info) {
         out[34 + i] = static_cast<std::uint32_t>(info.colToList0[i]);
     for (std::uint32_t i = 0; i < 16; ++i)
         out[52 + i] = static_cast<std::uint32_t>(info.temporalScale[i]);
+    for (std::uint32_t i = 0; i < 256; ++i)
+        out[68 + i] = static_cast<std::uint32_t>(info.bipredWeight[i]);
     return out;
 }
 
@@ -95,6 +102,25 @@ inline std::int32_t x264TemporalDistanceScale(std::int32_t currentPoc,
                        -1024, 1023);
 }
 
+// x264_macroblock_bipred_init for progressive frames.  The returned value is
+// the weight applied to list0; list1 receives 64-weight.  This is separate
+// from temporal direct's dist_scale_factor, although both use the same POC
+// ratio calculation.
+inline std::int32_t x264BipredWeight(std::int32_t currentPoc,
+                                     std::int32_t poc0, std::int32_t poc1,
+                                     bool weightedBipred = true) {
+    const std::int32_t td = x264ClipInt(poc1 - poc0, -128, 127);
+    if (td == 0) return 32;
+    const std::int32_t tb = x264ClipInt(currentPoc - poc0, -128, 127);
+    const std::int32_t tx = (16384 + (td < 0 ? -td : td) / 2) / td;
+    const std::int32_t scale = x264ClipInt(
+        x264ShiftRightFloor(std::int64_t(tb) * tx + 32, 6), -1024, 1023);
+    const std::int32_t scaled = x264ShiftRightFloor(scale, 2);
+    if (weightedBipred && scaled >= -64 && scaled <= 128)
+        return 64 - scaled;
+    return 32;
+}
+
 // Build the two progressive reference lists from the DPB in decode order.
 // x264 splits by POC, stable-sorts by display distance, and only then applies
 // the list limits.  history is indexed by display and contains the metadata
@@ -104,7 +130,7 @@ inline PictureReferenceInfo buildPictureReferenceInfo(
     const std::vector<PictureReferenceInfo>& history,
     std::uint32_t currentDisplay, std::int32_t currentPoc,
     std::uint32_t frameReferences, std::uint32_t maxList1References,
-    bool requestedDirectSpatial = true) {
+    bool requestedDirectSpatial = true, bool weightedBipred = true) {
     PictureReferenceInfo result;
     result.directSpatial = requestedDirectSpatial;
 
@@ -166,6 +192,13 @@ inline PictureReferenceInfo buildPictureReferenceInfo(
     for (std::uint32_t i = 0; i < result.list[0].count; ++i)
         result.temporalScale[i] = x264TemporalDistanceScale(
             currentPoc, result.list[0].entries[i].poc, poc1);
+    for (std::uint32_t i = 0; i < result.list[0].count; ++i) {
+        for (std::uint32_t j = 0; j < result.list[1].count; ++j) {
+            result.bipredWeight[i * 16 + j] = x264BipredWeight(
+                currentPoc, result.list[0].entries[i].poc,
+                result.list[1].entries[j].poc, weightedBipred);
+        }
+    }
     return result;
 }
 

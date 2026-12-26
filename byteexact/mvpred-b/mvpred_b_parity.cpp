@@ -336,7 +336,7 @@ std::array<int, OUTW> expected(const Case& c, Coverage& cov) {
         o[16+p] = te.ref0[p]; o[20+p] = te.iref[p];
         o[56+p*2] = te.mv0[p].x; o[57+p*2] = te.mv0[p].y;
         o[64+p*2] = te.mv1[p].x; o[65+p*2] = te.mv1[p].y;
-        o[72+p] = 1;
+        o[72+p] = 0;
     }
     o[30] = sp.ret; o[31] = sp.ctx.partition;
     for (int p = 0; p < 4; p++) {
@@ -360,7 +360,7 @@ std::array<int, OUTW> expected(const Case& c, Coverage& cov) {
         if (c.modeDirect == 1) {
             avail = te.ret == 1; part = te.ctx.partition;
             for (int p = 0; p < 4; p++) {
-                cacheRef[0][p] = te.ref0[p]; cacheRef[1][p] = 1;
+                cacheRef[0][p] = te.ref0[p]; cacheRef[1][p] = 0;
                 cacheMv[0][p] = te.mv0[p]; cacheMv[1][p] = te.mv1[p];
             }
         } else {

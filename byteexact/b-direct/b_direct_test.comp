@@ -11,6 +11,7 @@ struct MotionMatch { ivec2 mv; uint cost; uint mode; };
 layout(std430, binding = 0) buffer Motion { MotionMatch matches[]; };
 layout(std430, binding = 1) buffer BAux { uint bWords[]; };
 
+#define VK264_B_DIRECT_STANDALONE
 #include "reference_metadata.glsl"
 #include "history.glsl"
 #include "direct_math.glsl"

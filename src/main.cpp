@@ -794,6 +794,7 @@ static int runMain(int argc, char** argv) try {
     hooks.pictureInfo = [](const Pic& pic) {
         PictureInfo info{};
         info.b = pic.b; info.disposable = pic.type == PicType::B;
+        info.idr = pic.type == PicType::IDR;
         info.frameNum = pic.frameNum; info.pocLsb = pic.poc;
         info.list0Slot = pic.l0; info.list1Slot = pic.l1; info.colSlot = pic.col;
         info.refInfo = pic.refInfo;

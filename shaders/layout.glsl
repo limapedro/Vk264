@@ -55,7 +55,7 @@ layout(std430, binding=13) buffer MacroblockBodies { uint mbBody[]; };
 // [0] isB, [1] list0 word offset, [2] list1 word offset, [3] frame_num,
 // [4] poc_lsb, [5] collocated slot, [6] mv scale (128 = 2:1 temporal direct),
 // [7] motion-history slot, [8] history enable, [9] B-reference,
-// [10] spatial-direct selection.
+// [10] spatial-direct selection, [11] B wavefront, [12] scheduler IDR.
 layout(std430, binding=14) buffer BAux { uint bWords[]; };
 #include "reference_metadata.glsl"
 // bit 17 marks a B picture, bit 19 marks a stream that uses B pictures.
@@ -127,7 +127,13 @@ int i4x4Mode(uint mb, int sidx) {
     return int((w >> (4 * (sidx & 7))) & 15u);
 }
 
-bool idr() { return bEnabled() ? pc.frameIndex == 0u : (pc.frameIndex % pc.gop) == 0u; }
+bool idr() {
+    // The scheduler can declare an IDR at a later GOP boundary.  The side
+    // channel carries that decision because display index alone is insufficient
+    // when B pictures reorder the encode schedule.
+    return bEnabled() ? (bWords[12] != 0u || pc.frameIndex == 0u)
+                      : (pc.frameIndex % pc.gop) == 0u;
+}
 // Parity mode (aq bit 22, --parity): byte-exact x264 stream construction.
 // Header fields and IDR QP follow x264 set.c/ratecontrol.c exactly instead
 // of Vk264 defaults. Default (bit clear) streams are unchanged.
@@ -179,6 +185,17 @@ int frameQp() {
     return clamp(int(pc.initialQp) + offset, 0, 51);
 }
 uint residualWave() { return pc.idrWave; }
+// Skewed wavefront shared by IDR/P parity and the B direct/residual path.
+// For w=2*y+x, left/top/topleft/topright are all in earlier waves.
+uint bWaveMb(uint index) {
+    const uint wave = residualWave();
+    const uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1u;
+    const uint y = yMin + index;
+    if (y >= pc.mbHeight) return pc.mbWidth * pc.mbHeight;
+    const uint x = wave - 2u * y;
+    if (x >= pc.mbWidth) return pc.mbWidth * pc.mbHeight;
+    return y * pc.mbWidth + x;
+}
 bool pairedRows() {
     // Parity collapses nonpartitioned P pictures to one whole-frame slice,
     // even when the override makes sliceRows equal to mbHeight (including 1).
@@ -214,20 +231,22 @@ int log2MaxPocLsb() { // bframe=1 in ours: max_delta_poc=(1+2)*1*2=6
 // x264 uses avg-qp heuristics we do not port yet).
 int picInitQp() { return pc.targetBits == 0u ? int(pc.initialQp) : 26; }
 uint firstMb(uint slice) {
-    if (idrWholeFrame() || parityWholeFrame()) return 0u;
+    if (bWaveMode() || idrWholeFrame() || parityWholeFrame()) return 0u;
     if (pairedRows()) return slice * pc.sliceRows * pc.mbWidth;
     return (slice / pc.slicesPerRow) * pc.mbWidth + (slice % pc.slicesPerRow) * sliceWidth;
 }
 uint sliceLength(uint slice) {
-    if (idrWholeFrame() || parityWholeFrame()) return pc.mbWidth * pc.mbHeight;
+    if (bWaveMode() || idrWholeFrame() || parityWholeFrame()) return pc.mbWidth * pc.mbHeight;
     if (pairedRows()) return pc.mbWidth * min(pc.sliceRows, pc.mbHeight - pc.sliceRows * slice);
     return min(sliceWidth, pc.mbWidth - (slice % pc.slicesPerRow) * sliceWidth);
 }
 bool leftAvailable(uint mb, uint inSlice) { return inSlice != 0u && mb % pc.mbWidth != 0u; }
 // SHADER: CAVLC nC uses the above neighbour whenever it is in the same slice.
 // IDR whole-frame slices make the row above available too.
-bool topAvailable(uint inSlice) { return (pairedRows() || idrWholeFrame() || parityWholeFrame()) && inSlice >= pc.mbWidth; }
-uint offsetInPair(uint mb) { return mb % (pc.sliceRows * pc.mbWidth); }
+bool topAvailable(uint inSlice) {
+    return (bWaveMode() || pairedRows() || idrWholeFrame() || parityWholeFrame()) && inSlice >= pc.mbWidth;
+}
+uint offsetInPair(uint mb) { return bWaveMode() ? mb : mb % (pc.sliceRows * pc.mbWidth); }
 ivec2 medianMv(ivec2 a, ivec2 b, ivec2 c) { return min(max(a, b), max(min(a, b), c)); }
 bool spatialMotion() { return pc.partitions == 0u && pc.subpel != 0u && pc.motionRadius >= 4u; }
 int hierarchicalMotionLimit() { return int(pc.motionRadius) * (pc.satdCandidates >= 4u ? 16 : 8); }

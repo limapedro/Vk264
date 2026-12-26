@@ -63,7 +63,7 @@ Output words: 0-1 general predict_mv, 2-3 predict_mv_16x16,
 4-9 spatial init MVs/refs, 10-29 temporal (ret, partition,
 preshift/postshift/offset/yshift, ref0[4], i_ref[4], mv0[4], mv1[4],
 list1 ref preset), 30-55 spatial (ret, partition, ref/mv per list×slot),
-56-... temporal MVs are at 56-71, 72-75 list1 preset (see shader),
+56-... temporal MVs are at 56-71, 72-75 list1 preset (0, per mvpred.c:233),
 76-103 dispatcher (ret, b_changed or −99999 sentinel if untouched,
 final partition, direct partition, direct refs/MVs),
 104-122 ref16x16 (count, mvc[9]), 123-124 dsf helper,
@@ -89,7 +89,7 @@ temporal-candidate clip3 saturation.
 Last run (Release, this machine):
 
 ```
-mvpred-b: 8000 cases x 144 output words, temporal(ok=4665 ret0map=3173 ret0thread=162 intraParts=8661) spatial(bothNeg=889 zeroed=304 earlyZero=866 ret0thread=426) dispatcher(none=1946 unchangedNoCopy=744 changedP3=29 changedP12=96) predA-mbaffTr=1385 dsfTd0=1006 rbLowres=458 rbTempClip=4091
+mvpred-b: 8000 cases x 144 output words, temporal(ok=4665 ret0map=3173 ret0thread=162 intraParts=8661) spatial(bothNeg=889 zeroed=304 earlyZero=866 ret0thread=426) dispatcher(none=1946 unchangedNoCopy=639 changedP3=72 changedP12=79) predA-mbaffTr=1385 dsfTd0=1006 rbLowres=458 rbTempClip=4091
 PASS mvpred_b (8000 cases, 1152000 output words compared)
 ```
 

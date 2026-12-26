@@ -48,6 +48,14 @@ the destructor — a per-instance Vulkan object leak. It is now opt-in via
 with a descriptor-layout change, so that is left to the CABAC work.
 
 ### 3. B-frame path is conformant but not reconstruction-exact (known)
+
+**2026-12-26 update:** scheduler-declared IDRs are now propagated through
+`PictureInfo` and BAux, fixing later-GOP IDR emission. The constrained
+six-frame CAVLC B-wave smoke passes frame-count, clean-decode, cropped
+reconstruction, deterministic-repeat, and wave/serial equality checks. This
+is a checkpoint, not general B-frame verification: multi-B/BREF, B RD,
+CABAC, and other fixtures remain open.
+
 Streams decode cleanly, but frames 3–5 of the 320×180 fixture mismatch
 FFmpeg's reconstruction (~456–480 luma samples, originating in the
 deblocked P4 anchor that B3 references). Any `--bframes 1` output is

@@ -32,6 +32,7 @@ struct FrameConfig {
 // B-frame fields travel through this side channel and a small BAux SSBO.
 struct PictureInfo {
     bool b = false;                 // B or B-reference picture
+    bool idr = false;               // scheduler-declared IDR, including later GOP boundaries
     bool disposable = false;        // ordinary B; false for anchors and B-ref
     std::uint32_t frameNum = 0;     // decode-order frame_num (I/P only increment)
     std::uint32_t pocLsb = 0;       // pic_order_cnt_lsb = 2 * display offset in GOP

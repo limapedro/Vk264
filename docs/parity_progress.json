@@ -114,7 +114,7 @@
       "name": "B-frames + lookahead",
       "status": "in_progress",
       "verified": false,
-      "note": "Scheduler, ordered reference-list/temporal metadata, BREF slot/NAL handling, motion-history storage, and a post-residual direct-prediction stage are implemented. The standalone direct stage passes 211 checks; B L0/L1/BI prediction/RD, complete BREF stream integration, lookahead, and full-stream parity gates remain open."
+      "note": "Scheduler and scheduler-declared IDR propagation, ordered reference metadata, exact progressive bipred weights, motion history, and a raster-causal B direct/residual wavefront are implemented. The standalone direct stage passes 211 checks and mvpred-b passes 8000 cases after correcting its temporal list1 ref preset to 0. A constrained six-frame CAVLC smoke passes frame-count, clean-decode, reconstruction, repeat, and wave/serial equality gates. B L0/L1/BI RD, CABAC, multi-B/BREF integration, lookahead, and full-stream parity remain open; no preset is verified."
     },
     {
       "id": "P6",
@@ -161,5 +161,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open. A constrained refs=3 P16 producer/oracle checkpoint also passed canonical CAVLC/CABAC single-MB replays, including nonzero ref=2; it is not full medium parity. The native constrained refs=3 P16 encoder now also passes full-stream CAVLC/CABAC goldens in both scheduler modes; this is not default medium parity."
+  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open. A constrained refs=3 P16 producer/oracle checkpoint also passed canonical CAVLC/CABAC single-MB replays, including nonzero ref=2; it is not full medium parity. The native constrained refs=3 P16 encoder now also passes full-stream CAVLC/CABAC goldens in both scheduler modes; this is not default medium parity. A separate constrained B-wave smoke now passes six-frame decode/reconstruction/determinism gates after scheduler IDR propagation; it is not default medium or full B-frame parity."
 }

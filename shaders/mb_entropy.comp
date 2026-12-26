@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "layout.glsl"
+#define VK264_HISTORY_READ_ONLY
+#include "history.glsl"
 #define WX_MACROBLOCK_BODY
 #include "bitstream.glsl"
 #include "macroblock_syntax.glsl"
@@ -44,12 +46,18 @@ void main() {
     bool intra = wholeIntra || isIntraMb(mb);
     if (!intra) {
         if (bFrame()) {
-            // First milestone: B_L0_16x16 (Table 7-14), one active ref in
-            // each list via PPS defaults, zero MV.  All neighbour L0 MVs of
-            // B blocks are zero, so the decoder's predictor is zero and the
-            // MVD is (0,0).
-            ue(1u);
-            writeMvd(ivec2(0), ivec2(0));
+            if (bWaveMode() && directRecordAvailable(mb)) {
+                // cavlc_mb_header_b: B_DIRECT is one bit, with refs and MVDs
+                // derived by the decoder from the direct cache.
+                bits(1u, 1);
+            } else {
+                // First milestone: B_L0_16x16 (Table 7-14), one active ref in
+                // each list via PPS defaults, zero MV.  All neighbour L0 MVs of
+                // B blocks are zero, so the decoder's predictor is zero and the
+                // MVD is (0,0).
+                ue(1u);
+                writeMvd(ivec2(0), ivec2(0));
+            }
         } else {
             ue(0u); // P_L0_16x16
             uint ref = referenceIndex(mb);
