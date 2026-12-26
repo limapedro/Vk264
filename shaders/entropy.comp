@@ -7,6 +7,11 @@
 
 layout(local_size_x=8) in;
 
+void writeParityRefIdx(uint ref, uint activeRefs) {
+    if (activeRefs == 2u) bits(1u - ref, 1); // bs_write_te(1, ref)
+    else if (activeRefs > 2u) ue(ref);
+}
+
 void appendBodies(uint first, uint count) {
     uint skipRun = 0u;
     for (uint mb = first; mb < first + count; ++mb) {
@@ -42,7 +47,8 @@ void main() {
     if (writeSlot != 0u && parallelCapable()) {
         uint slice = writeSlot - 1u;
         uint first = firstMb(slice), count = sliceLength(slice);
-        uint activeRefs = pairedRows() ? slices[writeSlot].y & 31u : 1u;
+        uint activeRefs = parityWholeFrame() ? max(availableReferences(), 1u) :
+                          (pairedRows() ? slices[writeSlot].y & 31u : 1u);
         uint meta = parallelMetaBase(writeSlot);
         scratchWords[meta] = first;
         scratchWords[meta + 1u] = count;
@@ -60,7 +66,8 @@ void main() {
     } else {
         uint slice = writeSlot - 1u;
         uint first = firstMb(slice), count = sliceLength(slice);
-        uint activeRefs = pairedRows() ? slices[writeSlot].y & 31u : 1u;
+        uint activeRefs = parityWholeFrame() ? max(availableReferences(), 1u) :
+                          (pairedRows() ? slices[writeSlot].y & 31u : 1u);
         sliceHeader(first, intra, activeRefs);
         if (pairedRows()) {
             appendBodies(first, count);
@@ -91,30 +98,47 @@ void main() {
                     ue(skipRun);
                     skipRun = 0u;
                     uint shape = partitionShape(mb);
-                    // Partitioned parity is forced to one reference.  x264
-                    // therefore uses ue(4) for P_8x8 with all ref0 flags;
-                    // ue(3) is the alternate form carrying explicit refs.
-                    ue(shape == 1u ? 4u : (shape == 2u ? 1u : (shape == 3u ? 2u : 0u)));
+                    uint activeRefs = max(availableReferences(), 1u);
+                    uint refs[4];
+                    for (int p = 0; p < 4; ++p)
+                        refs[p] = partitionReferenceIndex(mb, 1u + uint(p));
+                    bool anyRef = activeRefs > 1u &&
+                                  ((refs[0] | refs[1] | refs[2] | refs[3]) != 0u);
+                    // P_8x8 uses ue(4) only when all four quadrants use ref0;
+                    // otherwise ue(3) carries four explicit ref_idx values.
+                    ue(shape == 1u ? (anyRef ? 3u : 4u) :
+                       (shape == 2u ? 1u : (shape == 3u ? 2u : 0u)));
                     if (shape == 1u) {
-                        bits(15u, 4); // P_8x8, all ref0, 8x8 subpartitions
+                        bits(15u, 4); // four D_L0_8x8 subpartitions
+                        if (anyRef)
+                            for (int p = 0; p < 4; ++p)
+                                writeParityRefIdx(refs[p], activeRefs);
                         for (int p = 0; p < 4; ++p) {
                             ivec2 predictor;
                             vfPredictFinal(mb, 4 * p, 2, 1, predictor);
                             writeMvd(matches[matchBase + 1u + uint(p)].mv, predictor);
                         }
                     } else if (shape == 2u) {
+                        if (activeRefs > 1u)
+                            for (int p = 0; p < 2; ++p)
+                                writeParityRefIdx(partitionReferenceIndex(mb, 5u + uint(p)), activeRefs);
                         for (int p = 0; p < 2; ++p) {
                             ivec2 predictor;
                             vfPredictFinal(mb, 8 * p, 4, 2, predictor);
                             writeMvd(matches[matchBase + 5u + uint(p)].mv, predictor);
                         }
                     } else if (shape == 3u) {
+                        if (activeRefs > 1u)
+                            for (int p = 0; p < 2; ++p)
+                                writeParityRefIdx(partitionReferenceIndex(mb, 7u + uint(p)), activeRefs);
                         for (int p = 0; p < 2; ++p) {
                             ivec2 predictor;
                             vfPredictFinal(mb, 4 * p, 2, 3, predictor);
                             writeMvd(matches[matchBase + 7u + uint(p)].mv, predictor);
                         }
                     } else {
+                        if (activeRefs > 1u)
+                            writeParityRefIdx(partitionReferenceIndex(mb, 0u), activeRefs);
                         ivec2 predictor;
                         vfPredict16Final(mb, predictor);
                         writeMvd(mv, predictor);

@@ -544,7 +544,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         // Veryfast partition analysis has already selected the exact x264
         // shape and final costs.  Do not re-run the legacy heuristic over it.
-        if (parityMode() && paritySubme() == 2u && pc.partitions != 0u) {
+        if (parityMode() && (paritySubme() == 2u || paritySubme() == 4u) && pc.partitions != 0u) {
             partShape = int(partitionShape(mb));
             partitioned = partShape != 0;
         }
@@ -871,7 +871,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                             (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
                             (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
                 bool pass = gate;
-                if (parityMode() && paritySubme() == 4u && pc.references > 1u) {
+                if (parityMode() && paritySubme() == 4u) {
                     // For subme>=3 x264 tries the P_SKIP probe from ref0's
                     // completed in-search result, without requiring a skipped
                     // neighbour.  The probe is gated by residual cost and by
@@ -1717,13 +1717,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         if (skipMb) matches[matchBase].mv = skipMv;
         if (parityMode() && parityProbeSkip) {
-            // The subme=4 multi-reference probe returns from the ref0 search
-            // before x264's outer P_SKIP cleanup.  That cleanup preserves
+            // The subme=4 early probe returns from the ref0 search before
+            // x264's outer P_SKIP cleanup.  That cleanup preserves
             // ref0's completed search MV and clears only later references
             // (analyse.c:3040-3043); those MVs are temporal candidates for
             // the next frame.  Other probe paths use skip_analysis and clear
             // every reference instead.
-            uint firstRef = (paritySubme() == 4u && pc.references > 1u) ? 1u : 0u;
+            uint firstRef = paritySubme() == 4u ? 1u : 0u;
             for (uint ref = firstRef; ref < motionSeedCount(); ++ref)
                 matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }

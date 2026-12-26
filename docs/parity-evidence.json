@@ -32,14 +32,14 @@
     "build": "x264 core 164",
     "status": "canonical source revision pinned; retained local core-164 golden streams used for this matrix"
   },
-  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles, the superfast constrained profile, and the constrained faster P16 profile pass expanded pinned serial/wave suites and short QP matrices. The faster P16 ref0 P_SKIP predictor/cleanup and subme>=3 predictor clamp fixes also pass 16/16 low494/social720 corpus streams in both scheduler modes with repeat, clean-decode, decoded-reference and reconstruction gates. Superfast pure defaults still require B-frames, 8x8 DCT, deblocking, weighted prediction, and scene-cut behavior; full normal faster P8x8/trellis/default behavior is not claimed. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
+  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles, superfast constrained, veryfast checkpoints, faster P16 refs=1/2, and the constrained refs=2 P8x8/P16x8/P8x16 partition profile have byte-exact serial/wave evidence. The full current golden harness passes 42 cases per mode and CTest passes 54/54 with one pre-existing skip. P16 refs=2 also passes 16/16 corpus streams with repeat/decode/reconstruction gates; the larger partition corpus passes 8/8 byte comparisons. Normal faster/fast defaults, subme>=6 RD, B-frames/lookahead, AQ/MB-tree, weighted prediction, 8x8 DCT, deblocking, same-name CLI aliases, broader CI reference regeneration, and performance optimization remain open. No preset is marked fully verified until all preset features and broader gates pass.",
   "summary": {
-    "cases": 26,
-    "full_byte_identical": 26,
-    "sei_stripped_identical": 26,
-    "decode_clean": 26,
-    "reconstruction_equal": 26,
-    "deterministic": 26
+    "cases": 38,
+    "full_byte_identical": 38,
+    "sei_stripped_identical": 38,
+    "decode_clean": 38,
+    "reconstruction_equal": 38,
+    "deterministic": 38
   },
   "cases": [
     {
@@ -1074,27 +1074,33 @@
   },
   "expanded_golden_suites": {
     "harness": "harness/parity_serial_golden.py",
-    "cases_per_mode": 30,
+    "cases_per_mode": 42,
     "ultrafast_cases_per_mode": 14,
     "superfast_cases_per_mode": 6,
     "faster_p16_cases_per_mode": 6,
     "pure_ultrafast_cases_per_mode": 8,
     "serial": {
       "exit_code": 0,
-      "output": "build/parity/faster-golden-serial"
+      "output": "build/parity/faster-golden-serial",
+      "log": "build/parity/faster-corpus/ctest_after_guard.log"
     },
     "wave": {
       "exit_code": 0,
-      "output": "build/parity/faster-golden-wave"
+      "output": "build/parity/faster-golden-wave",
+      "log": "build/parity/faster-corpus/ctest_after_guard.log"
     },
     "ctest": {
       "exit_code": 0,
       "tests": 54,
       "failed": 0,
       "skipped": 1,
-      "log": "build/parity/faster-corpus/ctest_after_faster_fixes.log"
+      "log": "build/parity/faster-corpus/ctest_after_guard.log"
     },
-    "faster_corpus_gates": "build/parity/faster-corpus/corpus_gates.log"
+    "faster_corpus_gates": "build/parity/faster-corpus/corpus_gates_after_guard.log",
+    "faster_p16_ref1_cases_per_mode": 6,
+    "faster_partition_cases_per_mode": 6,
+    "faster_partition_gates": "build/parity/faster-partitions/small_ref2_gates_after_guard.log",
+    "faster_partition_corpus": "build/parity/faster-partitions/corpus_ref2_after_guard.log"
   },
   "faster_p16_matrix": {
     "cases": 6,
@@ -1184,36 +1190,8 @@
         "all_ok": true
       },
       {
-        "case": "low494_qp22_cavlc",
-        "mode": "serial",
-        "bytes": 448708,
-        "reference_bytes": 448708,
-        "sha256": "838f8cd806265157acc9dd019a38322df04d8a775387513e61e8b7c859267433",
-        "reference_sha256": "838f8cd806265157acc9dd019a38322df04d8a775387513e61e8b7c859267433",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
         "case": "low494_qp22_cabac",
         "mode": "wave",
-        "bytes": 375319,
-        "reference_bytes": 375319,
-        "sha256": "fce37ff221359063a5fd15996bdcde176958916dd58004899dce2df8fb81572c",
-        "reference_sha256": "fce37ff221359063a5fd15996bdcde176958916dd58004899dce2df8fb81572c",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
-        "case": "low494_qp22_cabac",
-        "mode": "serial",
         "bytes": 375319,
         "reference_bytes": 375319,
         "sha256": "fce37ff221359063a5fd15996bdcde176958916dd58004899dce2df8fb81572c",
@@ -1240,36 +1218,8 @@
         "all_ok": true
       },
       {
-        "case": "low494_qp38_cavlc",
-        "mode": "serial",
-        "bytes": 98615,
-        "reference_bytes": 98615,
-        "sha256": "5fd37c77403ba2d6753ab67fc5d1f4fe9759f9fff1998c779cd8efbc01b4516c",
-        "reference_sha256": "5fd37c77403ba2d6753ab67fc5d1f4fe9759f9fff1998c779cd8efbc01b4516c",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
         "case": "low494_qp38_cabac",
         "mode": "wave",
-        "bytes": 74821,
-        "reference_bytes": 74821,
-        "sha256": "79b17f7fd67e92190c3b67fb1accb8d46f318209cc48e6f6744270f9411ecf87",
-        "reference_sha256": "79b17f7fd67e92190c3b67fb1accb8d46f318209cc48e6f6744270f9411ecf87",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
-        "case": "low494_qp38_cabac",
-        "mode": "serial",
         "bytes": 74821,
         "reference_bytes": 74821,
         "sha256": "79b17f7fd67e92190c3b67fb1accb8d46f318209cc48e6f6744270f9411ecf87",
@@ -1296,20 +1246,6 @@
         "all_ok": true
       },
       {
-        "case": "social720_qp22_cavlc",
-        "mode": "serial",
-        "bytes": 176239,
-        "reference_bytes": 176239,
-        "sha256": "0617ebbfde005a341c38c235d9f3702a80146524ca3fbe9e9a9ffa929c3569cd",
-        "reference_sha256": "0617ebbfde005a341c38c235d9f3702a80146524ca3fbe9e9a9ffa929c3569cd",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
         "case": "social720_qp22_cabac",
         "mode": "wave",
         "bytes": 158832,
@@ -1324,36 +1260,8 @@
         "all_ok": true
       },
       {
-        "case": "social720_qp22_cabac",
-        "mode": "serial",
-        "bytes": 158832,
-        "reference_bytes": 158832,
-        "sha256": "aa0d7074d5cbe911dcb9e08a523aef52c14340c1e3c5841d6f9759febbcea001",
-        "reference_sha256": "aa0d7074d5cbe911dcb9e08a523aef52c14340c1e3c5841d6f9759febbcea001",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
         "case": "social720_qp38_cavlc",
         "mode": "wave",
-        "bytes": 33971,
-        "reference_bytes": 33971,
-        "sha256": "cb33afa0d34c7ad7c53d16d9eaaf1dc5dfff79397863a93844d26d93bebb28ad",
-        "reference_sha256": "cb33afa0d34c7ad7c53d16d9eaaf1dc5dfff79397863a93844d26d93bebb28ad",
-        "equal": true,
-        "deterministic": true,
-        "decoded_reconstruction_equal": true,
-        "reconstruction_equal": true,
-        "decode_clean": true,
-        "all_ok": true
-      },
-      {
-        "case": "social720_qp38_cavlc",
-        "mode": "serial",
         "bytes": 33971,
         "reference_bytes": 33971,
         "sha256": "cb33afa0d34c7ad7c53d16d9eaaf1dc5dfff79397863a93844d26d93bebb28ad",
@@ -1372,6 +1280,104 @@
         "reference_bytes": 28099,
         "sha256": "24ce405c93725e5f0068b232c4b232c9fbec268c15717e0e9c6e5674c14194cc",
         "reference_sha256": "24ce405c93725e5f0068b232c4b232c9fbec268c15717e0e9c6e5674c14194cc",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "low494_qp22_cavlc",
+        "mode": "serial",
+        "bytes": 448708,
+        "reference_bytes": 448708,
+        "sha256": "838f8cd806265157acc9dd019a38322df04d8a775387513e61e8b7c859267433",
+        "reference_sha256": "838f8cd806265157acc9dd019a38322df04d8a775387513e61e8b7c859267433",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "low494_qp22_cabac",
+        "mode": "serial",
+        "bytes": 375319,
+        "reference_bytes": 375319,
+        "sha256": "fce37ff221359063a5fd15996bdcde176958916dd58004899dce2df8fb81572c",
+        "reference_sha256": "fce37ff221359063a5fd15996bdcde176958916dd58004899dce2df8fb81572c",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "low494_qp38_cavlc",
+        "mode": "serial",
+        "bytes": 98615,
+        "reference_bytes": 98615,
+        "sha256": "5fd37c77403ba2d6753ab67fc5d1f4fe9759f9fff1998c779cd8efbc01b4516c",
+        "reference_sha256": "5fd37c77403ba2d6753ab67fc5d1f4fe9759f9fff1998c779cd8efbc01b4516c",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "low494_qp38_cabac",
+        "mode": "serial",
+        "bytes": 74821,
+        "reference_bytes": 74821,
+        "sha256": "79b17f7fd67e92190c3b67fb1accb8d46f318209cc48e6f6744270f9411ecf87",
+        "reference_sha256": "79b17f7fd67e92190c3b67fb1accb8d46f318209cc48e6f6744270f9411ecf87",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "social720_qp22_cavlc",
+        "mode": "serial",
+        "bytes": 176239,
+        "reference_bytes": 176239,
+        "sha256": "0617ebbfde005a341c38c235d9f3702a80146524ca3fbe9e9a9ffa929c3569cd",
+        "reference_sha256": "0617ebbfde005a341c38c235d9f3702a80146524ca3fbe9e9a9ffa929c3569cd",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "social720_qp22_cabac",
+        "mode": "serial",
+        "bytes": 158832,
+        "reference_bytes": 158832,
+        "sha256": "aa0d7074d5cbe911dcb9e08a523aef52c14340c1e3c5841d6f9759febbcea001",
+        "reference_sha256": "aa0d7074d5cbe911dcb9e08a523aef52c14340c1e3c5841d6f9759febbcea001",
+        "equal": true,
+        "deterministic": true,
+        "decoded_reconstruction_equal": true,
+        "reconstruction_equal": true,
+        "decode_clean": true,
+        "all_ok": true
+      },
+      {
+        "case": "social720_qp38_cavlc",
+        "mode": "serial",
+        "bytes": 33971,
+        "reference_bytes": 33971,
+        "sha256": "cb33afa0d34c7ad7c53d16d9eaaf1dc5dfff79397863a93844d26d93bebb28ad",
+        "reference_sha256": "cb33afa0d34c7ad7c53d16d9eaaf1dc5dfff79397863a93844d26d93bebb28ad",
         "equal": true,
         "deterministic": true,
         "decoded_reconstruction_equal": true,
@@ -1393,6 +1399,180 @@
         "decode_clean": true,
         "all_ok": true
       }
-    ]
+    ],
+    "verification": "Fresh rerun after refs=1 P16 enablement and profile-gating fixes; all 16 low494/social720 streams pass byte identity, deterministic repeat, clean decode, decoded-reference, and reconstruction gates in both modes.",
+    "logs": {
+      "matrix": "build/parity/faster-corpus/matrix_after_ref2_fresh.log",
+      "gates": "build/parity/faster-corpus/corpus_gates_after_guard.log"
+    }
+  },
+  "faster_p16_ref1_matrix": {
+    "cases": 6,
+    "modes": [
+      "wave",
+      "serial"
+    ],
+    "all_ok": true,
+    "fixture": "194x130 deterministic motion; 6 frames; GOP 4; refs=1; subme=4; P16-only; deblock=0; CAVLC/CABAC",
+    "results": [
+      {
+        "entropy": "cavlc",
+        "qp": 22,
+        "bytes": 36338,
+        "sha256": "6dd0ab285c438e51b0133b94dadcf6d02d820a269a92b8bda63c14e856bb5a73"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 22,
+        "bytes": 25334,
+        "sha256": "2e036857ea42232d9f2e4463f7d8c2e99d1eec8c9e359842e767c985a1781137"
+      },
+      {
+        "entropy": "cavlc",
+        "qp": 30,
+        "bytes": 23141,
+        "sha256": "8bbee57633a1f2a24db8b77ac0560e3b678277231c166344a2a55bc6df127da0"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 30,
+        "bytes": 17779,
+        "sha256": "206b3e2d6c751742944065dcfb771d7800025a2275dba1496f7b9da45ecc387c"
+      },
+      {
+        "entropy": "cavlc",
+        "qp": 38,
+        "bytes": 14032,
+        "sha256": "8912a91c276d0f3ad764f1ed88751d2a207643833a0ce5c2963501714566b37b"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 38,
+        "bytes": 11976,
+        "sha256": "1d5c0a1d0f5b28191ff3a74ace7b7af07a176082a9076289db527e0e5e8662a9"
+      }
+    ],
+    "log": "build/parity/faster-partitions/p16_ref1_complete.log",
+    "verification": "All six QP/entropy cases pass byte identity in wave and serial; focused golden decode, reconstruction, and repeat gates also pass."
+  },
+  "faster_partition_matrix": {
+    "small_cases": 6,
+    "modes": [
+      "wave",
+      "serial"
+    ],
+    "small_all_ok": true,
+    "fixture": "194x130 deterministic motion; 6 frames; GOP 4; refs=2; subme=4; P8x8/P16x8/P8x16; deblock=0; CAVLC/CABAC",
+    "results": [
+      {
+        "entropy": "cavlc",
+        "qp": 22,
+        "bytes": 36528,
+        "sha256": "377c6688e09d0e52aa5b6eec221f20cee3da52c7bea302c3b627633055ef8e6c"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 22,
+        "bytes": 25422,
+        "sha256": "3ec263cde7c5dd6708e61ea33cd33c0b72e0f6d2c28dc921ca5010e3a39b08d1"
+      },
+      {
+        "entropy": "cavlc",
+        "qp": 30,
+        "bytes": 23243,
+        "sha256": "df8baf32626d3ea08b843929a326e91926216168a76ea8bb08438dd6158327be"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 30,
+        "bytes": 17855,
+        "sha256": "0a8096b4bf16474e8fbf09590219c94a14b3b93704846a6a66a59b282fb53b25"
+      },
+      {
+        "entropy": "cavlc",
+        "qp": 38,
+        "bytes": 14084,
+        "sha256": "10bd2aba56254ce64e5f65f2d80e9c7e21ebfa26bcb23cb6eef37867b149ef34"
+      },
+      {
+        "entropy": "cabac",
+        "qp": 38,
+        "bytes": 12048,
+        "sha256": "1d89c24ab1f1109df7372b20deb84abc29993886a74343f65df515f71642bfca"
+      }
+    ],
+    "small_gates": "build/parity/faster-partitions/small_ref2_gates_after_guard.log",
+    "refs1_regression": "build/parity/faster-partitions/small_matrix_ref1_after_guard.log",
+    "corpus_cases": 8,
+    "corpus_all_ok": true,
+    "corpus_fixture": "low494 480x494 and social720 720x1280; 16 frames; GOP 120; QP 30; CAVLC/CABAC; wave and serial",
+    "corpus_results": [
+      {
+        "case": "low494_qp30_cavlc",
+        "mode": "wave",
+        "equal": true,
+        "bytes": 209207,
+        "reference_bytes": 209207,
+        "sha256": "7fb65c23f34226c0e7cc68e9c8a7bc878e3822969f37c3baf01b92bc6363909d"
+      },
+      {
+        "case": "low494_qp30_cavlc",
+        "mode": "serial",
+        "equal": true,
+        "bytes": 209207,
+        "reference_bytes": 209207,
+        "sha256": "7fb65c23f34226c0e7cc68e9c8a7bc878e3822969f37c3baf01b92bc6363909d"
+      },
+      {
+        "case": "low494_qp30_cabac",
+        "mode": "wave",
+        "equal": true,
+        "bytes": 163991,
+        "reference_bytes": 163991,
+        "sha256": "f9944c12795f67717d9acaf80be0a497dd3bc7b89f28990f774f7131c682eab9"
+      },
+      {
+        "case": "low494_qp30_cabac",
+        "mode": "serial",
+        "equal": true,
+        "bytes": 163991,
+        "reference_bytes": 163991,
+        "sha256": "f9944c12795f67717d9acaf80be0a497dd3bc7b89f28990f774f7131c682eab9"
+      },
+      {
+        "case": "social720_qp30_cavlc",
+        "mode": "wave",
+        "equal": true,
+        "bytes": 68265,
+        "reference_bytes": 68265,
+        "sha256": "4d3c38f98518a9435a57184cff8008ba732801f00768070fcd5dacfa4b8997a9"
+      },
+      {
+        "case": "social720_qp30_cavlc",
+        "mode": "serial",
+        "equal": true,
+        "bytes": 68265,
+        "reference_bytes": 68265,
+        "sha256": "4d3c38f98518a9435a57184cff8008ba732801f00768070fcd5dacfa4b8997a9"
+      },
+      {
+        "case": "social720_qp30_cabac",
+        "mode": "wave",
+        "equal": true,
+        "bytes": 60272,
+        "reference_bytes": 60272,
+        "sha256": "9673e401501222068bf8363707b3976473093d823243fcf16711342336850a27"
+      },
+      {
+        "case": "social720_qp30_cabac",
+        "mode": "serial",
+        "equal": true,
+        "bytes": 60272,
+        "reference_bytes": 60272,
+        "sha256": "9673e401501222068bf8363707b3976473093d823243fcf16711342336850a27"
+      }
+    ],
+    "corpus_log": "build/parity/faster-partitions/corpus_ref2_after_guard.log",
+    "verification": "Small refs=2 partition streams pass byte identity and repeat/decode/reconstruction gates. Larger partition corpus is byte-exact in both modes; it is not counted as a repeat/reconstruction gate run."
   }
 }

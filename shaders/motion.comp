@@ -139,13 +139,17 @@ int paritySubpelRef(ivec2 xy, ivec2 mv) {
     return paritySubpelRefAt(xy, mv, pc.previousWords);
 }
 
-int paritySad16At(ivec2 origin, ivec2 mvQ, uint address) {
+int paritySadAt(ivec2 origin, ivec2 mvQ, uint address, int width, int height) {
     int s = 0;
-    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
+    for (int yy = 0; yy < height; ++yy) for (int xx = 0; xx < width; ++xx) {
         ivec2 xy = origin + ivec2(xx, yy);
         s += abs(srcPixel(0, xy) - paritySubpelRefAt(xy, mvQ, address));
     }
     return s;
+}
+
+int paritySad16At(ivec2 origin, ivec2 mvQ, uint address) {
+    return paritySadAt(origin, mvQ, address, 16, 16);
 }
 
 int paritySad16(ivec2 origin, ivec2 mvQ) {
@@ -172,10 +176,10 @@ int paritySatd4(ivec4 block[4]) {
 
 // x264 pixel_satd_16x16: eight 8x4 blocks.  Each 8x4 block is two
 // independent 4x4 Hadamards whose raw sums are rounded once together.
-int paritySatd16At(ivec2 origin, ivec2 mvQ, uint address) {
+int paritySatdAt(ivec2 origin, ivec2 mvQ, uint address, int width, int height) {
     int total = 0;
-    for (int by = 0; by < 16; by += 4) {
-        for (int bx = 0; bx < 16; bx += 8) {
+    for (int by = 0; by < height; by += 4) {
+        for (int bx = 0; bx < width; bx += 8) {
             int pair = 0;
             for (int side = 0; side < 2; ++side) {
                 ivec4 block[4];
@@ -191,6 +195,10 @@ int paritySatd16At(ivec2 origin, ivec2 mvQ, uint address) {
         }
     }
     return total;
+}
+
+int paritySatd16At(ivec2 origin, ivec2 mvQ, uint address) {
+    return paritySatdAt(origin, mvQ, address, 16, 16);
 }
 
 int paritySatd16(ivec2 origin, ivec2 mvQ) {
@@ -256,9 +264,17 @@ void main() {
             int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
             int qp = frameQp();
 #ifndef VK264_PARITY_SERIAL_INCLUDE
-            if (pc.partitions == 0u && paritySubme() == 4u && pc.references > 1u) {
+            const bool fasterParity4 = parityMode() && intra46Mode() &&
+                paritySubme() == 4u && pc.subpel == 0u && pc.deblock == 0u &&
+                !trellisMode() && pc.references <= 2u;
+            if (pc.partitions == 0u && fasterParity4) {
                 fasterP16(mb, origin, qp, mnx, mxx, mny, mxy,
                           limX0, limX1, limY0, limY1);
+                return;
+            }
+            if (pc.partitions != 0u && fasterParity4) {
+                fasterPartitions(mb, origin, qp, mnx, mxx, mny, mxy,
+                                 limX0, limX1, limY0, limY1);
                 return;
             }
 #endif

@@ -6,7 +6,13 @@ The encoder accepts planar 8-bit YUV420 and emits an Annex B elementary stream. 
 
 ## Project status
 
-This branch (`feat/bframes-lookahead`) carries experimental B-frame and native-CABAC work on top of the shipping CAVLC encoder; the default paths remain the tested CAVLC I/P encoder. See [docs/REPO_AUDIT.md](docs/REPO_AUDIT.md) for a full audit (strengths, ranked flaws, and what is fixed vs. open), [docs/improvement_roadmap.md](docs/improvement_roadmap.md) for the measured experiment history, and [CONTRIBUTING.md](CONTRIBUTING.md) for build/test gates. Note there is no root license yet — the tree vendors GPL-2.0 x264 code under `x264-vulkan/`, so see the audit before distributing binaries.
+Vk264 is an experimental Vulkan H.264 encoder with a long-term goal of byte-exact x264 output across all presets, followed by Vulkan performance work. The current parity worktree is `vibe/x264-veryfast-partitions`; the canonical reference is the vendored x264 core-164 snapshot recorded in [docs/PARITY_MAP.md](docs/PARITY_MAP.md). Full preset parity is **not complete yet**.
+
+Verified constrained checkpoints include ultrafast (including its pure-default stream mode), superfast, veryfast partition checkpoints, and faster P16 with one or two references at subme=4. The small P16 matrix covers QP 22/30/38, CAVLC and CABAC, in both wave and exact-serial scheduling. The refs=2 P16 profile also passes the 16-case low494/social720 corpus matrix in both modes, including decode, reconstruction, and deterministic-repeat gates. The refs=2 P8x8/P16x8/P8x16 partition profile passes the small 194x130 matrix and all 8 larger low494/social720 QP30 corpus streams in both modes. The small partition stream gates and full CTest suite (54/54, with one pre-existing skip) also pass; the larger partition corpus is recorded as byte-exact comparisons, not as a repeat/reconstruction gate run.
+
+These are explicitly constrained parity profiles, not claims that the same-name x264 presets are complete. Normal faster/fast/medium behavior—including the subme=6 macroblock-RD layer required by `fast`—B-frames and lookahead, AQ/MB-tree, weighted prediction, 8x8 DCT, deblocking, rate control, same-name CLI aliases, broader corpus coverage, and CI reference regeneration remain open. See [the parity map](docs/PARITY_MAP.md), [machine-readable evidence](docs/parity-evidence.json), and [the determinism audit](docs/HILBERT_DETERMINISM.md) for the current gates and limitations.
+
+See [docs/REPO_AUDIT.md](docs/REPO_AUDIT.md) for the full repository audit, [docs/improvement_roadmap.md](docs/improvement_roadmap.md) for measured experiment history, and [CONTRIBUTING.md](CONTRIBUTING.md) for build/test gates. Note there is no root license yet — the tree vendors GPL-2.0 x264 code under `x264-vulkan/`, so see the audit before distributing binaries.
 
 ## Build and run
 
@@ -64,7 +70,32 @@ x264 uses single-pass ABR with VBV and NVENC uses CBR. Both references use a two
 
 Vk264 has three local-file rate-control modes. The default `--bitrate` path is single-pass average-rate feedback (start QP 14). `--smooth-abr 1` opts into an EMA controller that is capped at QP 32 on 50 fps and higher sources. `--twopass 1 --bitrate N` is an offline planner for local files: it makes two fixed-QP probe encodes, fits a per-frame bit/QP curve, pins duplicate frames to the same QP, and dithers a constant-QP plan to the target with no frame-to-frame feedback. It adds roughly two encodes of setup time, so process fps falls below the live OBS gate; it is not exposed in OBS. Lowering `--twopass-alpha` below 1.0 varies QP with complexity but overshoots the target rate by 10-20% on this CAVLC I/P pipeline and is therefore experimental. See `docs/improvement_roadmap.md` for the measurements and rejected variants.
 
-### Measured on the GTX 1660 SUPER
+### Parity-profile benchmark — RX 7600, 2026-12-26
+
+The fixed-QP parity paths were benchmarked on the 16-frame `social720` fixture at 720×1280, 24 fps, QP 30, GOP 120, CAVLC. Vk264 numbers are the median of two runs; process fps includes startup and I/O, while loop fps comes from the Vulkan encoder report. The x264 baseline is one run of the pinned core-164 executable. All eight Vk264 streams were byte-identical to their corresponding x264 streams; full commands, hashes, and individual timings are in `build/parity/benchmarks/social720-16f/summary.json`.
+
+| Profile | Encoder / scheduler | Process fps | Encode-loop fps | Stream bytes |
+|---|---|---:|---:|---:|
+| P16, refs=2 | x264 core 164 | 37.477 | — | 68,869 |
+| P16, refs=2 | Vk264 wave | 0.358 | 0.360 | 68,869 |
+| P16, refs=2 | Vk264 exact serial | 0.121 | 0.121 | 68,869 |
+| P8x8/P16x8/P8x16, refs=2 | x264 core 164 | 29.939 | — | 68,265 |
+| P8x8/P16x8/P8x16, refs=2 | Vk264 wave | 0.215 | 0.215 | 68,265 |
+| P8x8/P16x8/P8x16, refs=2 | Vk264 exact serial | 0.080 | 0.080 | 68,265 |
+
+Reproduce with the pinned reference executable supplied through `--reference`:
+
+```powershell
+python harness/parity_benchmark.py `
+  --input build/parity/corpus-inputs/social720.yuv `
+  --out build/parity/benchmarks/social720-16f `
+  --width 720 --height 1280 --frames 16 --fps 24 `
+  --qp 30 --gop 120 --runs 2 --reference /path/to/x264-core164.exe
+```
+
+These are short-fixture correctness-profile measurements, not a 1920×1080@60 or ABR throughput claim. The current priority is byte correctness; the large gap to x264 is the next performance-work target after the remaining parity gates pass.
+
+### Historical measurements on the GTX 1660 SUPER
 
 Each run used 600 frames at 1920×1080 and 60 fps, targeting 6 Mbps with 120-frame GOPs. PSNR-Y is measured against the supplied YUV masters, which came from compressed gameplay captures.
 

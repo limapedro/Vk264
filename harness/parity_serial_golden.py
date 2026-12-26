@@ -9,7 +9,10 @@ also pin partitioned P analysis and level-dependent MV ranges at levels 1.1
 and 3.0. Ultrafast cases pin QP 22/30/38 with IDR and P pictures in both
 constrained and pure default-stream modes. Superfast cases pin the same QP
 sweep for the constrained profile. Faster cases pin the constrained P16-only
-refs=2/subme=4 profile for QP 22/30/38 in both entropy modes.
+refs=2/subme=4 profile for QP 22/30/38 in both entropy modes. Faster P16
+refs=1 cases pin the same subme=4 profile with one reference. Faster-partition
+cases pin the refs=2/subme=4 P8x8/P16x8/P8x16 profile with explicit per-partition
+reference indices in both entropy modes.
 """
 from __future__ import annotations
 
@@ -68,12 +71,28 @@ FASTER_QP_EXPECTED = {
     ("cavlc", 38): (14029, "15213bb3802005b9cfa75cd1fbf3655e6053a44ff444c0be43a0497777e7d691"),
     ("cabac", 38): (11948, "099863692e1054a3d42aeb94ac259b21f361cf0756d6037af09c85e860f73cb8"),
 }
+FASTER_P16_REF1_QP_EXPECTED = {
+    ("cavlc", 22): (36338, "6dd0ab285c438e51b0133b94dadcf6d02d820a269a92b8bda63c14e856bb5a73"),
+    ("cabac", 22): (25334, "2e036857ea42232d9f2e4463f7d8c2e99d1eec8c9e359842e767c985a1781137"),
+    ("cavlc", 30): (23141, "8bbee57633a1f2a24db8b77ac0560e3b678277231c166344a2a55bc6df127da0"),
+    ("cabac", 30): (17779, "206b3e2d6c751742944065dcfb771d7800025a2275dba1496f7b9da45ecc387c"),
+    ("cavlc", 38): (14032, "8912a91c276d0f3ad764f1ed88751d2a207643833a0ce5c2963501714566b37b"),
+    ("cabac", 38): (11976, "1d5c0a1d0f5b28191ff3a74ace7b7af07a176082a9076289db527e0e5e8662a9"),
+}
+FASTER_PARTITION_QP_EXPECTED = {
+    ("cavlc", 22): (36528, "377c6688e09d0e52aa5b6eec221f20cee3da52c7bea302c3b627633055ef8e6c"),
+    ("cabac", 22): (25422, "3ec263cde7c5dd6708e61ea33cd33c0b72e0f6d2c28dc921ca5010e3a39b08d1"),
+    ("cavlc", 30): (23243, "df8baf32626d3ea08b843929a326e91926216168a76ea8bb08438dd6158327be"),
+    ("cabac", 30): (17855, "0a8096b4bf16474e8fbf09590219c94a14b3b93704846a6a66a59b282fb53b25"),
+    ("cavlc", 38): (14084, "10bd2aba56254ce64e5f65f2d80e9c7e21ebfa26bcb23cb6eef37867b149ef34"),
+    ("cabac", 38): (12048, "1d89c24ab1f1109df7372b20deb84abc29993886a74343f65df515f71642bfca"),
+}
 
 
 def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
                     recon: Path | None = None, width=WIDTH, height=HEIGHT,
                     frames=FRAMES, fps=FPS, qp=QP, gop=GOP):
-    reference_count = "2" if preset == "faster" else "1"
+    reference_count = "2" if preset in ("faster", "faster-partitions") else "1"
     command = [args.encoder, source, stream, width, height, frames, fps,
                "--preset", "fast", "--ref", reference_count, "--deblock", "0", "--subpel", "0",
                "--parity", "1", "--qp", qp, "--gop", gop,
@@ -82,8 +101,10 @@ def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
         command += ["--parity-default", "1"]
     if preset == "superfast":
         command += ["--intra46", "1", "--psubme", "1"]
-    if preset == "faster":
+    if preset in ("faster", "faster-partitions", "faster-p16-ref1"):
         command += ["--intra46", "1", "--psubme", "4"]
+    if preset == "faster-partitions":
+        command += ["--partitions", "1", "--p-slice-rows", "2"]
     if preset == "veryfast":
         command += ["--parity-default", "1", "--intra46", "1", "--psubme", "2",
                     "--partitions", "1", "--p-slice-rows", "2"]
@@ -152,6 +173,12 @@ def main():
         for (entropy, qp), expected in FASTER_QP_EXPECTED.items():
             config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
             run_case(args, root, source, config, "faster", entropy, expected, label=f"qp{qp}")
+        for (entropy, qp), expected in FASTER_P16_REF1_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "faster-p16-ref1", entropy, expected, label=f"qp{qp}")
+        for (entropy, qp), expected in FASTER_PARTITION_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "faster-partitions", entropy, expected, label=f"qp{qp}")
         level30_source = root / "input-level30.yuv"
         make_source(level30_source, *LEVEL30_CONFIG[:3], "motion")
         for (preset, entropy), expected in LEVEL30_EXPECTED.items():

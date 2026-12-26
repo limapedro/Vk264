@@ -152,7 +152,7 @@ CI reference regeneration remain separate gates.
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC)|e4ed1d9|
 |veryfast|preset + isolation overrides TBD|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2 --partitions 1 [--cabac 0|1]`|partitioned CAVLC and CABAC byte-exact through 120 frames; low-level MV-range golden also passes; broader verification pending|`0536ff8`|
-|faster|constrained P16: refs=2, subme=4, HEX|`--preset fast --ref 2 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 4 [--cabac 0|1]`|**6 QP/entropy goldens and 16/16 low494/social720 corpus streams match in serial and wave; full normal faster pending** (P8x8, trellis=1, defaults)|this branch|
+|faster|constrained P16 refs=1/2 and refs=2 partitions: subme=4, HEX|`--preset fast --ref 1 or 2 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 4 [--partitions 1] [--cabac 0|1]`|**P16 refs=1/2 small goldens and 16/16 P16 corpus streams pass in serial and wave; refs=2 partitions pass small goldens and 8/8 larger corpus byte comparisons; full normal faster pending** (trellis=1, defaults, subme>=6 RD)|this branch|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|
 |slow|TBD|TBD|pending: subme=8, trellis=2, ref=5|—|
@@ -166,12 +166,12 @@ The constrained ultrafast profile remains byte-exact with the pinned reference
 options. The pure-default mode (`--parity-default 1`) now also matches pure
 x264 `ultrafast` pinned fixed-QP streams: it removes AUD NALs, selects the automatic
 level and MV range, and emits the default `psy_rd=1.00:0.00` settings SEI.
-The expanded `harness/parity_serial_golden.py` suite passes 30 cases in both
+The expanded `harness/parity_serial_golden.py` suite passes 42 cases in both
 serial and wave modes, including QP 22/30/38, CAVLC/CABAC, six constrained
-faster P16 cases, and pure-default level 1.1/3.0 streams. A separate 18-case
-short QP matrix also passes. The
-same-name `--preset ultrafast` CLI alias and broader corpus/CI regeneration
-remain separate integration gates.
+faster P16 refs=2 cases, six refs=1 P16 cases, six refs=2 partition cases,
+and pure-default level 1.1/3.0 streams. A separate 18-case short QP matrix
+also passes. The same-name `--preset ultrafast` CLI alias and broader
+corpus/CI regeneration remain separate integration gates.
 
 ### Faster P16 update
 
@@ -354,3 +354,18 @@ the codename for the determinism port.
   1500 kb/s: `d6d32a5819a472e007e792fe7874f8b901980391d11b856723d1c4415d6c1910`,
   4,702,964 B; 120f QP30: `d1fa8e8372293e92e785998c7b728d84637e1367f1bf8c35
   35a8706e39b4b90d`, PSNR unchanged vs Wave 27 at 41.97 Y).
+
+## Current parity increment (2026-12-26)
+
+The current branch adds the constrained faster P16 refs=1 and refs=2 paths and the refs=2 P8x8/P16x8/P8x16 partition path. The refs=1 P16 enablement also fixes the previous fallback to legacy subme=0/1/2 motion search. Host profile claims now require the actual constrained flags, and non-partitioned subme=4 parity rejects more than two references instead of entering unsupported search state.
+
+Verification evidence:
+
+- Full `harness/parity_serial_golden.py`: 42 cases per scheduler mode, including six refs=1 P16 and six refs=2 partition cases; both wave and serial passed.
+- Full CTest: 54/54 passed, with the existing `x264_deblock_frame_subgroup_parity` skip.
+- Refs=2 small partition stream gates: deterministic repeat, clean decode, decoded-reference equality and reconstruction equality all passed.
+- P16 refs=2 corpus: 16/16 low494/social720 streams passed in both modes with all gates.
+- Larger refs=2 partition corpus: 8/8 low494/social720 QP30 streams matched byte-for-byte in both modes; this is recorded separately from the repeat/reconstruction gate suite.
+- RX 7600 benchmark results and the reproducible `harness/parity_benchmark.py` command are recorded in `README.md` and `build/parity/benchmarks/social720-16f/summary.json`.
+
+The next preset is x264 `fast`. Its subme=6 setting enables `i_mbrd=1`, so the next implementation milestone is the `rd_cost_mb`/P macroblock RD decision layer, not just another motion-search iteration count. Normal fast defaults and the other unfinished preset features remain outside the current verified claim.

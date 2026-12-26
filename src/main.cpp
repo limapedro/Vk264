@@ -476,8 +476,16 @@ static int runMain(int argc, char** argv) try {
     if (twoPass && useVulkanPort)
         throw std::runtime_error("--twopass is only available on the native CAVLC backend");
     auto requestedReferences = config.references;
+    // The subme=4 partition profile is the first parity path that can use
+    // two reference pictures.  Keep the existing one-reference restriction
+    // for every other partitioned configuration, but do not discard the
+    // requested reference count for this constrained profile.
+    const bool preservePartitionReferences = parityFlag && intra46Flag &&
+        paritySubme == 4u && config.partitions != 0u && config.sliceRows >= 2u &&
+        config.references >= 1u && config.references <= 2u && config.subpel == 0u &&
+        config.deblock == 0u && trellis == 0u && !bFrames;
     if (config.sliceRows < 2 || config.partitions) {
-        config.references = 1;
+        if (!preservePartitionReferences) config.references = 1;
         config.flatIntra = 0;
         config.aq = 0;
         // With one-row slices top-neighbour availability is false inside a
@@ -485,7 +493,7 @@ static int runMain(int argc, char** argv) try {
         // macroblock boundaries at all and leaves a visible 16-pixel grid.
         if (config.deblock == 1) config.deblock = 2;
     }
-    if (useVulkanPort) config.references = 1;
+    if (useVulkanPort && !preservePartitionReferences) config.references = 1;
     // In average-rate mode a high --qp is only a STARTING point: the shader
     // rate controller adjusts at most +/-2 QP per frame, so starting at 34
     // leaves the first IDR (and every keyframe) far too coarse and permanently
@@ -537,16 +545,25 @@ static int runMain(int argc, char** argv) try {
     const bool parityCabac = (config.aq & (1u << 20)) != 0u;
     if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
+    if (parityFlag && paritySubme == 4u && config.partitions == 0u &&
+        config.references > 2u)
+        throw std::runtime_error("subme=4 P16 parity supports only one or two reference pictures");
     std::vector<char> paritySei;
     const bool fasterP16Parity = parityFlag && intra46Flag && paritySubme == 4u &&
-        config.references == 2u && config.partitions == 0u && trellis == 0u && !parityDefaultStream;
+        config.references >= 1u && config.references <= 2u && config.partitions == 0u &&
+        config.subpel == 0u && config.deblock == 0u && trellis == 0u &&
+        !twoPass && config.targetBits == 0u && !parityDefaultStream;
+    const bool fasterPartitionParity = preservePartitionReferences &&
+        !twoPass && config.targetBits == 0u && !parityDefaultStream;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) &&
-        (config.references == 1u || fasterP16Parity) &&
+        (config.references == 1u || fasterP16Parity || fasterPartitionParity) &&
         config.subpel == 0u && config.deblock == 0u &&
-        (config.partitions == 0u || (intra46Flag && paritySubme == 2u)) &&
+        (config.partitions == 0u || (intra46Flag &&
+         (paritySubme == 2u || (paritySubme == 4u && fasterPartitionParity)))) &&
         ((!intra46Flag && paritySubme == 0u) ||
-         (intra46Flag && (paritySubme == 1u || paritySubme == 2u)) || fasterP16Parity);
+         (intra46Flag && (paritySubme == 1u || paritySubme == 2u)) ||
+         fasterP16Parity || fasterPartitionParity);
     if (earlyParitySei) {
         ParitySeiOptions options;
         options.cabac = cabac;
@@ -561,6 +578,11 @@ static int runMain(int argc, char** argv) try {
         options.subme = paritySubme;
         if (fasterP16Parity) {
             options.analyse = "0x1:0x1";
+            options.me = "hex";
+            options.trellis = 0;
+        }
+        if (fasterPartitionParity) {
+            options.analyse = "0x1:0x11";
             options.me = "hex";
             options.trellis = 0;
         }
@@ -789,7 +811,12 @@ static int runMain(int argc, char** argv) try {
         // so the writer's word-aligned slot packing remains intact.
         if (parityDefaultStream && frame.bytes) {
             framed = stripParityAud(frame.annexB, frame.bytes);
-            framed = normalizeParityStartCodes(framed.data(), static_cast<std::uint32_t>(framed.size()), parityCabac);
+            haveFramed = true;
+        }
+        if ((parityDefaultStream || fasterPartitionParity) && frame.bytes) {
+            const char* data = haveFramed ? framed.data() : frame.annexB;
+            const std::uint32_t size = haveFramed ? static_cast<std::uint32_t>(framed.size()) : frame.bytes;
+            framed = normalizeParityStartCodes(data, size, parityCabac);
             haveFramed = true;
         }
         // x264 writes its settings SEI once at stream start, not at every IDR.

@@ -193,18 +193,35 @@ void cabacSubpartitionP(int sub) {
     else { cabacDecision(22, 1); cabacDecision(23, sub == 2 ? 1 : 0); }
 }
 
-void cabacPartitionHeader(uint mb, bool left, bool top) {
+void cabacPartitionRef(uint mb, int bx, int by, bool left, bool top, uint activeRefs) {
+    if (activeRefs <= 1u) return;
+    ivec2 mv;
+    int ref, refL = -2, refT = -2;
+    vfFinalValue(mb, bx, by, mv, ref);
+    if (bx > 0) vfFinalValue(mb, bx - 1, by, mv, refL);
+    else if (left) vfFinalValue(mb, -1, by, mv, refL);
+    if (by > 0) vfFinalValue(mb, bx, by - 1, mv, refT);
+    else if (top) vfFinalValue(mb, bx, -1, mv, refT);
+    cabacRefP(ref, refL, refT);
+}
+
+void cabacPartitionHeader(uint mb, bool left, bool top, uint activeRefs) {
     uint shape = partitionShape(mb);
     cabacDecision(14, 0);
     if (shape == 0u) {
         cabacDecision(15, 0); cabacDecision(16, 0);
+        cabacPartitionRef(mb, 0, 0, left, top, activeRefs);
         cabacEncodePartitionMvd(mb, 0u, 0, 0, left, top);
     } else if (shape == 2u) {
         cabacDecision(15, 1); cabacDecision(17, 1);
+        cabacPartitionRef(mb, 0, 0, left, top, activeRefs);
+        cabacPartitionRef(mb, 0, 2, left, top, activeRefs);
         cabacEncodePartitionMvd(mb, 5u, 0, 0, left, top);
         cabacEncodePartitionMvd(mb, 6u, 0, 2, left, top);
     } else if (shape == 3u) {
         cabacDecision(15, 1); cabacDecision(17, 0);
+        cabacPartitionRef(mb, 0, 0, left, top, activeRefs);
+        cabacPartitionRef(mb, 2, 0, left, top, activeRefs);
         cabacEncodePartitionMvd(mb, 7u, 0, 0, left, top);
         cabacEncodePartitionMvd(mb, 8u, 2, 0, left, top);
     } else {
@@ -212,10 +229,10 @@ void cabacPartitionHeader(uint mb, bool left, bool top) {
         // The veryfast analysis currently emits four D_L0_8x8 quadrants.
         for (int q = 0; q < 4; ++q) cabacSubpartitionP(0);
         for (int q = 0; q < 4; ++q)
+            cabacPartitionRef(mb, 2 * (q & 1), 2 * (q >> 1), left, top, activeRefs);
+        for (int q = 0; q < 4; ++q)
             cabacEncodePartitionMvd(mb, 1u + uint(q), 2 * (q & 1), 2 * (q >> 1), left, top);
     }
-    // Partitioned parity currently has one reference, so no ref_idx bins are
-    // emitted.  Multi-reference partitions need per-partition ref storage.
 }
 
 void main() {
@@ -328,7 +345,7 @@ void main() {
             }
         } else {
             if (parityCabacWholeFrame()) {
-                cabacPartitionHeader(mb, left, top);
+                cabacPartitionHeader(mb, left, top, activeRefs);
             } else {
                 uint ref = referenceIndex(mb);
                 ivec2 mv = matches[MATCH_STRIDE * mb].mv;

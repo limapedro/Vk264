@@ -9,9 +9,9 @@
     "total_presets": 10,
     "verified_work_packages": 0,
     "total_work_packages": 11,
-    "golden_cases": 26,
-    "sei_stripped_verified_cases": 26,
-    "full_byte_identical_cases": 26,
+    "golden_cases": 38,
+    "sei_stripped_verified_cases": 38,
+    "full_byte_identical_cases": 38,
     "corpus_selected": 7
   },
   "presets": [
@@ -37,13 +37,13 @@
       "name": "faster",
       "status": "in_progress",
       "verified": false,
-      "note": "Constrained P16 refs=2/subme=4: 6 pinned QP/entropy cases and 16/16 low494/social720 corpus streams pass in serial and wave, including repeat/decode/reconstruction gates; ref0 P_SKIP and predictor-clamp fixes verified. Full normal P8x8/trellis/default features and broader CI verification remain pending."
+      "note": "Constrained P16 refs=1/2 and refs=2 P8x8/P16x8/P8x16 pass small wave/serial goldens; P16 refs=2 passes 16/16 corpus gates and larger partitions pass 8/8 byte comparisons. Full normal faster features, subme>=6 RD, and broader CI verification remain pending."
     },
     {
       "name": "fast",
       "status": "in_progress",
       "verified": false,
-      "note": "Existing Vk264 fast is not x264-fast equivalent"
+      "note": "Next preset: subme=6 enables x264 i_mbrd=1 macroblock RD. Port rd_cost_mb and the P RD decision layer before claiming fast parity; normal B/lookahead/AQ/trellis/defaults remain open."
     },
     {
       "name": "medium",
@@ -95,7 +95,7 @@
       "name": "Early preset ladder",
       "status": "in_progress",
       "verified": false,
-      "note": "Ultrafast/superfast and constrained faster P16 serial/wave golden suites pass; faster P16 also passes 16/16 low494/social720 corpus streams in both modes with repeat/decode/reconstruction gates. Normal faster P8x8/trellis/defaults and broader CI reference regeneration remain open."
+      "note": "Ultrafast/superfast/veryfast and constrained faster P16 refs=1/2 plus refs=2 partitions have expanded serial/wave golden evidence. P16 refs=2 passes 16/16 corpus gates; larger partitions pass 8/8 byte comparisons. Fast requires the subme=6 RD decision layer next."
     },
     {
       "id": "P3",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default, superfast constrained, and constrained faster P16 profiles have expanded byte-exact serial/wave evidence; faster P16 additionally passes 16/16 low494/social720 corpus streams in both modes with repeat/decode/reconstruction gates. Pure superfast defaults, full normal faster features, and broader corpus diversity/CI reference regeneration remain open."
+  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open."
 }
