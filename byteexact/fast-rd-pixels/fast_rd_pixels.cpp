@@ -136,8 +136,8 @@ fast_rd::P16RdInput make_legacy_input(const PixelRdInput& input,
 }
 
 void validate_pixel_rd_input(const PixelRdInput& input) {
-    require(input.reference_count >= 1 && input.reference_count <= 2,
-            "P16 reference_count must be one or two");
+    require(input.reference_count >= 1 && input.reference_count <= 3,
+            "P16 reference_count must be one to three");
     require(input.pixels.references.size() ==
             static_cast<std::size_t>(input.reference_count),
             "pixel references and reference_count must agree");
@@ -226,8 +226,8 @@ rd_pixels::P16Input make_pixel_candidate(const rd_pixels::P16Input& base,
 
 PixelCostModel::PixelCostModel(const rd_pixels::P16Input& input, int mv_range)
     : input_(input), mv_range_(mv_range) {
-    require(!input_.references.empty() && input_.references.size() <= 2,
-            "PixelCostModel supports one or two references");
+    require(!input_.references.empty() && input_.references.size() <= 3,
+            "PixelCostModel supports one to three references");
     require(mv_range_ > 0 &&
             mv_range_ <= std::numeric_limits<int>::max() / 8,
             "PixelCostModel mv_range is outside the table domain");
@@ -308,8 +308,8 @@ PixelRdResult evaluate_p16_rd_pixels(const PixelRdInput& input) {
 
 PixelSearchResult search_and_evaluate_p16(const PixelSearchInput& input,
                                           fast_search::Trace* trace) {
-    require(!input.refs.empty() && input.refs.size() <= 2,
-            "search_and_evaluate_p16 supports one or two references");
+    require(!input.refs.empty() && input.refs.size() <= 3,
+            "search_and_evaluate_p16 supports one to three references");
     require(input.pixels.references.size() == input.refs.size(),
             "search references and pixel references must agree");
     require(input.mv_range > 0 &&

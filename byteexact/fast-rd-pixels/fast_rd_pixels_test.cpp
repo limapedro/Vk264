@@ -160,7 +160,11 @@ rd_pixels::P16Input make_search_fixture() {
     ref1.y = rd_pixels::make_edge_replicated(pattern_plane(64, 64, 47), 32);
     ref1.u = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 53), 16);
     ref1.v = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 59), 16);
-    input.references = {ref0, ref1};
+    rd_pixels::Reference ref2;
+    ref2.y = rd_pixels::make_edge_replicated(pattern_plane(64, 64, 71), 32);
+    ref2.u = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 83), 16);
+    ref2.v = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 89), 16);
+    input.references = {ref0, ref1, ref2};
     input.reference = 0;
     input.mv = {0, 0};
     input.mvp = {0, 0};
@@ -333,7 +337,7 @@ void check_search_reference(const rd_pixels::P16Input& base,
 void test_search_integration() {
     const rd_pixels::P16Input base = make_search_fixture();
     fast_rd_pixels::PixelCostModel model(base, 32);
-    for (int count = 1; count <= 2; ++count) {
+    for (int count = 1; count <= 3; ++count) {
         std::vector<fast_search::RefInput> refs;
         for (int ref = 0; ref < count; ++ref)
             refs.push_back(make_ref_input(ref));
@@ -393,7 +397,7 @@ void test_search_integration() {
     // producer input and its measured state/SSD drive final RD.
     fast_rd_pixels::PixelSearchInput search_input;
     search_input.pixels = base;
-    search_input.refs = {make_ref_input(0), make_ref_input(1)};
+    search_input.refs = {make_ref_input(0), make_ref_input(1), make_ref_input(2)};
     search_input.options = options;
     search_input.mv_range = 32;
     search_input.mode = rd_pixels::EntropyMode::Cavlc;

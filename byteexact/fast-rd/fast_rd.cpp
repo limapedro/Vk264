@@ -61,8 +61,8 @@ P16InterSelection select_p16_inter_rd(int rd16x16, int rd16x8,
 x264_rd::MbState make_p16_mb_state(const fast_search::RefInput& input,
                                    const fast_search::RefResult& candidate,
                                    int reference_count, int qp) {
-    if (reference_count < 1 || reference_count > 2)
-        throw std::invalid_argument("P16 reference_count must be one or two");
+    if (reference_count < 1 || reference_count > 3)
+        throw std::invalid_argument("P16 reference_count must be one to three");
     if (candidate.ref != input.ref)
         throw std::invalid_argument("P16 candidate reference does not match input");
     if (candidate.ref < 0 || candidate.ref >= reference_count)

@@ -76,6 +76,8 @@ private:
             return {4, -4};
         if (ref == 1)
             return {0, 0};
+        if (ref == 2)
+            return {-3, 5};
         throw std::invalid_argument("synthetic model reference domain");
     }
 };
@@ -359,7 +361,7 @@ void test_state_and_entropy() {
 
 void test_search_integration() {
     SyntheticModel model;
-    for (int reference_count = 1; reference_count <= 2; ++reference_count) {
+    for (int reference_count = 1; reference_count <= 3; ++reference_count) {
         std::vector<fast_search::RefInput> inputs;
         for (int ref = 0; ref < reference_count; ++ref)
             inputs.push_back(make_ref_input(ref));
@@ -408,7 +410,7 @@ void test_search_integration() {
 
         fast_rd::P16RdInput rd_input = make_rd_input(
             inputs[searched.bestRef], winner, reference_count, model,
-            reference_count == 2);
+            reference_count >= 2);
         const fast_rd::P16RdResult rd = fast_rd::evaluate_p16_rd(rd_input);
         check_rd_against_reference(rd_input, rd, id + 10);
     }

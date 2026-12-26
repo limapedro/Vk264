@@ -65,7 +65,7 @@ P16InterSelection select_p16_inter_rd(int rd16x16, int rd16x8,
 
 // Build the whole-P16 syntax state needed by the entropy writers.  The
 // candidate must be a result from searchP16 or refineSubpelP16 for input.
-// reference_count is the number of L0 references (one or two in this unit).
+// reference_count is the number of L0 references (one to three in this unit).
 // The adapter supplies ref cache, QP, CBP=0, and MVD=mv-mvp.  Neighbour
 // contexts are deterministic zero/-1 defaults; no sub-block predictors are
 // inferred.

@@ -71,7 +71,7 @@ private:
 //   pixels.reference == candidate.ref == search_input.ref
 //   pixels.mv       == candidate.mv
 //   pixels.mvp      == search_input.mvp
-// pixels.references and reference_count describe the same one/two ordered L0
+// pixels.references and reference_count describe the same one-to-three ordered L0
 // reference set.  QP and pixel storage are validated by the producer only
 // after the RD gate permits evaluation; this preserves the existing gate's
 // early-return behavior.
@@ -118,7 +118,7 @@ struct PixelRdResult {
 
 PixelRdResult evaluate_p16_rd_pixels(const PixelRdInput& input);
 
-// Convenience end-to-end CPU path.  refs must describe the same one/two
+// Convenience end-to-end CPU path.  refs must describe the same one-to-three
 // references as pixels.references.  The search options control the existing
 // subme=6 search; rd_early_terminate independently controls the RD gate so
 // tests can exercise both switches explicitly.  The gate SATD is the real
