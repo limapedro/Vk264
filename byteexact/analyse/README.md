@@ -20,7 +20,8 @@ read-only reference only: `motion_search.comp`, `motion_metrics.comp`,
 | `psy_trellis_init` (561), `mb_init_fenc_cache` (570) | Not ported: DCT/cache plumbing for psy-rd (macroblock/rdo units) |
 | `mb_analyse_intra_chroma` (586) | **Ported** for 4:2:0: x3 path (:619–636) and generic path (:638–662) cost accumulation over supplied per-plane SATDs. 4:4:4 branch (:591–613) not ported (documented gap) |
 | `mb_analyse_intra` (668) | **Ported**: I16x16 (:690–742, x3 + generic), I8x8 generic aggregation (:746–862), I4x4 generic aggregation (:865–979), incl. thresholds, early returns and incomplete-block scaling. Pixel prediction, `intra_mbcmp_x9_*` fast paths, `x264_mb_encode_i4x4/i8x8` calls, and the direction-shortcut truncation are **not** in this shader (see Gaps — SATDs and the predicted mode are inputs) |
-| `intra_rd` (982), `intra_rd_refine` (1016) | Not ported: these *call* `rd_cost_mb`/`rd_cost_i4x4`/`rd_cost_i8x8`/`rd_cost_chroma` (rdo.c) per mode and re-score. The RD *outputs* of those calls are this unit's inputs; the threshold gating that decides whether to call them is *not* in these functions |
+| `intra_rd` (982) | **Decision layer ported** as task 2: SATD-threshold gating, `i_mbrd`, PCM cost, and final I16/I4/I8/PCM strict-`<` selection over supplied RD candidates. Pixel encoding, `rd_cost_mb`, cache updates, and `intra_rd_refine` remain external inputs/work |
+| `intra_rd_refine` (1016) | Not ported: it calls `rd_cost_mb` for alternative predictions and updates the selected cache |
 | `mb_analyse_inter_p16x16` (1255), `…_p8x8*` (1334/1425), `…_p16x8` (1480), `…_p8x16` (1546), `…_p4x4*` (1611–1795), `analyse_bi_chroma` (1796), `mb_analyse_inter_direct` (1844), `mb_analyse_inter_b16x16` (1890), `…_b8x8*` (2171/2283), `…_b16x8` (2360), `…_b8x16` (2454) | Not ported: these run `x264_me_*` searches (me.c / motion_search units). Their outputs (`x264_me_t.cost/cost_mv/i_ref_cost`, `i_satd8x8`) are this unit's inputs |
 | `mb_analyse_p_rd` (2547) | **Ported** over supplied RD candidates: thresh (:2549), 16x16/16x8/8x16/8x8 gating (:2552–2619), sub-8x8 `bcost/btype` loop (:2589–2611) incl. the `subtype==btype continue` quirk |
 | `mb_analyse_b_rd` (2622) | **Ported** over supplied RD candidates: thresh (:2624), per-candidate gating (:2626–2689) |
@@ -193,7 +194,8 @@ Requires Vulkan SDK (glslc) via `find_package(Vulkan REQUIRED COMPONENTS glslc)`
 2. Add a `verifyAnalyse` case (or `#include` the driver core) to
    `dct_parity.cpp` + dispatch line, mirroring
    `byteexact/analyse/analyse_parity.cpp` (task 0: push `{0,n,3,629}`,
-   groupsX=n; task 1: push `{1,n,420,368}`, groupsX=n).
+   groupsX=n; task 1: push `{1,n,420,368}`, groupsX=n; task 2 intra-RD:
+   push `{2,n,12,8}`, groupsX=n).
 3. Extend `INVENTORY.md`: `encoder/analyse.c` row → partial (cost tables,
    intra aggregation over supplied SATDs, P/B SATD selection, p_rd/b_rd
    gating, transform-rd, final compares); remaining gaps below.
@@ -207,8 +209,9 @@ Requires Vulkan SDK (glslc) via `find_package(Vulkan REQUIRED COMPONENTS glslc)`
    fast paths in `mb_analyse_intra` (decision-equivalent only if the
    shortcut's mode list is fed as the available list — input-side fix).
 3. `rd_cost_mb/rd_cost_part/rd_cost_i4x4/rd_cost_i8x8/rd_cost_chroma`
-   (rdo.c — U14 rdo-trellis), hence `intra_rd`, `intra_rd_refine`,
-   `mb_analyse_qp_rd`, and qpel-RD refinement loops.
+   (rdo.c — U14 rdo-trellis), plus cache updates and `intra_rd_refine`.
+   Task 2 consumes their RD outputs; it does not implement those pixel/entropy
+   calls or the `mb_analyse_qp_rd`/qpel-RD refinement loops.
 4. ME search outputs (`x264_me_*`, me.c — U10 me-multiref): all
    `mb_analyse_inter_*` search bodies, `refine_bidir`, weighted/chroma ME.
 5. `analyse_update_cache`, MV-limit/thread/interlace plumbing in

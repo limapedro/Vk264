@@ -104,14 +104,15 @@ Or run the driver directly:
 
 ```sh
 byteexact/rd-pixels-gpu/.build/cmake/Release/rd_pixels_gpu_test.exe \
-  byteexact/rd-pixels-gpu/.build/cmake/rd_pixels_gpu.spv
+  byteexact/rd-pixels-gpu/.build/cmake/rd_pixels_gpu.spv \
+  byteexact/rd-pixels-gpu/.build/cmake/analyse.spv
 ```
 
 Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
 Radeon RX 7600:
 
 ```text
-rd_pixels_gpu: PASS checks=375 failures=0 cases=15 plus repeat
+rd_pixels_gpu: PASS checks=387 failures=0 cases=15 plus repeat
 100% tests passed, 0 tests failed out of 1
 ```
 
@@ -124,6 +125,12 @@ repeated dispatch. Intra coverage includes the canonical MB 0 I16/I4 replay,
 explicit predictions, the separate I16 DC coefficients, an AC-only/zero-DC
 regression, and synthetic QP 0/26/51 cases; both entropy writers and RD are
 checked from GPU-produced state.
+
+When `analyse.spv` is supplied, the canonical MB 0 I16/I4 RD costs measured
+from the GPU-produced state are also dispatched through the Vulkan `intra_rd`
+decision task. Both CAVLC and CABAC select I4 with the measured cost, closing
+the isolated pixel → entropy/RD → decision chain. This still is not production
+`residual.comp` integration or a full-stream parity claim.
 
 An ignored canonical core-164 replay also passed all four frame-2 refs=2
 cases (MB 0 and MB 1, CAVLC and CABAC) through the real Vulkan shader.  The

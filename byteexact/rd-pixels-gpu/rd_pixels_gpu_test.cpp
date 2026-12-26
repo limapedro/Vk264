@@ -436,7 +436,12 @@ std::vector<std::uint32_t> runGpuIntra(const char* spv, const rd_pixels::IntraIn
     return buffers[1];
 }
 
-void compareIntraCase(const char* spv, const rd_pixels::IntraInput& input, const char* name) {
+struct IntraRdCosts {
+    int cavlc = 0;
+    int cabac = 0;
+};
+
+IntraRdCosts compareIntraCase(const char* spv, const rd_pixels::IntraInput& input, const char* name) {
     const auto cpuCavlc = rd_pixels::produce_intra_rd(input,rd_pixels::EntropyMode::Cavlc);
     const auto cpuCabac = rd_pixels::produce_intra_rd(input,rd_pixels::EntropyMode::Cabac);
     const auto out = runGpuIntra(spv,input);
@@ -529,13 +534,49 @@ void compareIntraCase(const char* spv, const rd_pixels::IntraInput& input, const
         static_cast<std::int64_t>(out[13]),true);
     expectEq(gpuRdCabac.cost,cpuCabac.rd.cost,(std::string(name)+" CABAC RD").c_str());
     expect(runGpuIntra(spv,input) == out,(std::string(name)+" deterministic repeat").c_str());
+    return {gpuRdCavlc.cost,gpuRdCabac.cost};
+}
+
+void checkIntraDecision(const char* spv, const IntraRdCosts& i16, const IntraRdCosts& i4) {
+    constexpr std::uint32_t costMax = 0x10000000u;
+    for (int mode=0; mode<2; ++mode) {
+        const int rd16 = mode == 0 ? i16.cavlc : i16.cabac;
+        const int rd4 = mode == 0 ? i4.cavlc : i4.cabac;
+        std::vector<std::uint32_t> input(12,0);
+        input[0] = 19;       // canonical MB0 QP
+        input[1] = 7;        // subme=7 => i_mbrd=1
+        input[2] = 0;        // no AVC-Intra/psy flags in this replay
+        input[3] = 0;        // completed I16 SATD candidate
+        input[4] = 0;        // completed I4 SATD candidate
+        input[5] = costMax;  // I8 is outside this two-candidate oracle
+        input[6] = static_cast<std::uint32_t>(rd16);
+        input[7] = static_cast<std::uint32_t>(rd4);
+        input[8] = costMax;
+        input[9] = costMax;  // IDR intra_rd uses COST_MAX threshold
+        input[10] = 1;
+        std::vector<std::uint32_t> output(8,0xdeadbeefu);
+        std::vector<std::vector<std::uint32_t>> buffers;
+        buffers.push_back(std::move(input));
+        buffers.push_back(std::move(output));
+        const std::vector<std::uint32_t> push{2,1,12,8};
+        byteexact::Gpu gpu;
+        gpu.run(spv,buffers,push,1);
+        const auto& result = buffers[1];
+        const char* label = mode == 0 ? "CAVLC" : "CABAC";
+        expectEq(result[0],rd16,(std::string(label)+" decision RD16").c_str());
+        expectEq(result[1],rd4,(std::string(label)+" decision RD4").c_str());
+        expectEq(result[2],costMax,(std::string(label)+" decision RD8 gate").c_str());
+        expectEq(result[3],0,(std::string(label)+" decision selects I4").c_str());
+        expectEq(result[4],rd4,(std::string(label)+" decision cost").c_str());
+        expectEq(result[7],1,(std::string(label)+" decision MBRD").c_str());
+    }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s <rd_pixels_gpu.spv>\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        std::fprintf(stderr, "usage: %s <rd_pixels_gpu.spv> [analyse.spv]\n", argv[0]);
         return 2;
     }
     try {
@@ -602,8 +643,9 @@ int main(int argc, char** argv) {
         half.mvp = {0,0};
         compareCase(argv[1], half, "half-pel");
 
-        compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I16x16),"mb0-i16");
-        compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I4x4),"mb0-i4");
+        const auto mb0I16 = compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I16x16),"mb0-i16");
+        const auto mb0I4 = compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I4x4),"mb0-i4");
+        if (argc == 3) checkIntraDecision(argv[2],mb0I16,mb0I4);
         compareIntraCase(argv[1],makeAcOnlyIntra(),"ac-only-i16");
         compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,0),"synthetic-i16-qp0");
         compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,51),"synthetic-i16-qp51");

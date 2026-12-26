@@ -14,11 +14,19 @@ add_custom_command(OUTPUT "${rd_pixels_gpu_spv}"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/transform.glsl"
     VERBATIM)
 
+set(analyse_spv "${CMAKE_CURRENT_BINARY_DIR}/analyse.spv")
+add_custom_command(OUTPUT "${analyse_spv}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O
+            "${CMAKE_CURRENT_SOURCE_DIR}/../analyse/analyse.comp" -o "${analyse_spv}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../analyse/analyse.comp"
+    VERBATIM)
+
 add_executable(rd_pixels_gpu_test
     rd_pixels_gpu_test.cpp
     ../rd-pixels/rd_pixels.cpp
     ../rd-cost/rd_cost.cpp
-    "${rd_pixels_gpu_spv}")
+    "${rd_pixels_gpu_spv}"
+    "${analyse_spv}")
 target_include_directories(rd_pixels_gpu_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../rd-pixels"
     "${CMAKE_CURRENT_SOURCE_DIR}/../rd-cost")
@@ -34,4 +42,4 @@ endif()
 
 enable_testing()
 add_test(NAME rd_pixels_gpu_parity
-    COMMAND rd_pixels_gpu_test "${rd_pixels_gpu_spv}")
+    COMMAND rd_pixels_gpu_test "${rd_pixels_gpu_spv}" "${analyse_spv}")

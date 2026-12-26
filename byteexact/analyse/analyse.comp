@@ -6,13 +6,15 @@
 // their own units; this shader owns the candidate-selection arithmetic
 // that analyse.c performs on them, sequentially, in C order).
 //
-// One invocation owns one candidate case. Two tasks via push.task:
+// One invocation owns one candidate case. Three tasks via push.task:
 //  task 0: init_costs tables (analyse.c:143-177, 179-202)
 //  task 1: decision core (lambda/PCM init, mode-available tables,
 //          mb_analyse_intra_chroma + mb_analyse_intra I16/I8/I4 generic
 //          aggregation, P/B SATD selection from x264_macroblock_analyse,
 //          mb_analyse_p_rd / mb_analyse_b_rd gating over supplied RD
 //          costs, transform-RD arithmetic, final COPY2_IF_LT compares).
+//  task 2: I-slice intra_rd threshold/PCM/final selection over supplied RD
+//          candidate costs (pixel encoding and rd_cost_mb remain inputs).
 //
 // Bindings (harness): 0 = input words, 1 = output words, 2..7 unused.
 // Task 0 input per case (stride COST_IN=3): [qp, mv_range, interlaced]
