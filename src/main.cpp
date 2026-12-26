@@ -548,6 +548,10 @@ static int runMain(int argc, char** argv) try {
         options.cabac = cabac;
         options.superfast = intra46Flag && paritySubme == 1u;
         options.veryfast = intra46Flag && paritySubme == 2u;
+        // Pure x264 ultrafast retains its default psy_rd=1.00 in the settings
+        // SEI even though subme=0 does not use it. Constrained goldens instead
+        // pass --psy-rd 0:0 and keep parityDefaultStream disabled.
+        options.pureUltrafast = parityDefaultStream && !intra46Flag && paritySubme == 0u;
         options.references = config.references;
         options.deblock = config.deblock;
         options.subme = paritySubme;

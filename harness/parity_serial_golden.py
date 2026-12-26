@@ -6,7 +6,8 @@ executable or external media. Expected streams were produced with the vendored
 core-164 options used by harness/parity.py: QP 22, GOP 4, one thread, no B,
 scene-cut, AQ, weighted prediction, 8x8 DCT or deblocking. The veryfast cases
 also pin partitioned P analysis and level-dependent MV ranges at levels 1.1
-and 3.0.
+and 3.0. Ultrafast cases pin QP 22/30/38 with IDR and P pictures in both
+constrained and pure default-stream modes.
 """
 from __future__ import annotations
 
@@ -34,6 +35,22 @@ EXPECTED = {
 LEVEL30_EXPECTED = {
     ("veryfast", "cavlc"): (313260, "a6c7e960e3626780f437a0ac39e8cd992954b7eca5bb31df864ce4ba673250a7"),
     ("veryfast", "cabac"): (211413, "bd622e053080e440b15669a3e6f57a29a71dc11abc971e01b8c0d29752cb863e"),
+    ("ultrafast-pure", "cavlc"): (347297, "28556b4b1b2b984ae2fd0b0d4634b90495785c520e80b7e7c81472dedab1baf9"),
+    ("ultrafast-pure", "cabac"): (242157, "e3f5b24de0d66c6e12cf6934617cfccdd5fe982d982afa26cb342e85f82db24b"),
+}
+ULTRAFAST_QP_EXPECTED = {
+    ("cavlc", 30): (25786, "045a50b555f43a52be841a5adf4ac3deacd9b5eddd1f1907d44ee07a2249c7bb"),
+    ("cabac", 30): (20505, "9cdab3fe99b5a538d3e6036e35b4a40d34cf5639319e4d691c3970f6eca6180c"),
+    ("cavlc", 38): (14924, "0297b510e50cd956658f4b883cf1fa7b00854d67f792a8ac697ee91964245f9a"),
+    ("cabac", 38): (12948, "4a9451560d11525b661f0a09cc888e9e66bb90a053bbc9cd16d87dbab2d036d9"),
+}
+ULTRAFAST_PURE_QP_EXPECTED = {
+    ("cavlc", 22): (41413, "5785244af002ffe5a6c4352fc32295b70c6f74d558246794c73e64767b866700"),
+    ("cabac", 22): (29355, "4ff8792e1c5e7fcb1ebcb1966dcdae99e6769b5502f01f1edd4cdac79b7cc798"),
+    ("cavlc", 30): (25754, "b9deef734e4096d122982898c43078db48d18efc89a20485d35e67fd59b79998"),
+    ("cabac", 30): (20473, "2715ae0e3955fa1503a2b9ba860afe15eef6e7393bb5bce5be7084984399ff3b"),
+    ("cavlc", 38): (14892, "595e5727576ce8de4d60fbbeb60bab6a0c2e854d4d941faad1651d45f77412b1"),
+    ("cabac", 38): (12916, "9e2756df8b762d376b12cbe1a9ca3b74d3da32b9e52c633ca9a3ad41e9f98a58"),
 }
 
 
@@ -44,6 +61,8 @@ def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
                "--preset", "fast", "--ref", "1", "--deblock", "0", "--subpel", "0",
                "--parity", "1", "--qp", qp, "--gop", gop,
                "--cabac", "1" if entropy == "cabac" else "0"]
+    if preset == "ultrafast-pure":
+        command += ["--parity-default", "1"]
     if preset == "superfast":
         command += ["--intra46", "1", "--psubme", "1"]
     if preset == "veryfast":
@@ -55,11 +74,14 @@ def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
 
 
 def run_case(args, root: Path, source: Path, config, preset: str, entropy: str,
-             expected):
+             expected, label=None):
     width, height, frames, fps, qp, gop = config
     expected_size, expected_sha = expected
-    suffix = "" if config == (WIDTH, HEIGHT, FRAMES, FPS, QP, GOP) else f"_{width}x{height}_{fps}fps"
-    stem = f"{preset}_{entropy}{suffix}"
+    if label is None:
+        suffix = "" if config == (WIDTH, HEIGHT, FRAMES, FPS, QP, GOP) else f"_{width}x{height}_{fps}fps"
+        stem = f"{preset}_{entropy}{suffix}"
+    else:
+        stem = f"{preset}_{entropy}_{label}"
     stream = root / f"vk264_{stem}.h264"
     recon = root / f"vk264_{stem}.recon.yuv"
     command = dict(width=width, height=height, frames=frames, fps=fps, qp=qp, gop=gop)
@@ -98,6 +120,13 @@ def main():
         base_config = (WIDTH, HEIGHT, FRAMES, FPS, QP, GOP)
         for (preset, entropy), expected in EXPECTED.items():
             run_case(args, root, source, base_config, preset, entropy, expected)
+        for (entropy, qp), expected in ULTRAFAST_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "ultrafast", entropy, expected, label=f"qp{qp}")
+        for (entropy, qp), expected in ULTRAFAST_PURE_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "ultrafast-pure", entropy, expected,
+                     label=f"pure-qp{qp}")
         level30_source = root / "input-level30.yuv"
         make_source(level30_source, *LEVEL30_CONFIG[:3], "motion")
         for (preset, entropy), expected in LEVEL30_EXPECTED.items():

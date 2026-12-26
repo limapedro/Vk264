@@ -193,6 +193,10 @@ void testParitySei() {
         "nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0 bframes=0 weightp=0 "
         "keyint=120 keyint_min=12 scenecut=0 intra_refresh=0 rc=cqp mbtree=0 qp=30 ip_ratio=1.40 aq=0";
     check(parityOptionString(options) == expected, "x264 core 164 ultrafast option string");
+    options.pureUltrafast = true;
+    check(parityOptionString(options).find("psy_rd=1.00:0.00") != std::string::npos,
+          "pure ultrafast default psy-rd option string");
+    options.pureUltrafast = false;
     options.superfast = true;
     options.cabac = true;
     options.subme = 1;
