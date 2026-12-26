@@ -1,0 +1,157 @@
+// Syntax-only GLSL companion for the subme=6 P16 refinement helper.
+//
+// This is NOT a complete motion-search shader and NOT pixel/MC parity.  It
+// uses an analytic synthetic cost so the source can be compiled without a
+// fixture corpus.  fast_search.cpp is the authoritative full predictor/HEX/
+// multi-reference CPU reference.  No dispatch is required or performed.
+// Input binding 0: 32 uint32 words per case.
+//   [0] operation: 0=in-search {2,2}, 1=final {0,0}
+//   [1..2] initial MV (quarter-pel)  [3] initial cost  [4] initial costMv
+//   [5..6] MVP (quarter-pel)         [7] refCost (reported only)
+//   [8] threshold                    [9] thresholdEnabled
+//   [10..11] minQpel                 [12..13] maxQpel
+//   [14] ref index (reported only)   [15..31] unused
+// Output binding 1: 8 uint32 words per case:
+//   [0..1] MV, [2] cost, [3] costMv, [4] earlyExit,
+//   [5] threshold, [6] refCost, [7] operation.
+#version 450
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputWords { uint inputWords[]; };
+layout(std430, binding = 1) writeonly buffer OutputWords { uint outputWords[]; };
+
+const ivec2 diamond[4] = ivec2[4](
+    ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0));
+const int costMax = 1 << 28;
+
+struct State {
+    ivec2 mv;
+    int cost;
+    int costMv;
+};
+
+int motionCost(ivec2 mv, ivec2 mvp) {
+    ivec2 delta = mv - mvp;
+    return abs(delta.x) + abs(delta.y);
+}
+
+// Deterministic synthetic P16 cost; deliberately not a pixel SAD/SATD.
+int distortion(ivec2 mv, bool satd) {
+    ivec2 target = ivec2(4, 8);
+    int distance = abs(mv.x - target.x) + abs(mv.y - target.y);
+    return satd ? 3 * distance + 7 : 5 * distance + 11;
+}
+
+int candidateCost(ivec2 mv, ivec2 mvp, bool satd) {
+    return distortion(mv, satd) + motionCost(mv, mvp);
+}
+
+void refine(inout State state, ivec2 mvp, ivec2 minQpel, ivec2 maxQpel,
+            int hpelIters, int qpelIters, bool finalRefine,
+            bool thresholdEnabled, inout int threshold, out bool earlyExit) {
+    earlyExit = false;
+
+    // Two SAD half-pel diamonds for the in-search {2,2} row.
+    for (int iteration = 0; iteration < hpelIters; ++iteration) {
+        ivec2 center = state.mv;
+        int iterationCost = state.cost;
+        ivec2 iterationMv = center;
+        bool moved = false;
+        for (int d = 0; d < 4; ++d) {
+            ivec2 candidate = center + diamond[d] * 2;
+            int cost = candidateCost(candidate, mvp, false);
+            if (cost < iterationCost) {
+                iterationCost = cost;
+                iterationMv = candidate;
+                moved = true;
+            }
+        }
+        if (!moved)
+            break;
+        state.mv = iterationMv;
+        state.cost = iterationCost;
+    }
+
+    // HEX/subme>1 changes the full-pel SAD to the SATD mbcmp.  The final
+    // b_refine_qpel path suppresses this reseed.
+    if (!finalRefine) {
+        state.cost = costMax;
+        int reseedCost = candidateCost(state.mv, mvp, true);
+        if (reseedCost < state.cost)
+            state.cost = reseedCost;
+    }
+
+    if (thresholdEnabled) {
+        int scaled = (state.cost * 7) >> 3;
+        if (scaled > threshold) {
+            earlyExit = true;
+            return; // costMv is intentionally not refreshed on early return
+        } else if (state.cost < threshold) {
+            threshold = state.cost;
+        }
+    }
+
+    // Two SATD quarter-pel diamonds with the opposite-direction gate.
+    if (qpelIters > 0) {
+        int bdir = -1;
+        for (int iteration = 0; iteration < qpelIters; ++iteration) {
+            if (state.mv.y <= minQpel.y || state.mv.y >= maxQpel.y ||
+                state.mv.x <= minQpel.x || state.mv.x >= maxQpel.x)
+                break;
+            int odir = bdir;
+            ivec2 center = state.mv;
+            for (int d = 0; d < 4; ++d) {
+                if (!finalRefine && ((d ^ 1) == odir))
+                    continue;
+                ivec2 candidate = center + diamond[d];
+                int cost = candidateCost(candidate, mvp, true);
+                if (cost < state.cost) {
+                    state.cost = cost;
+                    state.mv = candidate;
+                    bdir = d;
+                }
+            }
+            if (state.mv == center)
+                break;
+        }
+    }
+
+    // This normal epilogue also runs for the {0,0} final helper.
+    state.costMv = motionCost(state.mv, mvp);
+}
+
+void main() {
+    uint caseIndex = gl_GlobalInvocationID.x;
+    uint base = caseIndex * 32u;
+    int operation = int(inputWords[base + 0u]);
+
+    State state;
+    state.mv = ivec2(int(inputWords[base + 1u]), int(inputWords[base + 2u]));
+    state.cost = int(inputWords[base + 3u]);
+    state.costMv = int(inputWords[base + 4u]);
+    ivec2 mvp = ivec2(int(inputWords[base + 5u]), int(inputWords[base + 6u]));
+    int threshold = int(inputWords[base + 8u]);
+    bool thresholdEnabled = int(inputWords[base + 9u]) != 0;
+    ivec2 minQpel = ivec2(int(inputWords[base + 10u]), int(inputWords[base + 11u]));
+    ivec2 maxQpel = ivec2(int(inputWords[base + 12u]), int(inputWords[base + 13u]));
+
+    bool earlyExit = false;
+    if (operation == 0) {
+        refine(state, mvp, minQpel, maxQpel, 2, 2, false,
+               thresholdEnabled, threshold, earlyExit);
+    } else {
+        // subme=6 final row is {0,0}; P16 does not subtract refCost.
+        refine(state, mvp, minQpel, maxQpel, 0, 0, true,
+               false, threshold, earlyExit);
+    }
+
+    uint outBase = caseIndex * 8u;
+    outputWords[outBase + 0u] = uint(state.mv.x);
+    outputWords[outBase + 1u] = uint(state.mv.y);
+    outputWords[outBase + 2u] = uint(state.cost);
+    outputWords[outBase + 3u] = uint(state.costMv);
+    outputWords[outBase + 4u] = uint(earlyExit ? 1 : 0);
+    outputWords[outBase + 5u] = uint(threshold);
+    outputWords[outBase + 6u] = uint(inputWords[base + 7u]);
+    outputWords[outBase + 7u] = uint(operation);
+}
