@@ -9,10 +9,10 @@ claim.
 ## Verified profile
 
 - 8-bit progressive 4:2:0, one whole `P_L0` / `D_16x16` candidate.
-- One selected reference packed per invocation; the host can retain one or two
-  ordered references for entropy state. The current test ABI uses a 32x32
-  visible luma reference and 16x16 visible chroma references, each with an
-  8-pixel border.
+- One or two ordered references; the host packs both and the shader selects the
+  candidate reference with push-constant word 5. The current test ABI uses a
+  32x32 visible luma reference and 16x16 visible chroma references per slot,
+  each with an 8-pixel border.
 - Quarter-pel luma MV and 1/8-chroma-pel interpolation, including negative MVs.
 - Fixed luma QP 0..51 and the standard 4:2:0 chroma-QP mapping.
 - 4x4 DCT, flat-CQM quantization/dequantization, DCT decimation, chroma
@@ -28,9 +28,9 @@ base for later parallelization, not a performance optimization milestone.
 
 All buffers are `std430` arrays of `uint32`. One word holds one sample or one
 signed coefficient bit pattern. Push constants are 16 words: QP, MV x/y, MVP
-x/y, then reserved zero words.
+x/y, selected reference index (word 5), then ten reserved zero words.
 
-Input binding 0 (4752 words):
+Input binding 0 (9104 words):
 
 | Offset | Contents |
 | --- | --- |
@@ -40,6 +40,9 @@ Input binding 0 (4752 words):
 | 400 | reference Y, allocated 48x48 (32x32 visible plus 8 border) |
 | 2704 | reference U, allocated 32x32 (16x16 visible plus 8 border) |
 | 3728 | reference V, allocated 32x32 |
+| 4752 | second reference Y, allocated 48x48 |
+| 7056 | second reference U, allocated 32x32 |
+| 8080 | second reference V, allocated 32x32 |
 
 The first 16 words are reserved header space. Reference rows are allocated
 row-major, including the border; the host uses `Plane::at` so no border pixels
@@ -100,15 +103,16 @@ Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
 Radeon RX 7600:
 
 ```text
-rd_pixels_gpu: PASS checks=169 failures=0 cases=7 plus repeat
+rd_pixels_gpu: PASS checks=193 failures=0 cases=8 plus repeat
 100% tests passed, 0 tests failed out of 1
 ```
 
 Coverage includes patterned two-reference input with first-MB unavailable NNZ
-markers, a two-reference captured neighbour/QP/CBP/MVD/CABAC-history case, zero
-residual, QP51 decimation, negative quarter-pel motion, aligned full-pel motion,
-half-pel motion, exact planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD
-comparisons, and deterministic repeated dispatch.
+markers, explicit selection of either reference, a two-reference captured
+neighbour/QP/CBP/MVD/CABAC-history case, zero residual, QP51 decimation,
+negative quarter-pel motion, aligned full-pel motion, half-pel motion, exact
+planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD comparisons, and deterministic
+repeated dispatch.
 
 ## Remaining boundaries
 

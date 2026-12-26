@@ -39,7 +39,10 @@ constexpr int IN_SRC_V = 336;
 constexpr int IN_REF_Y = 400;
 constexpr int IN_REF_U = 2704;
 constexpr int IN_REF_V = 3728;
-constexpr int IN_WORDS = 4752;
+constexpr int IN_REF2_Y = 4752;
+constexpr int IN_REF2_U = 7056;
+constexpr int IN_REF2_V = 8080;
+constexpr int IN_WORDS = 9104;
 constexpr int REF_BORDER = 8;
 constexpr int REF_Y_STRIDE = 48;
 constexpr int REF_C_STRIDE = 32;
@@ -120,10 +123,15 @@ std::vector<std::uint32_t> packInput(const rd_pixels::P16Input& input) {
     putPlane(words, IN_SRC_Y, input.source_y, 16, 16, 0, 16);
     putPlane(words, IN_SRC_U, input.source_u, 8, 8, 0, 8);
     putPlane(words, IN_SRC_V, input.source_v, 8, 8, 0, 8);
-    const auto& ref = input.references[input.reference];
-    putPlane(words, IN_REF_Y, ref.y, 32, 32, REF_BORDER, REF_Y_STRIDE);
-    putPlane(words, IN_REF_U, ref.u, 16, 16, REF_BORDER, REF_C_STRIDE);
-    putPlane(words, IN_REF_V, ref.v, 16, 16, REF_BORDER, REF_C_STRIDE);
+    for (int r = 0; r < static_cast<int>(input.references.size()); ++r) {
+        const auto& ref = input.references[r];
+        const int baseY = r == 0 ? IN_REF_Y : IN_REF2_Y;
+        const int baseU = r == 0 ? IN_REF_U : IN_REF2_U;
+        const int baseV = r == 0 ? IN_REF_V : IN_REF2_V;
+        putPlane(words, baseY, ref.y, 32, 32, REF_BORDER, REF_Y_STRIDE);
+        putPlane(words, baseU, ref.u, 16, 16, REF_BORDER, REF_C_STRIDE);
+        putPlane(words, baseV, ref.v, 16, 16, REF_BORDER, REF_C_STRIDE);
+    }
     return words;
 }
 
@@ -207,6 +215,7 @@ std::vector<std::uint32_t> runGpu(const char* spv, const rd_pixels::P16Input& in
     push[2] = static_cast<std::uint32_t>(input.mv.y);
     push[3] = static_cast<std::uint32_t>(input.mvp.x);
     push[4] = static_cast<std::uint32_t>(input.mvp.y);
+    push[5] = static_cast<std::uint32_t>(input.reference);
     byteexact::Gpu gpu;
     gpu.run(spv, buffers, push, 1);
     return buffers[1];
@@ -357,6 +366,10 @@ int main(int argc, char** argv) {
         history.initial_cabac = historyCabac;
         compareCase(argv[1], history, "history-two-ref");
 
+        rd_pixels::P16Input firstReference = makeFixture();
+        firstReference.reference = 0;
+        compareCase(argv[1], firstReference, "first-reference");
+
         rd_pixels::P16Input zero = makeFixture();
         const auto prediction = rd_pixels::motion_compensate_p16(zero);
         zero.source_y = prediction.y;
@@ -401,6 +414,6 @@ int main(int argc, char** argv) {
         std::printf("rd_pixels_gpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=7 plus repeat\n", checks);
+    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=8 plus repeat\n", checks);
     return 0;
 }

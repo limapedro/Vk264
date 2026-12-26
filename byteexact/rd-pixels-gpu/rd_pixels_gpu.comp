@@ -12,7 +12,8 @@ layout(push_constant) uniform Push {
     uint qp;
     int mv_x, mv_y;
     int mvp_x, mvp_y;
-    uint reserved[11];
+    uint reference;
+    uint reserved[10];
 } pc;
 
 layout(std430, binding = 0) readonly buffer InputWords { uint inputWords[]; };
@@ -32,7 +33,10 @@ const int IN_SRC_V = 336;
 const int IN_REF_Y = 400;
 const int IN_REF_U = 2704;
 const int IN_REF_V = 3728;
-const int IN_WORDS = 4752;
+const int IN_REF2_Y = 4752;
+const int IN_REF2_U = 7056;
+const int IN_REF2_V = 8080;
+const int IN_WORDS = 9104;
 
 const int REF_BORDER = 8;
 const int REF_Y_STRIDE = 48;
@@ -76,14 +80,17 @@ int srcU(int x, int y) { return int(inputWords[IN_SRC_U + y * 8 + x]); }
 int srcV(int x, int y) { return int(inputWords[IN_SRC_V + y * 8 + x]); }
 int srcC(int channel, int x, int y) { return channel == 0 ? srcU(x,y) : srcV(x,y); }
 
+int refBaseY() { return pc.reference == 0 ? IN_REF_Y : IN_REF2_Y; }
+int refBaseU() { return pc.reference == 0 ? IN_REF_U : IN_REF2_U; }
+int refBaseV() { return pc.reference == 0 ? IN_REF_V : IN_REF2_V; }
 int refY(int x, int y) {
-    return int(inputWords[IN_REF_Y + (y + REF_BORDER) * REF_Y_STRIDE + x + REF_BORDER]);
+    return int(inputWords[refBaseY() + (y + REF_BORDER) * REF_Y_STRIDE + x + REF_BORDER]);
 }
 int refU(int x, int y) {
-    return int(inputWords[IN_REF_U + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+    return int(inputWords[refBaseU() + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
 }
 int refV(int x, int y) {
-    return int(inputWords[IN_REF_V + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+    return int(inputWords[refBaseV() + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
 }
 int refC(int channel, int x, int y) { return channel == 0 ? refU(x,y) : refV(x,y); }
 
