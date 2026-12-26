@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-22",
+  "updated_utc": "2026-12-23",
   "base_branch": "v0.3-asuka",
   "reference": "Vendored x264 c24e06c2 (core 164); CI golden regeneration pending",
   "reference_label": "CORE 164",
@@ -9,35 +9,142 @@
     "total_presets": 10,
     "verified_work_packages": 0,
     "total_work_packages": 11,
-    "golden_cases": 8,
-    "sei_stripped_verified_cases": 8,
-    "full_byte_identical_cases": 8,
+    "golden_cases": 22,
+    "sei_stripped_verified_cases": 22,
+    "full_byte_identical_cases": 22,
     "corpus_selected": 7
   },
   "presets": [
-    {"name": "ultrafast", "status": "in_progress", "verified": false, "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"},
-    {"name": "superfast", "status": "in_progress", "verified": false, "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"},
-    {"name": "veryfast", "status": "in_progress", "verified": false, "note": "Partitioned CAVLC matches x264 at 1/2/3/8/120 frames; CABAC and broader QP/corpus verification pending"},
-    {"name": "faster", "status": "not_started", "verified": false, "note": "Requires refs=2 and subme=4"},
-    {"name": "fast", "status": "in_progress", "verified": false, "note": "Existing Vk264 fast is not x264-fast equivalent"},
-    {"name": "medium", "status": "in_progress", "verified": false, "note": "Restricted CABAC and missing B/lookahead/MB-tree"},
-    {"name": "slow", "status": "in_progress", "verified": false, "note": "Restricted CABAC and missing full RD/B/lookahead"},
-    {"name": "slower", "status": "not_started", "verified": false, "note": "Requires UMH/subme=9/PSUB8x8"},
-    {"name": "veryslow", "status": "in_progress", "verified": false, "note": "Requires full UMH/subme=10/B8/lookahead"},
-    {"name": "placebo", "status": "not_started", "verified": false, "note": "Requires TESA/subme=11/B16"}
+    {
+      "name": "ultrafast",
+      "status": "in_progress",
+      "verified": false,
+      "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"
+    },
+    {
+      "name": "superfast",
+      "status": "in_progress",
+      "verified": false,
+      "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"
+    },
+    {
+      "name": "veryfast",
+      "status": "in_progress",
+      "verified": false,
+      "note": "14/14 local cases match full x264 streams (QP 22/30/38 and two-GOP); broader corpus/CI verification pending"
+    },
+    {
+      "name": "faster",
+      "status": "not_started",
+      "verified": false,
+      "note": "Requires refs=2 and subme=4"
+    },
+    {
+      "name": "fast",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Existing Vk264 fast is not x264-fast equivalent"
+    },
+    {
+      "name": "medium",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Restricted CABAC and missing B/lookahead/MB-tree"
+    },
+    {
+      "name": "slow",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Restricted CABAC and missing full RD/B/lookahead"
+    },
+    {
+      "name": "slower",
+      "status": "not_started",
+      "verified": false,
+      "note": "Requires UMH/subme=9/PSUB8x8"
+    },
+    {
+      "name": "veryslow",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Requires full UMH/subme=10/B8/lookahead"
+    },
+    {
+      "name": "placebo",
+      "status": "not_started",
+      "verified": false,
+      "note": "Requires TESA/subme=11/B16"
+    }
   ],
   "work_packages": [
-    {"id": "P0", "name": "Reference contract + golden harness", "status": "in_progress", "verified": false},
-    {"id": "P1", "name": "Headers, SEI/AUD + slices", "status": "in_progress", "verified": false, "note": "Core-164 settings SEI implemented; early full golden matrix passes"},
-    {"id": "P2", "name": "Early preset ladder", "status": "in_progress", "verified": false, "note": "Ultrafast/superfast full local golden matrix passes; veryfast partitioned CAVLC matches through 120 frames"},
-    {"id": "P3", "name": "Intra/transform/partitions", "status": "in_progress", "verified": false},
-    {"id": "P4", "name": "Motion estimation + RD", "status": "in_progress", "verified": false},
-    {"id": "P5", "name": "B-frames + lookahead", "status": "not_started", "verified": false},
-    {"id": "P6", "name": "Complete entropy syntax", "status": "in_progress", "verified": false},
-    {"id": "P7", "name": "Rate control + VBV", "status": "not_started", "verified": false},
-    {"id": "P8", "name": "Corpus + regression matrix", "status": "in_progress", "verified": false},
-    {"id": "P9", "name": "Throughput + optimization", "status": "not_started", "verified": false},
-    {"id": "P10", "name": "Repository + release hygiene", "status": "not_started", "verified": false}
+    {
+      "id": "P0",
+      "name": "Reference contract + golden harness",
+      "status": "in_progress",
+      "verified": false
+    },
+    {
+      "id": "P1",
+      "name": "Headers, SEI/AUD + slices",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Core-164 settings SEI implemented; early full golden matrix passes"
+    },
+    {
+      "id": "P2",
+      "name": "Early preset ladder",
+      "status": "in_progress",
+      "verified": false,
+      "note": "Ultrafast/superfast full local golden matrix passes; veryfast partitioned CAVLC and CABAC match 14 local cases through 120 frames and two GOPs"
+    },
+    {
+      "id": "P3",
+      "name": "Intra/transform/partitions",
+      "status": "in_progress",
+      "verified": false
+    },
+    {
+      "id": "P4",
+      "name": "Motion estimation + RD",
+      "status": "in_progress",
+      "verified": false
+    },
+    {
+      "id": "P5",
+      "name": "B-frames + lookahead",
+      "status": "not_started",
+      "verified": false
+    },
+    {
+      "id": "P6",
+      "name": "Complete entropy syntax",
+      "status": "in_progress",
+      "verified": false
+    },
+    {
+      "id": "P7",
+      "name": "Rate control + VBV",
+      "status": "not_started",
+      "verified": false
+    },
+    {
+      "id": "P8",
+      "name": "Corpus + regression matrix",
+      "status": "in_progress",
+      "verified": false
+    },
+    {
+      "id": "P9",
+      "name": "Throughput + optimization",
+      "status": "not_started",
+      "verified": false
+    },
+    {
+      "id": "P10",
+      "name": "Repository + release hygiene",
+      "status": "not_started",
+      "verified": false
+    }
   ],
   "corpus": {
     "status": "selected",
@@ -46,7 +153,12 @@
     "source": "D:\\Videos (read-only)",
     "outputs": "build/parity (E:)"
   },
-  "gates": ["decode_clean", "reconstruction_equal", "deterministic", "byte_identical"],
+  "gates": [
+    "decode_clean",
+    "reconstruction_equal",
+    "deterministic",
+    "byte_identical"
+  ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. The early matrix now matches full x264 streams locally; broader QP/corpus coverage and CI reference regeneration remain open."
+  "note": "No preset is counted as fully verified yet. The early matrix matches full x264 streams locally across QP and multi-GOP cases; the default partitioned P wave/count scheduler is still a bounded heuristic. Broader corpus diversity, exact-serial convergence coverage, and CI reference regeneration remain open."
 }

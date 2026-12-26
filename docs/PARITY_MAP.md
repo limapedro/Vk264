@@ -38,7 +38,7 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 |---|---|---|---|
 | ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Parity mode and core-164 SEI integrated; four full local golden cases pass | in progress; broader QP/corpus verification pending |
 | superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Parity mode, I4x4 analysis, subme=1 refinement and core-164 SEI integrated | in progress; broader QP/corpus verification pending |
-| veryfast | subme 2, lookahead 10, CABAC and default feature set | subme=2 HEX and partitioned CAVLC analysis integrated; 1/2/3/8/120-frame byte-exact checkpoints pass | in progress; CABAC and broader QP/corpus verification pending |
+| veryfast | subme 2, lookahead 10, CABAC and default feature set | subme=2 HEX and partitioned analysis integrated; CAVLC and CABAC byte-exact checkpoints through 120 frames pass | in progress; broader QP/corpus verification pending |
 | faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
 | fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |
 | medium | x264 defaults: 3 refs, subme 7, B3, lookahead 40, trellis 1, AQ, MB-tree | Vk264 `medium` has refs 3 and restricted CABAC | in progress, not parity-verified |
@@ -48,6 +48,8 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 | placebo | TESA, subme 11, B16, lookahead 60 | No equivalent preset | not started |
 
 The existing four Vk264 names are not a substitute for this matrix. A same-name comparison is only one part of the work; the final CLI must expose the same preset names and semantics as x264.
+
+Scheduler caveat: the default partitioned P wave/count path is a bounded heuristic, not a convergence proof on arbitrary content. The exact raster scheduler remains available with `VK264_PARITY_SERIAL=1`; full-preset parity is not claimed until that path and broader content are gated. CABAC framing normalization preserves length-delimited zero payload bytes. The committed 194x130 GOP4 and 640x360@30 GOP4 golden suites also cover veryfast CAVLC/CABAC and level-dependent MV ranges at levels 1.1 and 3.0.
 
 ## 4. Work packages
 

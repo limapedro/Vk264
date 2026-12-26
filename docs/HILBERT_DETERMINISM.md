@@ -139,7 +139,7 @@ not rewrites.
 
 ## Preset-by-preset parity progress
 
-Current state (integrated rerun on 2026-12-22, full Annex-B comparison on the
+Current state (integrated rerun on 2026-12-23, full Annex-B comparison on the
 120f 720x1280@24 fixture unless noted). The integrated branch now reproduces
 all eight early full x264 streams, including the core-164 settings SEI. A
 preset counts as fully done only when IDR 1f and IDR+119P/120f are
@@ -151,7 +151,7 @@ CI reference regeneration remain separate gates.
 |---|---|---|---|---|
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC)|e4ed1d9|
-|veryfast|preset + isolation overrides TBD|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2 --partitions 1 --cabac 0`|partitioned CAVLC byte-exact at 1/2/3/8/120 frames; CABAC and broader verification pending|`0536ff8`|
+|veryfast|preset + isolation overrides TBD|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2 --partitions 1 [--cabac 0|1]`|partitioned CAVLC and CABAC byte-exact through 120 frames; low-level MV-range golden also passes; broader verification pending|`0536ff8`|
 |faster|TBD|TBD|pending: subme=4, ref=2|—|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|
@@ -162,7 +162,9 @@ CI reference regeneration remain separate gates.
 
 Cross-cutting gaps (all presets): SEI emission for higher presets and rate-control
 modes; I8x8 signalling with transform8 on; RD (`i_mbrd>0`); trellis; B-frames;
-weighted pred; AQ/ABR; broader QP/corpus and CI reference regeneration.
+weighted pred; AQ/ABR; broader QP/corpus and CI reference regeneration. The default
+partitioned P wave/count scheduler is still a bounded heuristic without a convergence
+check; `VK264_PARITY_SERIAL=1` selects the exact raster path for comparison.
 
 ## x264 parity baseline (the actual Hilbert goal)
 
