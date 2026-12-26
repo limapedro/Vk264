@@ -520,6 +520,56 @@ void test_references_and_profile() {
                   "chroma QP mapping table", id + qp);
 }
 
+void test_skip_probe() {
+    const int id = 5100;
+    rd_pixels::P16Input zero;
+    zero.source_y = rd_pixels::Plane(16, 16, 0, 40);
+    zero.source_u = rd_pixels::Plane(8, 8, 0, 80);
+    zero.source_v = rd_pixels::Plane(8, 8, 0, 90);
+    rd_pixels::Reference ref0;
+    ref0.y = rd_pixels::make_edge_replicated(rd_pixels::Plane(32, 32, 0, 40), 8);
+    ref0.u = rd_pixels::make_edge_replicated(rd_pixels::Plane(16, 16, 0, 80), 8);
+    ref0.v = rd_pixels::make_edge_replicated(rd_pixels::Plane(16, 16, 0, 90), 8);
+    zero.references = {ref0};
+    zero.reference = 0;
+    zero.qp = 26;
+
+    const auto skipped = rd_pixels::probe_p16_skip(zero, {0, 0});
+    expect(skipped.skip, "zero residual probes as P-skip", id);
+    expect_eq(skipped.luma_decimate, 0, "zero residual luma score", id + 1);
+    expect_eq(skipped.chroma_ssd[0], 0, "zero residual U SSD", id + 2);
+    expect_eq(skipped.chroma_ssd[1], 0, "zero residual V SSD", id + 3);
+
+    rd_pixels::P16Input luma_bad = zero;
+    luma_bad.source_y = pattern_plane(16, 16, 3);
+    const auto rejected_luma = rd_pixels::probe_p16_skip(luma_bad, {0, 0});
+    expect(!rejected_luma.skip, "large luma residual rejects skip", id + 4);
+    expect(rejected_luma.luma_decimate >= 6 ||
+           rejected_luma.chroma_dc_nonzero[0] || rejected_luma.chroma_dc_nonzero[1] ||
+           rejected_luma.chroma_decimate[0] >= 7 || rejected_luma.chroma_decimate[1] >= 7,
+           "luma rejection has a canonical threshold diagnostic", id + 5);
+
+    rd_pixels::P16Input chroma_bad = zero;
+    chroma_bad.source_u = pattern_plane(8, 8, 9);
+    chroma_bad.source_v = pattern_plane(8, 8, 17);
+    const auto rejected_chroma = rd_pixels::probe_p16_skip(chroma_bad, {0, 0});
+    expect(!rejected_chroma.skip, "large chroma residual rejects skip", id + 6);
+    expect((rejected_chroma.chroma_ssd[0] > 0 || rejected_chroma.chroma_ssd[1] > 0) &&
+           (rejected_chroma.chroma_dc_nonzero[0] || rejected_chroma.chroma_dc_nonzero[1] ||
+            rejected_chroma.chroma_decimate[0] >= 7 || rejected_chroma.chroma_decimate[1] >= 7),
+           "chroma rejection retains the measured early-exit diagnostic", id + 7);
+
+    // The probe is always reference-zero, independently of input.reference.
+    rd_pixels::Reference other = ref0;
+    other.y = rd_pixels::make_edge_replicated(rd_pixels::Plane(32, 32, 0, 200), 8);
+    other.u = rd_pixels::make_edge_replicated(rd_pixels::Plane(16, 16, 0, 200), 8);
+    other.v = rd_pixels::make_edge_replicated(rd_pixels::Plane(16, 16, 0, 200), 8);
+    zero.references.push_back(other);
+    zero.reference = 1;
+    const auto ref0_only = rd_pixels::probe_p16_skip(zero, {0, 0});
+    expect(ref0_only.skip, "probe ignores candidate reference and uses ref0", id + 8);
+}
+
 } // namespace
 
 int main() {
@@ -532,6 +582,7 @@ int main() {
         test_initial_nnz_state();
         test_initial_mb_and_cabac_state();
         test_references_and_profile();
+        test_skip_probe();
         // Invalid-input checks are kept separate so a fixture error cannot be
         // mistaken for a successful boundary test.
         rd_pixels::P16Input input = make_fixture();

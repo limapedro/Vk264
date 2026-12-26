@@ -90,6 +90,23 @@ struct P16Prediction {
     Plane v;                        // 8x8 motion-compensated prediction
 };
 
+// Result of x264_macroblock_probe_skip for one whole P16 candidate.  The
+// diagnostics are intentionally retained even on an early rejection so the
+// luma/chroma threshold paths can be tested independently.
+struct SkipProbeResult {
+    bool skip = false;
+    int luma_decimate = 0;
+    std::array<std::int64_t, 2> chroma_ssd{{0, 0}};
+    std::array<int, 2> chroma_decimate{{0, 0}};
+    std::array<bool, 2> chroma_dc_nonzero{{false, false}};
+};
+
+// Probe reference zero at an explicit, already-clipped P-skip MV.  This is the
+// scalar 8-bit 4:2:0, no-weighting, no-noise-reduction path in
+// encoder/macroblock.c.  It does not perform the surrounding ME cost test or
+// modify any macroblock/cache state.
+SkipProbeResult probe_p16_skip(const P16Input& input, MV skip_mv);
+
 // Motion compensation only.  It uses the scalar x264 half-pel filters and
 // 4:2:0 chroma interpolation.  All referenced border samples must be present.
 P16Prediction motion_compensate_p16(const P16Input& input);

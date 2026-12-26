@@ -188,10 +188,10 @@ ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
 // (left and the row above inside a paired-row band), so they are final.
 ivec2 skipPredictor(uint mb, bool left, bool top) {
     if (parityMode() && (parityWholeFrame() ||
-        (pc.partitions == 0u && paritySubme() == 4u && pc.references > 1u))) {
-        // The subme=4 multi-reference path uses the same final-cache P-skip
-        // predictor as x264_mb_predict_mv_pskip, including ref-aware median
-        // selection and the unavailable/zero-neighbour rules.
+        (pc.partitions == 0u && paritySubme() >= 3u && pc.references > 1u))) {
+        // Multi-reference P16 paths use the same final-cache P-skip predictor
+        // as x264_mb_predict_mv_pskip, including ref-aware median selection
+        // and the unavailable/zero-neighbour rules.
         ivec2 predictor;
         vfPredictSkipFinal(mb, predictor);
         return predictor;
@@ -928,7 +928,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                             (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
                             (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
                 bool pass = gate;
-                if (parityMode() && paritySubme() == 4u) {
+                if (parityMode() && paritySubme() >= 3u) {
                     // For subme>=3 x264 tries the P_SKIP probe from ref0's
                     // completed in-search result, without requiring a skipped
                     // neighbour.  The probe is gated by residual cost and by
@@ -1779,13 +1779,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         if (skipMb) matches[matchBase].mv = skipMv;
         if (parityMode() && parityProbeSkip) {
-            // The subme=4 early probe returns from the ref0 search before
-            // x264's outer P_SKIP cleanup.  That cleanup preserves
-            // ref0's completed search MV and clears only later references
+            // The subme>=3 early probe returns from the ref0 search before
+            // x264's outer P_SKIP cleanup.  That cleanup preserves ref0's
+            // completed search MV and clears only later references
             // (analyse.c:3040-3043); those MVs are temporal candidates for
             // the next frame.  Other probe paths use skip_analysis and clear
             // every reference instead.
-            uint firstRef = paritySubme() == 4u ? 1u : 0u;
+            uint firstRef = paritySubme() >= 3u ? 1u : 0u;
             for (uint ref = firstRef; ref < motionSeedCount(); ++ref)
                 matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }

@@ -15,7 +15,7 @@ It is an integration milestone, **not full x264 fast-preset parity**.
 
 The test driver performs these steps explicitly:
 
-1. Build one or two `fast_search::RefInput` values and a deterministic
+1. Build one to three `fast_search::RefInput` values and a deterministic
    `SyntheticModel` implementing `fast_search::CostModel`.
 2. Call `fast_search::searchP16` with subme=6's committed P16 schedule.  The
    model supplies synthetic SAD/SATD distortion and lambda-scaled synthetic
@@ -127,7 +127,7 @@ The test executable checks:
 Validation performed in this worktree:
 
 ```text
-fast_rd_cpu: PASS checks=268 failures=0 groups=4
+fast_rd_cpu: PASS checks=293 failures=0 groups=4
 1/1 Test #1: fast_rd_cpu ......................   Passed    0.05 sec
 100% tests passed, 0 tests failed out of 1
 ```

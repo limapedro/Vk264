@@ -112,6 +112,24 @@ The result contains prediction and reconstructed planes, the canonical
 `MbState`, CBP/NNZ diagnostics, per-plane and total SSD, both entropy
 observations, and the selected `RdCostResult`.
 
+### P-skip probe
+
+`probe_p16_skip(input, skip_mv)` is the standalone scalar counterpart of
+`x264_macroblock_probe_skip` for one non-bidirectional 8-bit 4:2:0 P16
+candidate.  It always uses reference zero and the supplied, already-clipped
+skip MV; it does not perform the surrounding ME cost test or mutate encoder
+state.  The result retains the luma decimation score, per-plane chroma SSD,
+DC-nonzero/early-exit diagnostics, and AC decimation scores in addition to the
+final `skip` decision.  This makes threshold and early-rejection behavior
+testable without claiming full macroblock analysis.
+
+A real-pixel replay against the canonical core-164 static-frame stream also
+passed at frame 1/MB 53, QP 22, skip MV `(0,0)`: `skip=true`, luma score `0`,
+chroma SSD `72/72`, and no DC or AC rejection.  The decoded reference and
+source were read from the generated artifacts under ignored
+`build/parity/fast-subme7/`; this is a probe checkpoint, not full-stream
+parity.
+
 ### Plane and border contract
 
 `rd_pixels::Plane` stores a visible image plus an explicitly allocated border.
@@ -188,7 +206,7 @@ A normal C11/C++17 compiler installation can be substituted for the LLVM paths.
 The direct GCC and MSVC/CMake builds produced:
 
 ```text
-rd_pixels_cpu: PASS checks=905 failures=0 groups=9
+rd_pixels_cpu: PASS checks=914 failures=0 groups=9
 ```
 
 CTest result:
@@ -225,8 +243,9 @@ Coverage includes:
 * Whole-macroblock golden values, including exact plane/coefficient/entropy
   hashes, CAVLC RBSP bytes, CABAC state hashes, SSD, and RD rounding.
 * Zero-residual, early chroma DC-only, QP 0/51, luma-decimation, one/two/three
-  reference, deterministic-repeat, profile, invalid-input, and explicit
-  initial-NNZ/unavailable-neighbour checks.
+  reference, deterministic-repeat, profile, invalid-input, explicit
+  initial-NNZ/unavailable-neighbour, and P-skip probe threshold/early-exit
+  checks.
 
 Representative golden case (the same fixture is in `rd_pixels_test.cpp`):
 patterned source, two references, selected reference 1, MV `(5,-3)`, MVP

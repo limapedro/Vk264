@@ -14,7 +14,7 @@ with independent C and unpacked primitive oracles for the metric/MVD paths.
 ## Pinned profile
 
 - 8-bit progressive 4:2:0, one whole `P_L0`/`D_16x16` candidate.
-- One or two ordered L0 references; quarter-pel luma MV and explicit MVP/MVD.
+- One to three ordered L0 references; quarter-pel luma MV and explicit MVP/MVD.
 - Fixed luma QP 0..51 and standard 4:2:0 chroma-QP mapping.
 - Subme=6 P16 HEX schedule from `fast-search`.
 - 4x4 transform, flat CQM, no trellis, no weighted prediction, no 8x8 DCT.
@@ -100,12 +100,12 @@ byteexact/fast-rd-pixels/.build/final-direct/fast_rd_pixels_test.exe
 Both the current direct Clang build and the MSVC/CMake build pass:
 
 ```text
-fast_rd_pixels_cpu: PASS checks=419 failures=0 groups=6
+fast_rd_pixels_cpu: PASS checks=436 failures=0 groups=6
 100% tests passed, 0 tests failed out of 1
 ```
 
 Coverage includes independent C and unpacked SATD oracles, exact lambda/MVD
-values, one/two-reference search and strict ties, real reconstruction/SSD,
+values, one/two/three-reference search and strict ties, real reconstruction/SSD,
 CAVLC/CABAC entropy rounding, QP51 decimation, zero residual, RD clamping,
 early-gate boundaries, and input validation. The two initial inverse-pattern
 golden constants were checked against an independent Python calculation and

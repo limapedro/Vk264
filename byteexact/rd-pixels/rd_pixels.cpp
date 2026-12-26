@@ -881,6 +881,72 @@ P16Prediction motion_compensate_p16(const P16Input& input) {
     return prediction;
 }
 
+SkipProbeResult probe_p16_skip(const P16Input& input, MV skip_mv) {
+    validate_input(input, true);
+    SkipProbeResult result;
+
+    P16Input probe_input = input;
+    probe_input.reference = 0;
+    probe_input.mv = skip_mv;
+    probe_input.mvp = MV{};
+    const P16Prediction prediction = motion_compensate_p16(probe_input);
+
+    // Luma: quantize each 4x4 block in the same 8x8-group-major order and
+    // accumulate decimate_score16 until x264's early rejection threshold.
+    const std::array<Block, 16> luma_blocks =
+        make_blocks_16x16(input.source_y, prediction.y);
+    for (int group = 0; group < 4; ++group) {
+        for (int local = 0; local < 4; ++local) {
+            Block block = luma_blocks[group * 4 + local];
+            if (!quant_block_impl(block, input.qp, kCqm4Py))
+                continue;
+            const Block scanned = scan4(block);
+            result.luma_decimate += decimate_score(scanned.data(), 16);
+            if (result.luma_decimate >= 6)
+                return result;
+        }
+    }
+
+    // Chroma: first reject low-SSD planes, then test DC-only coding, then the
+    // higher-threshold AC decimation path.  All arithmetic uses the chroma QP
+    // and the same flat-CQM tables as the normal P16 producer.
+    const int chroma_qp = chroma_qp_for_luma_qp(input.qp);
+    const std::int64_t threshold =
+        (x264_rd::lambda2_for_qp(chroma_qp) + 32) >> 6;
+    for (int channel = 0; channel < 2; ++channel) {
+        const Plane& source = channel == 0 ? input.source_u : input.source_v;
+        const Plane& predicted = channel == 0 ? prediction.u : prediction.v;
+        const std::int64_t ssd = ssd_plane(source, predicted, 8, 8);
+        result.chroma_ssd[channel] = ssd;
+        if (ssd < threshold)
+            continue;
+
+        Blocks4 blocks = make_blocks_8x8(source, predicted, 0, 0);
+        Dc2x2 dc = dct2x2dc(blocks);
+        if (quant_dc(dc, chroma_qp)) {
+            result.chroma_dc_nonzero[channel] = true;
+            return result;
+        }
+        if (ssd < threshold * 4)
+            continue;
+
+        blocks = make_blocks_8x8(source, predicted, 0, 0);
+        for (int local = 0; local < 4; ++local) {
+            blocks[local][0] = 0;
+            if (!quant_block_impl(blocks[local], chroma_qp, kCqm4Pc))
+                continue;
+            const Block scanned = scan4(blocks[local]);
+            result.chroma_decimate[channel] +=
+                decimate_score(scanned.data() + 1, 15);
+            if (result.chroma_decimate[channel] >= 7)
+                return result;
+        }
+    }
+
+    result.skip = true;
+    return result;
+}
+
 P16RdResult produce_p16_rd(const P16Input& input, EntropyMode mode) {
     validate_input(input, true);
     P16RdResult result;
