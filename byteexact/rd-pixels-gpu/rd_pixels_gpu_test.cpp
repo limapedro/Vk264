@@ -3,6 +3,7 @@
 #include "../harness/parity_harness.hpp"
 #include "../rd-pixels/rd_pixels.hpp"
 #include "../rd-cost/rd_cost.hpp"
+#include "../rd-pixels/intra_mb0_fixture.inc"
 
 #include <algorithm>
 #include <cstdint>
@@ -57,6 +58,8 @@ constexpr int OUT_LUMA4 = 800;
 constexpr int OUT_CHROMA_DC = 1568;
 constexpr int OUT_NNZ = 1584;
 constexpr int OUT_WORDS = 1840;
+constexpr int OUT_LUMA16_DC = 1840;
+constexpr int OUT_INTRA_WORDS = 1856;
 
 rd_pixels::Plane patternPlane(int width, int height, int seed) {
     rd_pixels::Plane plane(width, height);
@@ -332,6 +335,202 @@ void compareCase(const char* spv, const rd_pixels::P16Input& input, const char* 
     }
 }
 
+template <std::size_t N>
+rd_pixels::Plane intraPlane(const std::uint8_t (&data)[N], int width, int height) {
+    rd_pixels::Plane plane(width, height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            plane.at(x,y) = data[y*width+x];
+    return plane;
+}
+
+rd_pixels::IntraInput makeIntraFixture(rd_pixels::IntraType type) {
+    rd_pixels::IntraInput input;
+    input.source_y = intraPlane(kMb0SourceY,16,16);
+    input.source_u = intraPlane(kMb0SourceU,8,8);
+    input.source_v = intraPlane(kMb0SourceV,8,8);
+    input.prediction_y = rd_pixels::Plane(16,16,0,128);
+    input.prediction_u = rd_pixels::Plane(8,8,0,128);
+    input.prediction_v = rd_pixels::Plane(8,8,0,128);
+    input.type = type;
+    input.qp = 19;
+    input.intra16x16_pred_mode = 6;
+    input.chroma_pred_mode = 6;
+    if (type == rd_pixels::IntraType::I4x4) {
+        const int bx[16] = {0,1,0,1,2,3,2,3,0,1,0,1,2,3,2,3};
+        const int by[16] = {0,0,1,1,0,0,1,1,2,2,3,3,2,2,3,3};
+        for (int block=0; block<16; ++block) {
+            input.intra4x4_pred[block] = kMb0I4Predicted[block];
+            input.intra4x4_mode[block] = kMb0I4Actual[block];
+            for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+                input.prediction_y.at(bx[block]*4+x,by[block]*4+y) =
+                    static_cast<std::uint8_t>(kMb0I4Prediction[block][y*4+x]);
+        }
+    }
+    return input;
+}
+
+rd_pixels::IntraInput makeSyntheticIntra(rd_pixels::IntraType type, int qp) {
+    rd_pixels::IntraInput input;
+    input.source_y = patternPlane(16,16,3+qp);
+    input.source_u = patternPlane(8,8,9+qp);
+    input.source_v = patternPlane(8,8,17+qp);
+    input.prediction_y = patternPlane(16,16,47+qp);
+    input.prediction_u = patternPlane(8,8,61+qp);
+    input.prediction_v = patternPlane(8,8,73+qp);
+    input.type = type;
+    input.qp = qp;
+    input.intra16x16_pred_mode = qp % 7;
+    input.chroma_pred_mode = (qp+3) % 7;
+    for (int block=0; block<16; ++block) {
+        input.intra4x4_pred[block] = (block+qp) % 9;
+        input.intra4x4_mode[block] = (2*block+qp) % 9;
+    }
+    return input;
+}
+
+rd_pixels::IntraInput makeAcOnlyIntra() {
+    auto input = makeSyntheticIntra(rd_pixels::IntraType::I16x16,19);
+    input.prediction_y = rd_pixels::Plane(16,16,0,128);
+    input.source_y = rd_pixels::Plane(16,16,0,128);
+    for (int y=0; y<16; ++y) for (int x=0; x<16; ++x)
+        input.source_y.at(x,y) = static_cast<std::uint8_t>(128+(((x+y)&1)?1:-1));
+    input.prediction_u = rd_pixels::Plane(8,8,0,128);
+    input.prediction_v = rd_pixels::Plane(8,8,0,128);
+    input.source_u = rd_pixels::Plane(8,8,0,128);
+    input.source_v = rd_pixels::Plane(8,8,0,128);
+    return input;
+}
+
+void putIntraPrediction(std::vector<std::uint32_t>& words, int base,
+                        const rd_pixels::Plane& plane, int width, int height, int stride) {
+    const auto padded = rd_pixels::make_edge_replicated(plane,REF_BORDER);
+    putPlane(words,base,padded,width,height,REF_BORDER,stride);
+}
+
+std::vector<std::uint32_t> packIntraInput(const rd_pixels::IntraInput& input) {
+    std::vector<std::uint32_t> words(IN_WORDS,0);
+    words[0] = static_cast<std::uint32_t>(input.qp);
+    putPlane(words,IN_SRC_Y,input.source_y,16,16,0,16);
+    putPlane(words,IN_SRC_U,input.source_u,8,8,0,8);
+    putPlane(words,IN_SRC_V,input.source_v,8,8,0,8);
+    putIntraPrediction(words,IN_REF_Y,input.prediction_y,16,16,REF_Y_STRIDE);
+    putIntraPrediction(words,IN_REF_U,input.prediction_u,8,8,REF_C_STRIDE);
+    putIntraPrediction(words,IN_REF_V,input.prediction_v,8,8,REF_C_STRIDE);
+    return words;
+}
+
+std::vector<std::uint32_t> runGpuIntra(const char* spv, const rd_pixels::IntraInput& input) {
+    auto inputWords = packIntraInput(input);
+    std::vector<std::uint32_t> outputWords(OUT_INTRA_WORDS,0);
+    std::vector<std::uint32_t> codeWords(1024,0);
+    std::vector<std::vector<std::uint32_t>> buffers;
+    buffers.push_back(std::move(inputWords));
+    buffers.push_back(std::move(outputWords));
+    buffers.push_back(std::move(codeWords));
+    std::vector<std::uint32_t> push(16,0);
+    push[0] = static_cast<std::uint32_t>(input.qp);
+    push[6] = input.type == rd_pixels::IntraType::I16x16 ? 1u : 2u;
+    byteexact::Gpu gpu;
+    gpu.run(spv,buffers,push,1);
+    return buffers[1];
+}
+
+void compareIntraCase(const char* spv, const rd_pixels::IntraInput& input, const char* name) {
+    const auto cpuCavlc = rd_pixels::produce_intra_rd(input,rd_pixels::EntropyMode::Cavlc);
+    const auto cpuCabac = rd_pixels::produce_intra_rd(input,rd_pixels::EntropyMode::Cabac);
+    const auto out = runGpuIntra(spv,input);
+    const auto predY = outputPlane(out,OUT_PRED_Y,16,16);
+    const auto predU = outputPlane(out,OUT_PRED_U,8,8);
+    const auto predV = outputPlane(out,OUT_PRED_V,8,8);
+    const auto reconY = outputPlane(out,OUT_RECON_Y,16,16);
+    const auto reconU = outputPlane(out,OUT_RECON_U,8,8);
+    const auto reconV = outputPlane(out,OUT_RECON_V,8,8);
+    expect(planeEqual(predY,cpuCavlc.prediction.y),(std::string(name)+" prediction Y").c_str());
+    expect(planeEqual(predU,cpuCavlc.prediction.u),(std::string(name)+" prediction U").c_str());
+    expect(planeEqual(predV,cpuCavlc.prediction.v),(std::string(name)+" prediction V").c_str());
+    expect(planeEqual(reconY,cpuCavlc.reconstructed_y),(std::string(name)+" recon Y").c_str());
+    expect(planeEqual(reconU,cpuCavlc.reconstructed_u),(std::string(name)+" recon U").c_str());
+    expect(planeEqual(reconV,cpuCavlc.reconstructed_v),(std::string(name)+" recon V").c_str());
+
+    bool coefficientsEqual = true;
+    for (int block=0; block<48; ++block)
+        for (int i=0; i<16; ++i)
+            if (static_cast<std::int32_t>(out[OUT_LUMA4+block*16+i]) != cpuCavlc.mb.luma4[0][block][i])
+                coefficientsEqual = false;
+    for (int channel=0; channel<2; ++channel)
+        for (int i=0; i<8; ++i)
+            if (static_cast<std::int32_t>(out[OUT_CHROMA_DC+channel*8+i]) != cpuCavlc.mb.chroma_dc[channel][i])
+                coefficientsEqual = false;
+    if (input.type == rd_pixels::IntraType::I16x16)
+        for (int i=0; i<16; ++i)
+            if (static_cast<std::int32_t>(out[OUT_LUMA16_DC+i]) != cpuCavlc.mb.luma16_dc[0][i])
+                coefficientsEqual = false;
+    expect(coefficientsEqual,(std::string(name)+" coefficients").c_str());
+
+    bool nnzEqual = true;
+    for (int i=0; i<51; ++i) {
+        const int expected = cpuCavlc.mb.nnz[x264_rd::cache_index(x264_rd::scan8(i))];
+        if (static_cast<int>(out[OUT_NNZ+x264_rd::scan8(i)]) != expected) nnzEqual = false;
+    }
+    expect(nnzEqual,(std::string(name)+" NNZ").c_str());
+    expectEq(out[0],input.type == rd_pixels::IntraType::I16x16 ? 0x49313644 : 0x49344400,
+             (std::string(name)+" intra task magic").c_str());
+    expectEq(out[4],cpuCavlc.cbp_luma,(std::string(name)+" CBP luma").c_str());
+    expectEq(out[5],cpuCavlc.cbp_chroma,(std::string(name)+" CBP chroma").c_str());
+    expectEq(out[6],cpuCavlc.mb.cbp,(std::string(name)+" packed CBP").c_str());
+    expectEq(out[7],cpuCavlc.chroma_qp,(std::string(name)+" chroma QP").c_str());
+    expectEq(out[8],cpuCavlc.lambda2,(std::string(name)+" lambda2").c_str());
+    expectEq(out[10],cpuCavlc.ssd_luma,(std::string(name)+" SSD luma").c_str());
+    expectEq(out[11],cpuCavlc.ssd_chroma_u,(std::string(name)+" SSD U").c_str());
+    expectEq(out[12],cpuCavlc.ssd_chroma_v,(std::string(name)+" SSD V").c_str());
+    expectEq(out[13],cpuCavlc.ssd,(std::string(name)+" SSD total").c_str());
+    expectEq(out[14],cpuCavlc.luma_decimated ? 1 : 0,(std::string(name)+" luma decimation").c_str());
+    expectEq(out[15],cpuCavlc.chroma_dc_only ? 1 : 0,(std::string(name)+" chroma DC-only").c_str());
+    expectEq(out[16],0,(std::string(name)+" no inter early termination").c_str());
+
+    // Start with the validated surrounding intra state, then replace every
+    // current-MB entropy input with the GPU-produced values.
+    x264_rd::MbState gpuMb = cpuCavlc.mb;
+    for (int i=0; i<51; ++i)
+        gpuMb.nnz[x264_rd::cache_index(x264_rd::scan8(i))] =
+            static_cast<int>(out[OUT_NNZ+x264_rd::scan8(i)]);
+    for (int block=0; block<48; ++block)
+        for (int i=0; i<16; ++i)
+            gpuMb.luma4[0][block][i] = static_cast<std::int32_t>(out[OUT_LUMA4+block*16+i]);
+    for (int channel=0; channel<2; ++channel)
+        for (int i=0; i<8; ++i)
+            gpuMb.chroma_dc[channel][i] = static_cast<std::int32_t>(out[OUT_CHROMA_DC+channel*8+i]);
+    for (int i=0; i<16; ++i)
+        gpuMb.luma16_dc[0][i] = static_cast<std::int32_t>(out[OUT_LUMA16_DC+i]);
+    gpuMb.cbp_luma = static_cast<int>(out[4]);
+    gpuMb.cbp_chroma = static_cast<int>(out[5]);
+    gpuMb.cbp = static_cast<int>(out[6]);
+
+    auto gpuCavlcMb = gpuMb;
+    const auto gpuCavlc = x264_rd::macroblock_size_cavlc(gpuCavlcMb,true);
+    expectEq(gpuCavlc.bits,cpuCavlc.cavlc.bits,(std::string(name)+" CAVLC bits").c_str());
+    x264_rd::CabacState initialCabac;
+    if (input.initial_cabac) initialCabac = *input.initial_cabac;
+    else initialCabac.init_context(x264_rd::SLICE_TYPE_I,input.qp,0,false);
+    auto gpuCabacMb = gpuMb;
+    const auto gpuCabac = x264_rd::macroblock_size_cabac(gpuCabacMb,initialCabac);
+    expectEq(gpuCabac.f8_bits_encoded,cpuCabac.cabac.f8_bits_encoded,(std::string(name)+" CABAC f8").c_str());
+
+    auto gpuRdCavlcMb = gpuMb;
+    const auto gpuRdCavlc = x264_rd::rd_cost_mb_from_ssd(
+        gpuRdCavlcMb,x264_rd::CabacState{},cpuCavlc.lambda2,
+        static_cast<std::int64_t>(out[13]),false);
+    expectEq(gpuRdCavlc.cost,cpuCavlc.rd.cost,(std::string(name)+" CAVLC RD").c_str());
+    auto gpuRdCabacMb = gpuMb;
+    auto rdCabac = initialCabac;
+    const auto gpuRdCabac = x264_rd::rd_cost_mb_from_ssd(
+        gpuRdCabacMb,rdCabac,cpuCabac.lambda2,
+        static_cast<std::int64_t>(out[13]),true);
+    expectEq(gpuRdCabac.cost,cpuCabac.rd.cost,(std::string(name)+" CABAC RD").c_str());
+    expect(runGpuIntra(spv,input) == out,(std::string(name)+" deterministic repeat").c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -403,6 +602,14 @@ int main(int argc, char** argv) {
         half.mvp = {0,0};
         compareCase(argv[1], half, "half-pel");
 
+        compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I16x16),"mb0-i16");
+        compareIntraCase(argv[1],makeIntraFixture(rd_pixels::IntraType::I4x4),"mb0-i4");
+        compareIntraCase(argv[1],makeAcOnlyIntra(),"ac-only-i16");
+        compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,0),"synthetic-i16-qp0");
+        compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I16x16,51),"synthetic-i16-qp51");
+        compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I4x4,26),"synthetic-i4-qp26");
+        compareIntraCase(argv[1],makeSyntheticIntra(rd_pixels::IntraType::I4x4,51),"synthetic-i4-qp51");
+
         const auto repeatA = runGpu(argv[1], pattern);
         const auto repeatB = runGpu(argv[1], pattern);
         expect(repeatA == repeatB, "deterministic repeated GPU dispatch");
@@ -414,6 +621,6 @@ int main(int argc, char** argv) {
         std::printf("rd_pixels_gpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=8 plus repeat\n", checks);
+    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=15 plus repeat\n", checks);
     return 0;
 }

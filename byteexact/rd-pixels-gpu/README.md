@@ -1,10 +1,11 @@
-# rd-pixels-gpu — standalone Vulkan P16 pixel producer
+# rd-pixels-gpu — standalone Vulkan P16 and intra pixel producer
 
 This is an isolated correctness milestone for the pinned x264-vulkan core-164
 profile. It compiles and dispatches a real Vulkan compute shader, then compares
 its output with `byteexact/rd-pixels` and the existing host entropy/RD adapter.
-It is **not** connected to the encoder and is not a full `fast`-preset parity
-claim.
+It covers the constrained P16 path and explicit-prediction I16x16/I4x4 pixel
+encoding. It is **not** connected to the encoder and is not a full `fast`- or
+`medium`-preset parity claim.
 
 ## Verified profile
 
@@ -18,6 +19,9 @@ claim.
 - 4x4 DCT, flat-CQM quantization/dequantization, DCT decimation, chroma
   DC-only/early-termination paths, reconstruction, CBP/NNZ, and measured SSD.
 - No psy, weighted prediction, deblock RDO, 8x8 transform, or trellis.
+- Intra tasks use explicit source and prediction planes for I16x16 and I4x4,
+  including the separate rounded 16x16 DC transform, intra deadzone, I4 raster
+  encoding, intra chroma rules, and the appended luma-DC output.
 - CAVLC and CABAC are evaluated on the host from the GPU-produced coefficients
   and NNZ state; RD rounding is compared with the CPU producer.
 
@@ -28,7 +32,8 @@ base for later parallelization, not a performance optimization milestone.
 
 All buffers are `std430` arrays of `uint32`. One word holds one sample or one
 signed coefficient bit pattern. Push constants are 16 words: QP, MV x/y, MVP
-x/y, selected reference index (word 5), then ten reserved zero words.
+x/y, selected reference index (word 5), intra task (word 6: 0=P16, 1=I16x16,
+2=I4x4), then nine reserved zero words.
 
 Input binding 0 (9104 words):
 
@@ -46,7 +51,9 @@ Input binding 0 (9104 words):
 
 The first 16 words are reserved header space. Reference rows are allocated
 row-major, including the border; the host uses `Plane::at` so no border pixels
-are invented by the shader.
+are invented by the shader. For an intra task the reference allocations are
+reused for explicit prediction planes with the same border layout; the shader
+reads only their visible samples.
 
 Output binding 1 (1840 words):
 
@@ -62,6 +69,7 @@ Output binding 1 (1840 words):
 | 800 | 48 scanned coefficient blocks, 16 int32 words each |
 | 1568 | two chroma-DC blocks, 8 words each |
 | 1584 | 256-word NNZ cache in x264 scan8 positions |
+| 1840 | 16-word scanned I16 luma-DC block (intra task only; output size 1856) |
 
 Binding 2 is reserved for the `codes` table referenced by `transform.glsl`;
 the pixel path does not execute that CAVLC helper. The host supplies storage
@@ -103,7 +111,7 @@ Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
 Radeon RX 7600:
 
 ```text
-rd_pixels_gpu: PASS checks=193 failures=0 cases=8 plus repeat
+rd_pixels_gpu: PASS checks=375 failures=0 cases=15 plus repeat
 100% tests passed, 0 tests failed out of 1
 ```
 
@@ -112,7 +120,10 @@ markers, explicit selection of either reference, a two-reference captured
 neighbour/QP/CBP/MVD/CABAC-history case, zero residual, QP51 decimation,
 negative quarter-pel motion, aligned full-pel motion, half-pel motion, exact
 planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD comparisons, and deterministic
-repeated dispatch.
+repeated dispatch. Intra coverage includes the canonical MB 0 I16/I4 replay,
+explicit predictions, the separate I16 DC coefficients, an AC-only/zero-DC
+regression, and synthetic QP 0/26/51 cases; both entropy writers and RD are
+checked from GPU-produced state.
 
 An ignored canonical core-164 replay also passed all four frame-2 refs=2
 cases (MB 0 and MB 1, CAVLC and CABAC) through the real Vulkan shader.  The
@@ -125,6 +136,7 @@ not a full-stream or encoder-dispatch parity claim.
 
 This unit does not provide automatic frame-border expansion or automatic
 preceding-MB history capture (callers supply `initial_mb`/`initial_cabac`
-explicitly), partitions, skip/intra candidates, rate control, NAL construction,
-or encoder integration. Those are separate parity milestones.
+explicitly), partitions, skip candidates, intra mode search, rate control, NAL
+construction, or production encoder integration. Those are separate parity
+milestones.
 The vendored x264 source is GPL-licensed; see `x264-vulkan/COPYING`.

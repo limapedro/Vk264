@@ -1,4 +1,4 @@
-// Standalone, single-invocation Vulkan P16 real-pixel producer.
+// Standalone, single-invocation Vulkan P16 and explicit-prediction intra producer.
 // Correctness milestone: no encoder dispatch and no full-preset claim.
 // The private ABI uses one uint32 per sample; see rd_pixels_gpu_test.cpp and
 // README.md for the exact input/output layout.  transform.glsl and rdcost.glsl
@@ -13,7 +13,8 @@ layout(push_constant) uniform Push {
     int mv_x, mv_y;
     int mvp_x, mvp_y;
     uint reference;
-    uint reserved[10];
+    uint intra_type; // 0=P16, 1=I16x16, 2=I4x4; zero preserves the P16 ABI
+    uint reserved[9];
 } pc;
 
 layout(std430, binding = 0) readonly buffer InputWords { uint inputWords[]; };
@@ -54,6 +55,9 @@ const int OUT_CHROMA_DC = 1568;
 const int OUT_NNZ = 1584;
 const int OUT_NNZ_WORDS = 256;
 const int OUT_WORDS = 1840;
+// Appended only for the intra task; existing P16 output offsets stay unchanged.
+const int OUT_LUMA16_DC = 1840;
+const int OUT_INTRA_WORDS = 1856;
 
 const int scan8Table[51] = int[51](
     12,13,20,21,14,15,22,23,28,29,36,37,30,31,38,39,
@@ -61,6 +65,9 @@ const int scan8Table[51] = int[51](
     92,93,100,101,94,95,102,103,108,109,116,117,110,111,118,119,
     0,40,80);
 const int scan4Table[16] = int[16](0,4,1,2,5,8,12,9,6,3,7,10,13,14,11,15);
+const int intraBlockX[16] = int[16](0,1,0,1,2,3,2,3,0,1,0,1,2,3,2,3);
+const int intraBlockY[16] = int[16](0,0,1,1,0,0,1,1,2,2,3,3,2,2,3,3);
+const int intraBlockXy1d[16] = int[16](0,1,4,5,2,3,6,7,8,9,12,13,10,11,14,15);
 const int hpelRef0[16] = int[16](0,1,1,1,0,1,1,1,2,3,3,3,0,1,1,1);
 const int hpelRef1[16] = int[16](0,0,1,0,2,2,3,2,2,2,3,2,2,2,3,2);
 
@@ -74,11 +81,29 @@ shared int inverseOut[16];
 shared int dctTmp[16];
 shared int gCbpLuma, gCbpChroma;
 shared int gLumaDecimated, gChromaDcOnly, gChromaEarly;
+shared int intraBlocks[16][16];
+shared int intraDc[16];
+shared int intraDcQuant[16];
+shared int intraDcDequant[16];
+shared int intraDcTmp[16];
 
 int srcY(int x, int y) { return int(inputWords[IN_SRC_Y + y * 16 + x]); }
 int srcU(int x, int y) { return int(inputWords[IN_SRC_U + y * 8 + x]); }
 int srcV(int x, int y) { return int(inputWords[IN_SRC_V + y * 8 + x]); }
 int srcC(int channel, int x, int y) { return channel == 0 ? srcU(x,y) : srcV(x,y); }
+
+// Intra predictions use the otherwise-unused reference allocations.  They have
+// the same explicit border layout as the P16 references; no border pixels are
+// invented by the shader.
+int inputPredY(int x, int y) {
+    return int(inputWords[IN_REF_Y + (y + REF_BORDER) * REF_Y_STRIDE + x + REF_BORDER]);
+}
+int inputPredU(int x, int y) {
+    return int(inputWords[IN_REF_U + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+}
+int inputPredV(int x, int y) {
+    return int(inputWords[IN_REF_V + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+}
 
 int refBaseY() { return pc.reference == 0 ? IN_REF_Y : IN_REF2_Y; }
 int refBaseU() { return pc.reference == 0 ? IN_REF_U : IN_REF2_U; }
@@ -117,6 +142,15 @@ void setPredV(int x, int y, int v) {
 void setReconC(int channel, int x, int y, int v) {
     if (channel == 0) outputWords[OUT_RECON_U + y * 8 + x] = uint(v);
     else outputWords[OUT_RECON_V + y * 8 + x] = uint(v);
+}
+
+void loadIntraPrediction() {
+    for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x)
+        setPredY(x,y,inputPredY(x,y));
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+        setPredU(x,y,inputPredU(x,y));
+        setPredV(x,y,inputPredV(x,y));
+    }
 }
 
 int coefficient(int block, int i) { return int(outputWords[OUT_LUMA4 + block * 16 + i]); }
@@ -237,7 +271,7 @@ void scanBlock(in int natural[16], out int scanned[16]) {
 bool quantBlock(inout int block[16], int qp) {
     bool nonzero=false;
     for (int i=0; i<16; ++i) {
-        block[i]=quantize(block[i],qp,i,0,false);
+        block[i]=quantize(block[i],qp,i,0,pc.intra_type!=0);
         nonzero = nonzero || block[i] != 0;
     }
     return nonzero;
@@ -307,7 +341,7 @@ void copyScannedDc(int channel) {
 bool quantWorkDc(int qp) {
     bool nonzero=false;
     for (int i=0; i<4; ++i) {
-        workDc[i]=quantize(workDc[i],qp,0,1,false);
+        workDc[i]=quantize(workDc[i],qp,0,1,pc.intra_type!=0);
         nonzero = nonzero || workDc[i] != 0;
     }
     return nonzero;
@@ -477,7 +511,7 @@ void chromaVariance(out int predictionSsd[2], out int variance) {
 
 void encodeChromaChannel(int channel, int qp, inout bool anyAc, inout bool anyDc) {
     makeChromaBlocks(channel);
-    int decimateValue=0, acMask=0;
+    int decimateValue=pc.intra_type==0?0:7, acMask=0;
     for (int local=0; local<4; ++local) {
         int index=16+channel*16+local;
         if (!quantBlock(workBlocks[local],qp)) {
@@ -489,7 +523,7 @@ void encodeChromaChannel(int channel, int qp, inout bool anyAc, inout bool anyDc
         scanBlock(workBlocks[local],workScan);
         copyScannedBlock(index);
         dequantBlock(workBlocks[local],qp);
-        if (decimateValue<7) decimateValue += decimateScoreOffset(workScan,1,15);
+        if (pc.intra_type==0 && decimateValue<7) decimateValue += decimateScoreOffset(workScan,1,15);
         setNnzBlock(index,1);
     }
     bool nonzeroDc=quantWorkDc(qp);
@@ -549,7 +583,7 @@ void encodeChroma(int lumaQp) {
     int predictionSsd[2], variance;
     chromaVariance(predictionSsd,variance);
     int threshold=(lambda2Qp(qp)+32)>>6;
-    if (qp>=18 && variance<threshold*4) {
+    if (pc.intra_type==0 && qp>=18 && variance<threshold*4) {
         encodeChromaEarly(qp);
         return;
     }
@@ -560,6 +594,166 @@ void encodeChroma(int lumaQp) {
     cbp += ((anyDc?1:0)|cbp);
     gCbpChroma=cbp;
     gChromaDcOnly=(cbp==1)?1:0;
+}
+
+// Intra pixel encoding is kept separate from the inter P16 decimation path.
+// The input prediction planes are explicit, just as in the CPU IntraInput ABI.
+void makeIntraI4Block(int index) {
+    int bx=intraBlockX[index]*4, by=intraBlockY[index]*4;
+    for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+        workBlock[y*4+x]=srcY(bx+x,by+y)-inputPredY(bx+x,by+y);
+    dct4(workBlock);
+}
+
+void makeIntraBlocks() {
+    for (int index=0; index<16; ++index) {
+        int group=index>>2, local=index&3;
+        int gx=(group&1)*8, gy=(group>>1)*8;
+        int bx=gx+(local&1)*4, by=gy+(local>>1)*4;
+        for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+            workBlock[y*4+x]=srcY(bx+x,by+y)-inputPredY(bx+x,by+y);
+        dct4(workBlock);
+        for (int i=0; i<16; ++i) intraBlocks[index][i]=workBlock[i];
+        intraDc[intraBlockXy1d[index]]=workBlock[0];
+        intraBlocks[index][0]=0;
+    }
+}
+
+// x264's distinct 16x16 DC transform, including its final rounding.
+void dctIntraDc() {
+    for (int i=0; i<4; ++i) {
+        int s01=intraDc[i*4+0]+intraDc[i*4+1];
+        int d01=intraDc[i*4+0]-intraDc[i*4+1];
+        int s23=intraDc[i*4+2]+intraDc[i*4+3];
+        int d23=intraDc[i*4+2]-intraDc[i*4+3];
+        intraDcTmp[0*4+i]=s01+s23;
+        intraDcTmp[1*4+i]=s01-s23;
+        intraDcTmp[2*4+i]=d01-d23;
+        intraDcTmp[3*4+i]=d01+d23;
+    }
+    for (int i=0; i<4; ++i) {
+        int s01=intraDcTmp[i*4+0]+intraDcTmp[i*4+1];
+        int d01=intraDcTmp[i*4+0]-intraDcTmp[i*4+1];
+        int s23=intraDcTmp[i*4+2]+intraDcTmp[i*4+3];
+        int d23=intraDcTmp[i*4+2]-intraDcTmp[i*4+3];
+        intraDcQuant[i*4+0]=ashift(s01+s23+1,1);
+        intraDcQuant[i*4+1]=ashift(s01-s23+1,1);
+        intraDcQuant[i*4+2]=ashift(d01-d23+1,1);
+        intraDcQuant[i*4+3]=ashift(d01+d23+1,1);
+    }
+}
+
+void idctIntraDc() {
+    for (int i=0; i<4; ++i) {
+        int s01=intraDcQuant[i*4+0]+intraDcQuant[i*4+1];
+        int d01=intraDcQuant[i*4+0]-intraDcQuant[i*4+1];
+        int s23=intraDcQuant[i*4+2]+intraDcQuant[i*4+3];
+        int d23=intraDcQuant[i*4+2]-intraDcQuant[i*4+3];
+        intraDcTmp[0*4+i]=s01+s23;
+        intraDcTmp[1*4+i]=s01-s23;
+        intraDcTmp[2*4+i]=d01-d23;
+        intraDcTmp[3*4+i]=d01+d23;
+    }
+    for (int i=0; i<4; ++i) {
+        int s01=intraDcTmp[i*4+0]+intraDcTmp[i*4+1];
+        int d01=intraDcTmp[i*4+0]-intraDcTmp[i*4+1];
+        int s23=intraDcTmp[i*4+2]+intraDcTmp[i*4+3];
+        int d23=intraDcTmp[i*4+2]-intraDcTmp[i*4+3];
+        intraDcDequant[i*4+0]=s01+s23;
+        intraDcDequant[i*4+1]=s01-s23;
+        intraDcDequant[i*4+2]=d01-d23;
+        intraDcDequant[i*4+3]=d01+d23;
+    }
+}
+
+void dequantIntraDc(int qp) {
+    int dmf=inverseScale[3*(qp%6)+0]*16;
+    int qbits=qp/6-6;
+    for (int i=0; i<16; ++i) {
+        int product=intraDcDequant[i]*dmf;
+        if (qbits>=0) intraDcDequant[i]=product*(1<<qbits);
+        else intraDcDequant[i]=ashift(product+(1<<(-qbits-1)),-qbits);
+    }
+}
+
+void encodeIntraI16(int qp) {
+    makeIntraBlocks();
+    for (int i=0; i<16; ++i) intraDcDequant[i]=0;
+    int decimateValue=0, blockCbp=0;
+    bool anyAc=false;
+    for (int index=0; index<16; ++index) {
+        if (!quantBlock(intraBlocks[index],qp)) {
+            clearCoefficient(index);
+            setNnzBlock(index,0);
+            continue;
+        }
+        anyAc=true;
+        blockCbp=0xf;
+        scanBlock(intraBlocks[index],workScan);
+        copyScannedBlock(index);
+        dequantBlock(intraBlocks[index],qp);
+        if (decimateValue<6) decimateValue+=decimateScoreOffset(workScan,1,15);
+        setNnzBlock(index,1);
+    }
+    if (decimateValue<6) {
+        for (int index=0; index<16; ++index) setNnzBlock(index,0);
+        blockCbp=0;
+        gLumaDecimated=anyAc?1:0;
+    } else {
+        gCbpLuma=blockCbp;
+        gLumaDecimated=0;
+    }
+
+    dctIntraDc();
+    bool nonzeroDc=false;
+    for (int i=0; i<16; ++i) {
+        intraDcQuant[i]=quantize(intraDcQuant[i],qp,0,1,true);
+        nonzeroDc=nonzeroDc||intraDcQuant[i]!=0;
+    }
+    setNnzBlock(48,nonzeroDc?1:0);
+    if (nonzeroDc) {
+        scanBlock(intraDcQuant,workScan);
+        for (int i=0; i<16; ++i) outputWords[OUT_LUMA16_DC+i]=uint(workScan[i]);
+        idctIntraDc();
+        dequantIntraDc(qp);
+    }
+
+    if (blockCbp!=0) {
+        for (int index=0; index<16; ++index)
+            intraBlocks[index][0]=intraDcDequant[intraBlockXy1d[index]];
+        for (int group=0; group<4; ++group) for (int local=0; local<4; ++local) {
+            int index=group*4+local;
+            int bx=(group&1)*8+(local&1)*4;
+            int by=(group>>1)*8+(local>>1)*4;
+            addBlock(-1,bx,by,intraBlocks[index]);
+        }
+    } else if (nonzeroDc) {
+        for (int group=0; group<4; ++group) for (int local=0; local<4; ++local) {
+            int index=group*4+local;
+            int bx=(group&1)*8+(local&1)*4;
+            int by=(group>>1)*8+(local>>1)*4;
+            int value=ashift(intraDcDequant[intraBlockXy1d[index]]+32,6);
+            for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+                outputWords[OUT_RECON_Y+(by+y)*16+bx+x]=uint(clip8(reconY(bx+x,by+y)+value));
+        }
+    }
+}
+
+void encodeIntraI4(int qp) {
+    for (int index=0; index<16; ++index) {
+        makeIntraI4Block(index);
+        if (!quantBlock(workBlock,qp)) {
+            clearCoefficient(index);
+            setNnzBlock(index,0);
+            continue;
+        }
+        scanBlock(workBlock,workScan);
+        copyScannedBlock(index);
+        dequantBlock(workBlock,qp);
+        setNnzBlock(index,1);
+        gCbpLuma|=1<<(index>>2);
+        addBlock(-1,intraBlockX[index]*4,intraBlockY[index]*4,workBlock);
+    }
 }
 
 int ssdLuma() {
@@ -582,13 +776,24 @@ void main() {
     if (gl_GlobalInvocationID.x!=0u) return;
     int qp=int(pc.qp);
     for (int i=0; i<OUT_NNZ_WORDS; ++i) outputWords[OUT_NNZ+i]=0u;
+    for (int block=0; block<48; ++block) clearCoefficient(block);
+    for (int channel=0; channel<2; ++channel) for (int i=0; i<8; ++i)
+        setChromaDc(channel,i,0);
+    if (pc.intra_type!=0) for (int i=0; i<16; ++i)
+        outputWords[OUT_LUMA16_DC+i]=0u;
     gCbpLuma=0; gCbpChroma=0;
     gLumaDecimated=0; gChromaDcOnly=0; gChromaEarly=0;
 
-    mcLuma(pc.mv_x,pc.mv_y);
-    mcChroma(0,pc.mv_x,pc.mv_y);
-    mcChroma(1,pc.mv_x,pc.mv_y);
-    encodeLuma(qp);
+    if (pc.intra_type==0) {
+        mcLuma(pc.mv_x,pc.mv_y);
+        mcChroma(0,pc.mv_x,pc.mv_y);
+        mcChroma(1,pc.mv_x,pc.mv_y);
+        encodeLuma(qp);
+    } else {
+        loadIntraPrediction();
+        if (pc.intra_type==1) encodeIntraI16(qp);
+        else encodeIntraI4(qp);
+    }
     encodeChroma(qp);
 
     int sy=ssdLuma(), su=ssdChroma(0), sv=ssdChroma(1);
@@ -598,7 +803,9 @@ void main() {
     packed |= getNnzBlock(49)<<9;
     packed |= getNnzBlock(50)<<10;
 
-    setHeader(0,0x50313644); // 'P16D'
+    if (pc.intra_type==1) setHeader(0,0x49313644); // I16D
+    else if (pc.intra_type==2) setHeader(0,0x49344400); // I4D
+    else setHeader(0,0x50313644); // P16D
     setHeader(1,qp);
     setHeader(2,pc.mv_x);
     setHeader(3,pc.mv_y);
