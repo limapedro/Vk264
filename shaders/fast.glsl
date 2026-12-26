@@ -1,4 +1,4 @@
-// Compile-only subme=6 P16 HEX search using real Vk264 luma helpers.
+// Compile-only subme=6/7 P16 HEX search using real Vk264 luma helpers.
 //
 // This translation unit includes layout.glsl, rdcost.glsl, and faster.glsl.
 // The luma interpolation/SAD/SATD routines below are copied verbatim from
@@ -7,11 +7,11 @@
 // faster.glsl supplies the verified MV-cost, full-pel-cost, and reference-
 // address helpers.  No synthetic cost model is used.
 //
-// subpel_iterations[6] is {0, 0, 2, 2}: the final P16 helper uses {0, 0},
-// while each in-search reference uses two half-pel and two quarter-pel
-// iterations.  The one-/two-reference loop adjusts the shared threshold by
-// each reference cost, selects winners with strict '<', and the final P16
-// helper subtracts refCost before its zero-iteration epilogue.
+// subpel_iterations[6] and [7] are both {0, 0, 2, 2}: the final P16 helper
+// uses {0, 0}, while each in-search reference uses two half-pel and two
+// quarter-pel iterations.  The one-to-three-reference loop adjusts the shared
+// threshold by each reference cost, selects winners with strict '<', and the
+// final P16 helper subtracts refCost before its zero-iteration epilogue.
 //
 // This is a compile-only motion-search translation, not an enabled encoder
 // profile and not a fast-preset parity claim.  Macroblock RD, partitions,
@@ -26,9 +26,9 @@
 //
 // Vk264 ABI: layout.glsl bindings 0..14 and its push constant are required.
 // Private compile-only test ABI: binding 15 is input and binding 16 is output.
-// Input binding 15: 128 uint32 words per case.  Signed fields are stored as
+// Input binding 15: 160 uint32 words per case.  Signed fields are stored as
 // their raw 32-bit patterns.  Header:
-//   [0] reference count (clamped to 1..2)
+//   [0] reference count (clamped to 1..3)
 //   [1] HEX meRange (clamped to at least 4)
 //   [2] earlyTerminate (0 or 1)
 //   [3] reserved
@@ -37,7 +37,7 @@
 //   +4..19 eight extra predictors (quarter-pel pairs)
 //   +20 refCost, +21..22 minFull, +23..24 maxFull
 //   +25..26 minQpel, +27..28 maxQpel
-//   +29..30 luma origin, +31 QP, +32..47 reserved
+//   +29..30 luma origin, +31 QP, +32 useSatd (0=SAD, 1=SATD), +33..47 reserved
 // The reference address is obtained with fasterAddress(refIndex).  Full-pel
 // limits are in full-pel units; all MVs passed to the cost helpers are
 // quarter-pel MVs.  The HEX search internally evaluates full_pel*4.
@@ -155,332 +155,18 @@ int paritySatdAt(ivec2 origin, ivec2 mvQ, uint address, int width, int height) {
 // call fasterP16/fasterPartitions or enable their subme=4 profile.
 #include "faster.glsl"
 
-const int FAST_COST_MAX = 1 << 28;
-const int FAST_SUBME6_FINAL_HPEL = 0;
-const int FAST_SUBME6_FINAL_QPEL = 0;
-const int FAST_SUBME6_IN_HPEL = 2;
-const int FAST_SUBME6_IN_QPEL = 2;
-
-const uint FAST_INPUT_WORDS = 128u;
-const uint FAST_OUTPUT_WORDS = 64u;
-const uint FAST_REF_INPUT_WORDS = 48u;
-const uint FAST_REF_OUTPUT_WORDS = 12u;
-
-// Radius-two HEX, including the repeated entries used by me.c's half walk.
-const ivec2 FAST_HEX2[8] = ivec2[8](
-    ivec2(-1, -2), ivec2(-2, 0), ivec2(-1, 2), ivec2(1, 2),
-    ivec2(2, 0), ivec2(1, -2), ivec2(-1, -2), ivec2(-2, 0));
-
-// square1[0] is the no-move entry.  The other entries preserve me.c order.
-const ivec2 FAST_SQUARE1[9] = ivec2[9](
-    ivec2(0, 0), ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
-    ivec2(-1, -1), ivec2(-1, 1), ivec2(1, -1), ivec2(1, 1));
-
-// Diamond order: up, down, left, right.
-const ivec2 FAST_DIAMOND[4] = ivec2[4](
-    ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0));
-
-struct FastRef {
-    int refIndex;
-    ivec2 origin;
-    int qp;
-    uint address;
-    ivec2 mvp;
-    ivec2 predictors[8];
-    int predictorCount;
-    int refCost;
-    ivec2 minFull;
-    ivec2 maxFull;
-    ivec2 minQpel;
-    ivec2 maxQpel;
-};
-
-struct FastState {
-    ivec2 mv;
-    int cost;
-    int costMv;
-};
-
-struct FastFullChoice {
-    ivec2 mv;
-    int cost;
-    int tag;
-};
-
-struct FastRefResult {
-    int refIndex;
-    ivec2 mv;
-    int costExclRef;
-    int costInclRef;
-    int costMv;
-    bool earlyExit;
-};
-
-bool fastNonzero(ivec2 value) {
-    return value.x != 0 || value.y != 0;
-}
-
-// FPEL(mv) from me.c: quarter-pel to rounded full-pel.
-ivec2 fastFpel(ivec2 value) {
-    return (value + ivec2(2)) >> 2;
-}
-
-uint fastPackRange(ivec2 value) {
-    return (uint(value.x) << 16u) | (uint(value.y) & 0x7fffu);
-}
-
-// CHECK_MVRANGE from me.c, including its packed unsigned boundary semantics.
-bool fastInFullRange(ivec2 minFull, ivec2 maxFull, ivec2 value) {
-    uint mvMin = fastPackRange(-minFull);
-    uint mvMax = fastPackRange(maxFull) | 0x8000u;
-    uint packed = fastPackRange(value);
-    return (((packed + mvMin) | (mvMax - packed)) & 0x80004000u) == 0u;
-}
-
-// Real Vk264 cost callbacks.  fasterMvCost is costMv(qp, delta.x) +
-// costMv(qp, delta.y), and fasterFullCost uses integer-reference SAD for the
-// full-pel HEX candidates.  Subpel predictor/refinement costs use the real
-// motion.comp SAD/SATD routines above.  Reference cost is kept separate.
-int fastMotionCost(FastRef refInput, ivec2 mv) {
-    return fasterMvCost(refInput.qp, refInput.mvp, mv);
-}
-
-int fastDistortion(FastRef refInput, ivec2 mv, bool satd) {
-    if (satd)
-        return paritySatdAt(refInput.origin, mv, refInput.address, 16, 16);
-    return paritySadAt(refInput.origin, mv, refInput.address, 16, 16);
-}
-
-int fastCost(FastRef refInput, ivec2 mv, bool satd) {
-    return fastDistortion(refInput, mv, satd) + fastMotionCost(refInput, mv);
-}
-
-// Direct strict-cost comparisons have the same winner as me.c's packed
-// (cost << n) + tag comparisons: the current center has tag zero and candidate
-// tags are considered in increasing order.
-void fastConsiderFull(FastRef refInput, inout FastFullChoice best,
-                      ivec2 candidate, int tag) {
-    int candidateCost = fasterFullCost(refInput.origin, refInput.mvp, candidate,
-                                       refInput.address, refInput.qp, 16, 16);
-    if (candidateCost < best.cost) {
-        best.cost = candidateCost;
-        best.mv = candidate;
-        best.tag = tag;
-    }
-}
-
-// Radius-two HEX full-pel search.  Candidate evaluation is intentionally not
-// range-clipped; me.c checks the center between half-hexagon iterations and
-// evaluates all eight square-refine neighbors.
-void fastFullHexSearch(FastRef refInput, int meRange, inout FastFullChoice best) {
-    ivec2 initialCenter = best.mv;
-    best.tag = 0;
-    for (int d = 0; d < 6; ++d) {
-        fastConsiderFull(refInput, best,
-                         initialCenter + FAST_HEX2[d + 1], d + 2);
-    }
-
-    if (best.tag != 0) {
-        int dir = best.tag - 2;
-        for (int i = (meRange >> 1) - 1;
-             i > 0 && fastInFullRange(refInput.minFull, refInput.maxFull, best.mv); --i) {
-            ivec2 center = best.mv;
-            best.tag = 0;
-            for (int j = 0; j < 3; ++j) {
-                fastConsiderFull(refInput, best,
-                                 center + FAST_HEX2[dir + j], j + 1);
-            }
-            if (best.tag == 0)
-                break;
-            dir += best.tag - 2;
-            dir = (dir + 6) % 6;
-        }
-    }
-
-    // Both groups of four are evaluated before the winning offset is kept.
-    best.tag = 0;
-    ivec2 center = best.mv;
-    for (int d = 0; d < 8; ++d) {
-        fastConsiderFull(refInput, best,
-                         center + FAST_SQUARE1[d + 1], d + 1);
-    }
-}
-
-// refine_subpel restricted to the P16/subme=6 schedule.  In-search calls use
-// {2,2}, finalRefine=false.  The final P16 helper uses {0,0}, finalRefine=true,
-// and therefore performs no distortion evaluations.
-void fastRefineP16(FastRef refInput, inout FastState state,
-                   int hpelIters, int qpelIters, bool finalRefine,
-                   bool thresholdEnabled, inout int threshold, out bool earlyExit) {
-    earlyExit = false;
-
-    // Two SAD half-pel diamonds for the in-search {2,2} row.
-    for (int iteration = 0; iteration < hpelIters; ++iteration) {
-        ivec2 center = state.mv;
-        int iterationCost = state.cost;
-        ivec2 iterationMv = center;
-        int iterationTag = 0;
-        for (int d = 0; d < 4; ++d) {
-            ivec2 candidate = center + FAST_DIAMOND[d] * 2;
-            int candidateCost = fastCost(refInput, candidate, false);
-            if (candidateCost < iterationCost) {
-                iterationCost = candidateCost;
-                iterationMv = candidate;
-                iterationTag = d + 1;
-            }
-        }
-        if (iterationTag == 0)
-            break;
-        state.mv = iterationMv;
-        state.cost = iterationCost;
-    }
-
-    // HEX/subme>1 reseeds the current MV at SATD.  The final b_refine_qpel
-    // path suppresses this reseed.
-    if (!finalRefine) {
-        state.cost = FAST_COST_MAX;
-        int reseedCost = fastCost(refInput, state.mv, true);
-        if (reseedCost < state.cost)
-            state.cost = reseedCost;
-    }
-
-    // Shared multi-reference half-pel threshold.  The threshold supplied by
-    // the caller already has this reference's refCost subtracted.
-    if (thresholdEnabled) {
-        int scaled = (state.cost * 7) >> 3;
-        if (scaled > threshold) {
-            earlyExit = true;
-            return; // costMv is intentionally not refreshed on early return
-        } else if (state.cost < threshold) {
-            threshold = state.cost;
-        }
-    }
-
-    // Two SATD quarter-pel diamonds with me.c's opposite-direction gate.
-    if (qpelIters > 0) {
-        int bdir = -1;
-        for (int iteration = 0; iteration < qpelIters; ++iteration) {
-            if (state.mv.y <= refInput.minQpel.y || state.mv.y >= refInput.maxQpel.y ||
-                state.mv.x <= refInput.minQpel.x || state.mv.x >= refInput.maxQpel.x)
-                break;
-            int odir = bdir;
-            ivec2 center = state.mv;
-            for (int d = 0; d < 4; ++d) {
-                if (!finalRefine && ((d ^ 1) == odir))
-                    continue;
-                ivec2 candidate = center + FAST_DIAMOND[d];
-                int candidateCost = fastCost(refInput, candidate, true);
-                if (candidateCost < state.cost) {
-                    state.cost = candidateCost;
-                    state.mv = candidate;
-                    bdir = d;
-                }
-            }
-            if (state.mv == center)
-                break;
-        }
-    }
-
-    // Normal refine_subpel epilogue, including the {0,0} final helper.
-    state.costMv = fastMotionCost(refInput, state.mv);
-}
-
-// Complete subme=6 P16 search for one reference.  The returned costs exclude
-// refCost until costInclRef is formed; threshold, when enabled, is adjusted by
-// the caller just as in mb_analyse_inter_p16x16.
-void fastSearchRefP16(FastRef refInput, int meRange, bool thresholdEnabled,
-                      inout int threshold, out FastRefResult result) {
-    ivec2 qpelLow = refInput.minFull * 4;
-    ivec2 qpelHigh = refInput.maxFull * 4;
-    ivec2 clippedMvp = clamp(refInput.mvp, qpelLow, qpelHigh);
-
-    // subme>=3 predictor path: evaluate the clipped MVP and then the clipped
-    // extra predictors at quarter-pel precision using real Vk264 SAD.
-    int bestPredCost = fastCost(refInput, clippedMvp, false);
-    int pmvCost = bestPredCost;
-    ivec2 bestPred = clippedMvp;
-
-    ivec2 valid[8];
-    int validCount = 0;
-    int predictorCount = clamp(refInput.predictorCount, 0, 8);
-    for (int i = 0; i < predictorCount; ++i) {
-        ivec2 raw = refInput.predictors[i];
-        // x264_predictor_clip filters zero and the clipped MVP before
-        // clipping each component of the remaining candidates.
-        if (!fastNonzero(raw) || raw == clippedMvp)
-            continue;
-        valid[validCount++] = clamp(raw, qpelLow, qpelHigh);
-    }
-    for (int i = 0; i < validCount; ++i) {
-        int candidateCost = fastCost(refInput, valid[i], false);
-        if (candidateCost < bestPredCost) {
-            bestPredCost = candidateCost;
-            bestPred = valid[i];
-        }
-    }
-
-    // Round the best predictor to full-pel and establish the HEX start.
-    FastFullChoice full;
-    ivec2 rounded = fastFpel(bestPred);
-    full.mv = rounded;
-    full.cost = FAST_COST_MAX;
-    full.tag = 0;
-    bool predictorIsSubpel = (bestPred.x & 3) != 0 || (bestPred.y & 3) != 0;
-    if (predictorIsSubpel) {
-        fastConsiderFull(refInput, full, rounded, 1);
-    } else {
-        // For an aligned predictor me.c reuses bpred_cost rather than charging
-        // a second, potentially different rounded-MV cost.
-        full.cost = bestPredCost;
-    }
-
-    // Test zero using the original clipped MVP, not the best extra predictor.
-    if (fastNonzero(clippedMvp)) {
-        if (fastNonzero(full.mv))
-            fastConsiderFull(refInput, full, ivec2(0), 1);
-    } else if (pmvCost < full.cost) {
-        full.cost = pmvCost;
-        full.mv = ivec2(0);
-        full.tag = 1;
-    }
-
-    fastFullHexSearch(refInput, meRange, full);
-
-    // -> qpel MV epilogue.  A strictly cheaper subpel predictor wins; exact
-    // ties select the full-pel search result, as in me.c.
-    FastState state;
-    state.costMv = 0; // deterministic placeholder; early exit leaves it unchanged
-    if (bestPredCost < full.cost) {
-        state.mv = bestPred;
-        state.cost = bestPredCost;
-    } else {
-        state.mv = full.mv * 4;
-        state.cost = full.cost;
-    }
-
-    bool earlyExit = false;
-    fastRefineP16(refInput, state,
-                  FAST_SUBME6_IN_HPEL, FAST_SUBME6_IN_QPEL,
-                  false, thresholdEnabled, threshold, earlyExit);
-
-    result.refIndex = refInput.refIndex;
-    result.mv = state.mv;
-    result.costExclRef = state.cost;
-    result.costInclRef = state.cost + refInput.refCost;
-    result.costMv = state.costMv;
-    result.earlyExit = earlyExit;
-}
+#include "fast_search.glsl"
 
 void main() {
     uint caseIndex = gl_GlobalInvocationID.x;
     uint base = caseIndex * FAST_INPUT_WORDS;
 
-    int refCount = clamp(int(fastInputWords[base + 0u]), 1, 2);
+    int refCount = clamp(int(fastInputWords[base + 0u]), 1, 3);
     int meRange = max(int(fastInputWords[base + 1u]), 4);
     bool earlyTerminate = int(fastInputWords[base + 2u]) != 0;
 
-    FastRef refs[2];
-    for (int r = 0; r < 2; ++r) {
+    FastRef refs[3];
+    for (int r = 0; r < 3; ++r) {
         uint rb = base + 4u + uint(r) * FAST_REF_INPUT_WORDS;
         refs[r].refIndex = int(fastInputWords[rb + 0u]);
         refs[r].mvp = ivec2(int(fastInputWords[rb + 1u]), int(fastInputWords[rb + 2u]));
@@ -497,10 +183,11 @@ void main() {
         refs[r].maxQpel = ivec2(int(fastInputWords[rb + 27u]), int(fastInputWords[rb + 28u]));
         refs[r].origin = ivec2(int(fastInputWords[rb + 29u]), int(fastInputWords[rb + 30u]));
         refs[r].qp = int(fastInputWords[rb + 31u]);
+        refs[r].useSatd = int(fastInputWords[rb + 32u]) != 0;
         refs[r].address = fasterAddress(refs[r].refIndex);
     }
 
-    FastRefResult results[2];
+    FastRefResult results[3];
     int threshold = 0x7fffffff;
     int bestCost = 0x7fffffff;
     int bestRef = 0;
@@ -508,8 +195,8 @@ void main() {
     int bestCostMv = 0;
     bool useThreshold = earlyTerminate && refCount > 1;
 
-    // Ordered one-/two-reference P16 loop.  The first result initializes the
-    // winner; every later exact total tie keeps the earliest reference.
+    // Ordered one-to-three-reference P16 loop.  The first result initializes
+    // the winner; every later exact total tie keeps the earliest reference.
     for (int r = 0; r < refCount; ++r) {
         int adjustedThreshold = threshold - refs[r].refCost;
         FastRefResult current;
@@ -526,13 +213,15 @@ void main() {
         }
     }
 
-    // Standalone x264_me_refine_qpel equivalent for P16 at subme=6.  The
+    // Standalone x264_me_refine_qpel equivalent for P16 at subme=6/7.  The
     // winner cost includes refCost, so subtract it before the {0,0} epilogue.
     // There are no half-pel/quarter-pel distortion evaluations and the MV is
     // unchanged; the normal epilogue still refreshes costMv.
     FastRef winnerRef = refs[0];
     if (bestRef == 1)
         winnerRef = refs[1];
+    else if (bestRef == 2)
+        winnerRef = refs[2];
     FastState finalState;
     finalState.mv = bestMv;
     finalState.cost = bestCost - winnerRef.refCost;

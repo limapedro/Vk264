@@ -364,6 +364,46 @@ void testMultiRefCostsAndThreshold() {
     }
 }
 
+void testSatdSelectionAndRange() {
+    RefInput input;
+    input.useSatd = false;
+    input.minQpel = V(-100, -100);
+    input.maxQpel = V(100, 100);
+    LambdaModel sadOnly([](int, MV, Metric metric) {
+        return metric == Metric::Sad ? 100 : 1;
+    });
+    MeState initial;
+    initial.mv = V(0, 0);
+    initial.cost = 10000;
+    Trace trace;
+    const RefResult refined = fast_search::refineSubpelP16(input, initial, sadOnly, nullptr, &trace);
+    CHECK(!trace.empty());
+    CHECK(countPhase(trace, 0, Phase::SatdReseed) == 0);
+    for (const Eval& eval : trace)
+        CHECK(eval.metric == Metric::Sad);
+    CHECK(refined.costExclRef >= 100);
+
+    // The optional range argument and SearchOptions must select the same HEX
+    // search when used through the single-reference convenience paths.
+    LambdaModel target([](int, MV mv, Metric metric) {
+        if (mv == V(4, 4)) return metric == Metric::Sad ? 0 : 100;
+        return 10000;
+    });
+    RefInput ranged;
+    ranged.minFull = V(-4, -4);
+    ranged.maxFull = V(4, 4);
+    ranged.minQpel = V(-16, -16);
+    ranged.maxQpel = V(15, 15);
+    const RefResult direct = fast_search::searchRefP16(ranged, target, nullptr, nullptr, 4);
+    SearchOptions options;
+    options.meRange = 4;
+    options.earlyTerminate = false;
+    const MultiResult multi = fast_search::searchP16({ranged}, target, options);
+    CHECK(direct.mv == multi.bestMv);
+    CHECK(direct.costExclRef == multi.refs[0].costExclRef);
+    CHECK(direct.costMv == multi.refs[0].costMv);
+}
+
 std::uint32_t hash32(std::uint32_t x) {
     x ^= x >> 16;
     x *= 0x7feb352dU;
@@ -389,7 +429,7 @@ void testDeterministicSweep() {
     constexpr int kCases = 24;
     for (int caseIndex = 0; caseIndex < kCases; ++caseIndex) {
         std::mt19937 rng(static_cast<std::uint32_t>(0x51A7u + caseIndex * 97));
-        const int refCount = caseIndex % 2 + 1;
+        const int refCount = caseIndex % 3 + 1;
         std::vector<RefInput> refs;
         for (int r = 0; r < refCount; ++r) {
             RefInput input;
@@ -450,6 +490,7 @@ int main() {
         testThreshold();
         testFullHexAndPredictors();
         testMultiRefCostsAndThreshold();
+        testSatdSelectionAndRange();
         testDeterministicSweep();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL exception: %s\n", error.what());

@@ -208,6 +208,8 @@ int paritySatd16(ivec2 origin, ivec2 mvQ) {
 #include "veryfast.glsl"
 #ifndef VK264_PARITY_SERIAL_INCLUDE
 #include "faster.glsl"
+#include "fast_search.glsl"
+#include "fast_production.glsl"
 #endif
 
 void main() {
@@ -264,6 +266,15 @@ void main() {
             int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
             int qp = frameQp();
 #ifndef VK264_PARITY_SERIAL_INCLUDE
+            const bool fastParity67 = parityMode() && intra46Mode() &&
+                (paritySubme() == 6u || paritySubme() == 7u) &&
+                pc.partitions == 0u && pc.subpel == 0u && pc.deblock == 0u &&
+                !trellisMode() && pc.references <= 3u;
+            if (fastParity67) {
+                fastP16(mb, origin, qp, mnx, mxx, mny, mxy,
+                        limX0, limX1, limY0, limY1);
+                return;
+            }
             const bool fasterParity4 = parityMode() && intra46Mode() &&
                 paritySubme() == 4u && pc.subpel == 0u && pc.deblock == 0u &&
                 !trellisMode() && pc.references <= 3u;

@@ -49,7 +49,7 @@
       "name": "medium",
       "status": "in_progress",
       "verified": false,
-      "note": "Native constrained refs=3 P16 full-stream CAVLC/CABAC goldens pass in wave and serial for QP 22/30/38 with repeat, decode, reconstruction and deterministic gates. Full medium remains pending subme=7 RD, B/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT and broader gates."
+      "note": "Native constrained refs=3 P16 full-stream CAVLC/CABAC goldens pass in wave and serial for QP 22/30/38 with repeat, decode, reconstruction and deterministic gates. A separate canonical CPU oracle passes 8 three-reference subme=6/7 P16 cases, and the guarded shader component compiles and smoke-decodes; production residual RD, chroma ME, B/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT and broader gates remain pending. Full medium is not verified."
     },
     {
       "name": "slow",
@@ -107,7 +107,8 @@
       "id": "P4",
       "name": "Motion estimation + RD",
       "status": "in_progress",
-      "verified": false
+      "verified": false,
+      "note": "Canonical CPU P16 HEX subme=6/7 refs=3 oracle passes 8 cases; reusable shader functions and a guarded production P16 branch compile. Residual RD, chroma ME, partitions, and full medium integration remain open."
     },
     {
       "id": "P5",

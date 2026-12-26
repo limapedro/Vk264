@@ -1800,5 +1800,16 @@
     },
     "artifacts": "build/parity/b-wave/ (ignored)",
     "note": "Constrained spatial-direct B smoke only. It does not establish B L0/L1/BI RD, CABAC, multi-B/BREF integration, default medium, or full preset parity."
+  },
+  "fast_p16_subme7_search": {
+    "status": "canonical_cpu_oracle_and_shader_component_checkpoint",
+    "full_medium_parity": false,
+    "canonical_cases": 8,
+    "references_per_case": 3,
+    "canonical_failures": 0,
+    "cpu_regression": "fast_search_cpu: PASS checks=437; fast_rd_pixels_cpu: PASS checks=419",
+    "shader": "fast_search.glsl and guarded fast_production.glsl compile; constrained two-frame CABAC stream decodes cleanly",
+    "coverage": "P16 HEX subme=6/7, SAD/SATD refinement, predictors, ranges, thresholds, three-reference winner selection",
+    "note": "Component evidence only. Production residual RD, chroma ME, partitions, B frames, entropy defaults, and full medium byte identity remain open; the constrained stream is not a parity claim."
   }
 }

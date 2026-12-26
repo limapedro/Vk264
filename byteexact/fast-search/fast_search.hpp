@@ -81,6 +81,9 @@ struct RefInput {
     MV mvp;                         // quarter-pel predictor
     std::vector<MV> predictors;     // extra quarter-pel predictors, excluding mvp
     int refCost = 0;
+    // mbcmp_init selects SATD for subpel refinement when subme>1.  The
+    // standalone fixture can also request SAD; keep that distinction explicit.
+    bool useSatd = true;
 
     // x264's mv_limit_fpel and mv_min_spel/mv_max_spel limits are supplied
     // explicitly; this unit does not derive macroblock-border limits.
@@ -135,9 +138,10 @@ struct MeState {
 // is the ref-cost-adjusted shared threshold, or nullptr for a single-ref /
 // disabled early-termination path.  The returned cost excludes refCost.
 RefResult searchRefP16(const RefInput& input, CostModel& model,
-                       int* halfpelThreshold, Trace* trace = nullptr);
+                       int* halfpelThreshold, Trace* trace = nullptr,
+                       int meRange = 16);
 
-// Run the ordered one- or two-reference P16 loop from
+// Run the ordered one- to three-reference P16 loop from
 // mb_analyse_inter_p16x16, including ref-cost threshold adjustment and the
 // strict-< cross-reference winner selection.  No macroblock RD is performed.
 MultiResult searchP16(const std::vector<RefInput>& inputs, CostModel& model,

@@ -194,11 +194,13 @@ RefineOutcome refineImplWithModel(const RefInput& input, CostModel& model,
         }
     }
 
-    // For HEX at subme>1, fpelcmp is SAD while mbcmp_unaligned is SATD.
-    // Thus the in-search path reseeds the current MV at SATD.  P16 4:2:0
-    // has b_chroma_me false; chroma and weighted prediction are outside this
-    // unit's cost-model boundary.  finalRefine suppresses this reseed.
-    if (!finalRefine) {
+    // For HEX at subme>1, fpelcmp is SAD while mbcmp_unaligned is normally
+    // SATD.  The standalone fixture can select SAD instead; in that case the
+    // C condition for reseeding is false.  P16 4:2:0 has b_chroma_me false;
+    // chroma and weighted prediction are outside this unit's cost-model
+    // boundary.  finalRefine suppresses this reseed.
+    const Metric subpelMetric = input.useSatd ? Metric::Satd : Metric::Sad;
+    if (!finalRefine && input.useSatd) {
         outcome.state.cost = kCostMax;
         const int reseedCost =
             engine.cost(outcome.state.mv, Metric::Satd, Phase::SatdReseed, -1);
@@ -239,7 +241,7 @@ RefineOutcome refineImplWithModel(const RefInput& input, CostModel& model,
                     continue;
                 const MV candidate = center + kDiamond[d];
                 const Phase phase = finalRefine ? Phase::FinalRefine : Phase::QuarterPel;
-                const int candidateCost = engine.cost(candidate, Metric::Satd, phase, d);
+                const int candidateCost = engine.cost(candidate, subpelMetric, phase, d);
                 if (candidateCost < outcome.state.cost) {
                     outcome.state.cost = candidateCost;
                     outcome.state.mv = candidate;
@@ -335,8 +337,8 @@ RefineOutcome searchRefImpl(const RefInput& input, CostModel& model,
 } // namespace
 
 RefResult searchRefP16(const RefInput& input, CostModel& model,
-                       int* halfpelThreshold, Trace* trace) {
-    return makeRefResult(input, searchRefImpl(input, model, halfpelThreshold, trace, 16));
+                       int* halfpelThreshold, Trace* trace, int meRange) {
+    return makeRefResult(input, searchRefImpl(input, model, halfpelThreshold, trace, meRange));
 }
 
 RefResult refineSubpelP16(const RefInput& input, MeState state, CostModel& model,
@@ -348,8 +350,8 @@ RefResult refineSubpelP16(const RefInput& input, MeState state, CostModel& model
 
 MultiResult searchP16(const std::vector<RefInput>& inputs, CostModel& model,
                       const SearchOptions& options, Trace* trace) {
-    if (inputs.empty() || inputs.size() > 2)
-        throw std::invalid_argument("searchP16 supports one or two references");
+    if (inputs.empty() || inputs.size() > 3)
+        throw std::invalid_argument("searchP16 supports one to three references");
     if (options.meRange < 4)
         throw std::invalid_argument("HEX meRange must be at least 4");
 
