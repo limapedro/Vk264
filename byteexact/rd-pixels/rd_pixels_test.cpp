@@ -369,6 +369,44 @@ void test_qp_decimation_and_determinism() {
     }
 }
 
+void test_initial_nnz_state() {
+    rd_pixels::P16Input input = make_fixture();
+    const auto baseline = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+
+    // Model the first macroblock's unavailable left/top NNZ cache.  Current
+    // MB entries are deliberately poisoned too: the pixel encoder must clear
+    // them before producing its own 0/1 NNZ state.
+    const int top_bases[] = {
+        x264_rd::scan8(0) - 8, x264_rd::scan8(16) - 8, x264_rd::scan8(32) - 8
+    };
+    for (int base : top_bases)
+        for (int j = 0; j < 4; ++j)
+            input.initial_nnz[x264_rd::cache_index(base + j)] = 0x80;
+    const int left_scans[] = {
+        x264_rd::scan8(0) - 1, x264_rd::scan8(2) - 1,
+        x264_rd::scan8(8) - 1, x264_rd::scan8(10) - 1,
+        x264_rd::scan8(16) - 1, x264_rd::scan8(18) - 1,
+        x264_rd::scan8(32) - 1, x264_rd::scan8(34) - 1
+    };
+    for (int scan : left_scans)
+        input.initial_nnz[x264_rd::cache_index(scan)] = 0x80;
+    input.initial_nnz[x264_rd::cache_index(x264_rd::scan8(0))] = 0x80;
+    input.initial_nnz[x264_rd::cache_index(x264_rd::scan8(x264_rd::LUMA_DC))] = 0x80;
+
+    const auto cavlc = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    const auto cabac = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
+    const int id = 5500;
+    expect_eq(cavlc.cavlc.bits, 2208, "initial NNZ CAVLC context bits", id);
+    expect(cavlc.cavlc.bits != baseline.cavlc.bits,
+           "initial NNZ changes CAVLC context selection", id);
+    expect_eq(cabac.cabac.f8_bits_encoded, 612808, "initial NNZ CABAC golden", id);
+    expect_eq(cavlc.ssd, baseline.ssd, "initial NNZ does not change pixels", id);
+    expect(cavlc.mb.nnz[x264_rd::cache_index(x264_rd::scan8(0))] != 0x80,
+           "current luma NNZ is cleared", id);
+    expect(cavlc.mb.nnz[x264_rd::cache_index(x264_rd::scan8(x264_rd::LUMA_DC))] != 0x80,
+           "current DC NNZ is cleared", id);
+}
+
 void test_references_and_profile() {
     rd_pixels::P16Input input = make_fixture();
     const int id = 5000;
@@ -417,6 +455,7 @@ int main() {
         test_pattern_golden();
         test_zero_and_early_chroma();
         test_qp_decimation_and_determinism();
+        test_initial_nnz_state();
         test_references_and_profile();
         // Invalid-input checks are kept separate so a fixture error cannot be
         // mistaken for a successful boundary test.
@@ -458,6 +497,6 @@ int main() {
         std::printf("rd_pixels_cpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_cpu: PASS checks=%d failures=0 groups=7\n", checks);
+    std::printf("rd_pixels_cpu: PASS checks=%d failures=0 groups=8\n", checks);
     return 0;
 }

@@ -67,7 +67,10 @@ For one input candidate, `produce_p16_rd` performs:
    to the prediction with 8-bit clipping.
 5. Apply the pinned non-trellis DCT-decimation and chroma DC-only/early-
    termination logic.  The canonical `MbState` contains scan-order coefficients,
-   CBP, and the 0/1 NNZ cache values used by CABAC.
+   CBP, and the 0/1 NNZ cache values used by CABAC.  `P16Input::initial_nnz`
+   optionally supplies the surrounding cache in `cache_index(scan8)` layout;\r
+   the current MB's entries are cleared before encoding.  Use `0x80` for\r
+   unavailable x264 neighbours when reproducing a real frame's entropy contexts.\r
 6. Measure SSD from the actual source and reconstructed planes.  With the
    pinned no-psy offset 256, the chroma contribution is exactly
    `((U_SSD + V_SSD) * 256 + 128) >> 8`, i.e. the unweighted sum for integer
@@ -155,7 +158,7 @@ A normal C11/C++17 compiler installation can be substituted for the LLVM paths.
 Direct Clang and MSVC/CMake builds both produced:
 
 ```text
-rd_pixels_cpu: PASS checks=880 failures=0 groups=7
+rd_pixels_cpu: PASS checks=886 failures=0 groups=8
 ```
 
 CTest result:
@@ -171,6 +174,13 @@ output in both builds was:
 rd_pixels_c_oracle: block_hash=0c54fb85 mc_hash=4fbea55d
 ```
 
+A separate instrumented copy of the pinned core-164 source also verified one
+real frame-1 MB-0 P16 candidate (MV `(-12,4)`, MVP `(0,0)`, QP 22, one ref).
+With the decoded reference border and unavailable-neighbour NNZ markers
+supplied explicitly, the producer matched the canonical SSD and both entropy
+paths: luma/chroma/total SSD `500/398/898`, CAVLC `518` raw bits and RD `5596`,
+and CABAC `131275` f8 bits and RD `5549`.
+
 The direct Clang build was warning-free.  The MSVC build emitted only the two
 pre-existing C4458 member-hiding warnings in `byteexact/rd-cost/rd_cost.cpp`;
 that existing file was not modified.
@@ -185,7 +195,8 @@ Coverage includes:
 * Whole-macroblock golden values, including exact plane/coefficient/entropy
   hashes, CAVLC RBSP bytes, CABAC state hashes, SSD, and RD rounding.
 * Zero-residual, early chroma DC-only, QP 0/51, luma-decimation, one/two
-  reference, deterministic-repeat, profile, and invalid-input checks.
+  reference, deterministic-repeat, profile, invalid-input, and explicit
+  initial-NNZ/unavailable-neighbour checks.
 
 Representative golden case (the same fixture is in `rd_pixels_test.cpp`):
 patterned source, two references, selected reference 1, MV `(5,-3)`, MVP
@@ -214,8 +225,8 @@ This milestone deliberately does **not** provide:
   final mode selection.
 * Weighted prediction, psy RD/trellis, 8x8 transform, custom scaling matrices
   or deadzones, high bit depths, other chroma formats, or interlaced/field MC.
-* Full x264 frame-border expansion, preceding-macroblock neighbour history,
-  CABAC init-IDC variation, complete macroblock cache side effects, rate
+* Full x264 frame-border expansion, automatic preceding-macroblock neighbour
+  history, CABAC init-IDC variation, complete macroblock cache side effects, rate
   control, NAL escaping, or a complete slice/bitstream.
 * A compiled full vendored `x264_t` macroblock path or byte-exact fast-preset
   output.  The C oracle is an independent scalar primitive oracle; the golden
@@ -225,7 +236,7 @@ This milestone deliberately does **not** provide:
 To graduate toward `fast-rd`, the next steps are to supply real per-reference
 predictors and distortion to the search, replace its explicit SSD with this
 measured reconstruction SSD, and add the remaining partition/intra RD candidates
-and neighbour/history state.  No such parity claim is made here.
+and complete neighbour/history state.  No such parity claim is made here.
 
 The vendored x264 source is GPL-licensed; see `x264-vulkan/COPYING` for the
 license applicable to the translated algorithms.

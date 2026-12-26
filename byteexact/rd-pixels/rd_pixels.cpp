@@ -622,6 +622,14 @@ std::int64_t chroma_var2(const Plane& source_u, const Plane& prediction_u,
 
 x264_rd::MbState make_mb_state(const P16Input& input) {
     x264_rd::MbState mb;
+    mb.nnz = input.initial_nnz;
+    // x264 clears the current macroblock's NNZ entries before encoding;
+    // initial_nnz supplies only the surrounding cache/history state.
+    for (int block = 0; block < 48; ++block)
+        set_nnz(mb, block, 0);
+    set_nnz(mb, x264_rd::LUMA_DC, 0);
+    set_nnz(mb, x264_rd::CHROMA_DC + 0, 0);
+    set_nnz(mb, x264_rd::CHROMA_DC + 1, 0);
     mb.slice_type = x264_rd::SLICE_TYPE_P;
     mb.mb_type = x264_rd::P_L0;
     mb.partition = x264_rd::D_16x16;

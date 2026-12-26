@@ -4,6 +4,7 @@
 // CPU-only real-pixel P16 RD producer for the pinned x264-vulkan profile.
 // This is a constrained oracle, not a complete x264 fast-preset encoder.
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -63,6 +64,12 @@ struct P16Input {
     MV mv;                          // quarter-pel luma MV
     MV mvp;                         // quarter-pel predicted MV, for MVD syntax
     int qp = 26;                    // fixed luma QP, 0..51
+
+    // Optional initial non_zero_count cache, indexed by cache_index(scan8).
+    // The default all-zero state preserves the standalone synthetic oracle.
+    // Supply x264's 0x80 unavailable-neighbour markers (and any preceding-MB
+    // history) when reproducing entropy contexts from a real frame.
+    std::array<int, x264_rd::CACHE_SIZE> initial_nnz{};
 };
 
 struct P16Prediction {
