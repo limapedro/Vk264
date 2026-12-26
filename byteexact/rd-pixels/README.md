@@ -1,4 +1,4 @@
-# rd-pixels — CPU real-pixel P16 RD producer/oracle
+# rd-pixels — CPU real-pixel P16 and intra RD producer/oracle
 
 This directory is a new, standalone CPU-only milestone for the vendored
 **x264-vulkan c24e06c2 / core 164** snapshot (`UPSTREAM-REVISION`
@@ -244,8 +244,8 @@ Coverage includes:
   hashes, CAVLC RBSP bytes, CABAC state hashes, SSD, and RD rounding.
 * Zero-residual, early chroma DC-only, QP 0/51, luma-decimation, one/two/three
   reference, deterministic-repeat, profile, invalid-input, explicit
-  initial-NNZ/unavailable-neighbour, and P-skip probe threshold/early-exit
-  checks.
+  initial-NNZ/unavailable-neighbour, P-skip probe threshold/early-exit, and
+  canonical MB 0 I16/I4 intra-RD checks.
 
 Representative golden case (the same fixture is in `rd_pixels_test.cpp`):
 patterned source, two references, selected reference 1, MV `(5,-3)`, MVP
@@ -263,6 +263,38 @@ The zero-residual case has SSD 0, CAVLC 17 bits, CABAC 5501 f8 bits, and RD
 costs 389/491.  The QP 51 case exercises luma decimation with CBP luma 8 and
 SSD 2214290.
 
+## Intra RD pixel producer
+
+`produce_intra_rd` is a separate constrained I-slice producer for the canonical
+core-164 MB 0 replay.  It supports I16x16 and I4x4 with explicit source and
+prediction planes, optional initial `MbState`/CABAC state, flat 4:2:0 quantization,
+DCT/IDCT, DCT decimation, chroma DC handling, and the existing CAVLC/CABAC RD
+adapters.  It does not perform intra mode search or select predictions on its
+own; the fixture supplies the captured canonical predictions and modes.
+
+The permanent `intra_mb0_fixture.inc` contains the real 194x130 frame-0 source
+planes and the captured I4 predictions.  The regression checks SSD, CBP,
+entropy-relevant coefficients, CAVLC/CABAC bit costs, and RD for both entropy
+modes.  Coefficient comparison uses the canonical NNZ mask: stale transform
+scratch contents in zero-NNZ blocks are not encoded and are deliberately not
+hashed.  For 4:2:0 chroma DC, the semantic hash covers the four coded
+coefficients, not unused storage slots.
+
+Verified MB 0 values at QP 19 and `lambda2=1161`:
+
+```text
+I16: SSD Y/U/V/total = 198/55/55/308
+     CAVLC bits/RD = 3873/4181
+     CABAC f8 bits/RD = 170910/3336
+I4:  SSD Y/U/V/total = 268/55/55/378
+     CAVLC bits/RD = 3442/3820
+     CABAC f8 bits/RD = 137007/2805
+```
+
+The standalone suite reports `rd_pixels_cpu: PASS checks=960 failures=0`.
+This is a component oracle, not production shader integration or full medium
+parity; the production `intra_rd` decision layer remains a separate milestone.
+
 ## Remaining boundaries / next work
 
 This milestone deliberately does **not** provide:
@@ -270,8 +302,8 @@ This milestone deliberately does **not** provide:
 * MV search, MVP prediction, reference-index cost, lambda-scaled MVD cost, or
   connection to `fast-search`'s synthetic cost model.  MVD and reference syntax
   are present in `MbState`, but those lambda terms are not added to `rd.cost`.
-* P16x8/P8x16/P8x8, sub-8x8/sub-4x4 partitions, skip probing, intra/PCM, or
-  final mode selection.
+* P16x8/P8x16/P8x8, sub-8x8/sub-4x4 partitions, production skip-probe
+  integration, intra mode search/PCM selection, or final mode selection.
 * Weighted prediction, psy RD/trellis, 8x8 transform, custom scaling matrices
   or deadzones, high bit depths, other chroma formats, or interlaced/field MC.
 * Full x264 frame-border expansion, automatic preceding-macroblock neighbour

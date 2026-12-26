@@ -17,7 +17,9 @@ using Block = std::array<std::int32_t, 16>;
 using Dc2x2 = std::array<std::int32_t, 4>;
 using Blocks4 = std::array<Block, 4>;
 
+constexpr int kCqm4Iy = 0;
 constexpr int kCqm4Py = 1;
+constexpr int kCqm4Ic = 2;
 constexpr int kCqm4Pc = 3;
 constexpr int kscan4[16] = {
     0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15
@@ -243,6 +245,60 @@ Block dct4x4(const Block& input) {
     return d;
 }
 
+// The 16x16 DC transform is a distinct x264 kernel, not dct4x4 with a
+// different scale.  Keep its pairwise operations and final rounding exact.
+Block dct4x4_dc(const Block& input) {
+    Block d = input;
+    Block tmp{};
+    for (int i = 0; i < 4; ++i) {
+        const int s01 = d[i * 4 + 0] + d[i * 4 + 1];
+        const int d01 = d[i * 4 + 0] - d[i * 4 + 1];
+        const int s23 = d[i * 4 + 2] + d[i * 4 + 3];
+        const int d23 = d[i * 4 + 2] - d[i * 4 + 3];
+        tmp[0 * 4 + i] = s01 + s23;
+        tmp[1 * 4 + i] = s01 - s23;
+        tmp[2 * 4 + i] = d01 - d23;
+        tmp[3 * 4 + i] = d01 + d23;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int s01 = tmp[i * 4 + 0] + tmp[i * 4 + 1];
+        const int d01 = tmp[i * 4 + 0] - tmp[i * 4 + 1];
+        const int s23 = tmp[i * 4 + 2] + tmp[i * 4 + 3];
+        const int d23 = tmp[i * 4 + 2] - tmp[i * 4 + 3];
+        d[i * 4 + 0] = ashift(s01 + s23 + 1, 1);
+        d[i * 4 + 1] = ashift(s01 - s23 + 1, 1);
+        d[i * 4 + 2] = ashift(d01 - d23 + 1, 1);
+        d[i * 4 + 3] = ashift(d01 + d23 + 1, 1);
+    }
+    return d;
+}
+
+Block idct4x4_dc(const Block& dct) {
+    Block tmp{};
+    Block d{};
+    for (int i = 0; i < 4; ++i) {
+        const int s01 = dct[i * 4 + 0] + dct[i * 4 + 1];
+        const int d01 = dct[i * 4 + 0] - dct[i * 4 + 1];
+        const int s23 = dct[i * 4 + 2] + dct[i * 4 + 3];
+        const int d23 = dct[i * 4 + 2] - dct[i * 4 + 3];
+        tmp[0 * 4 + i] = s01 + s23;
+        tmp[1 * 4 + i] = s01 - s23;
+        tmp[2 * 4 + i] = d01 - d23;
+        tmp[3 * 4 + i] = d01 + d23;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int s01 = tmp[i * 4 + 0] + tmp[i * 4 + 1];
+        const int d01 = tmp[i * 4 + 0] - tmp[i * 4 + 1];
+        const int s23 = tmp[i * 4 + 2] + tmp[i * 4 + 3];
+        const int d23 = tmp[i * 4 + 2] - tmp[i * 4 + 3];
+        d[i * 4 + 0] = s01 + s23;
+        d[i * 4 + 1] = s01 - s23;
+        d[i * 4 + 2] = d01 - d23;
+        d[i * 4 + 3] = d01 + d23;
+    }
+    return d;
+}
+
 Block idct4x4_residual(const Block& dct) {
     Block tmp{};
     Block d{};
@@ -438,10 +494,10 @@ bool quant_block_impl(Block& block, int qp, int category) {
     return nonzero;
 }
 
-bool quant_dc(Dc2x2& dc, int qp) {
+bool quant_dc(Dc2x2& dc, int qp, int category = kCqm4Pc) {
     const QuantTables& tables = quant_tables();
-    const int mf = tables.mf[kCqm4Pc][qp][0] >> 1;
-    const int bias = tables.bias[kCqm4Pc][qp][0] << 1;
+    const int mf = tables.mf[category][qp][0] >> 1;
+    const int bias = tables.bias[category][qp][0] << 1;
     return quant_values(dc.data(), 4, mf, bias);
 }
 
@@ -454,6 +510,21 @@ void dequant_block(Block& block, int qp, int category) {
             block[i] = product * (1 << qbits);
         else
             block[i] = ashift(product + (1 << (-qbits - 1)), -qbits);
+    }
+}
+
+void dequant_dc(Block& block, int qp, int category) {
+    const QuantTables& tables = quant_tables();
+    const int qbits = qp / 6 - 6;
+    if (qbits >= 0) {
+        const int multiplier = tables.dequant[category][qp % 6][0] << qbits;
+        for (int& coefficient : block)
+            coefficient *= multiplier;
+    } else {
+        const int multiplier = tables.dequant[category][qp % 6][0];
+        const int rounding = 1 << (-qbits - 1);
+        for (int& coefficient : block)
+            coefficient = ashift(coefficient * multiplier + rounding, -qbits);
     }
 }
 
@@ -510,9 +581,9 @@ void copy_scanned_dc(x264_rd::MbState& mb, int channel, const Dc2x2& scanned) {
         mb.chroma_dc[channel][i] = scanned[i];
 }
 
-int chroma_dmf(int qp) {
+int chroma_dmf(int qp, int category = kCqm4Pc) {
     const QuantTables& tables = quant_tables();
-    return tables.dequant[kCqm4Pc][qp % 6][0] << (qp / 6);
+    return tables.dequant[category][qp % 6][0] << (qp / 6);
 }
 
 Dc2x2 optimize_idct_dequant_2x2(const Dc2x2& dc, int dmf) {
@@ -536,8 +607,8 @@ bool optimize_chroma_round(const Dc2x2& reference, const Dc2x2& dc, int dmf) {
     return ashift(sum, 6) != 0;
 }
 
-bool optimize_chroma_dc(Dc2x2& dc, int qp) {
-    const int dmf = chroma_dmf(qp);
+bool optimize_chroma_dc(Dc2x2& dc, int qp, int category = kCqm4Pc) {
+    const int dmf = chroma_dmf(qp, category);
     if (dmf > 32 * 64)
         return true;
     const Dc2x2 original = optimize_idct_dequant_2x2(dc, dmf);
@@ -564,8 +635,8 @@ bool optimize_chroma_dc(Dc2x2& dc, int qp) {
     return changed;
 }
 
-Dc2x2 idct_dequant_2x2_dconly(const Dc2x2& dc, int qp) {
-    const int dmf = chroma_dmf(qp);
+Dc2x2 idct_dequant_2x2_dconly(const Dc2x2& dc, int qp, int category = kCqm4Pc) {
+    const int dmf = chroma_dmf(qp, category);
     const int d0 = dc[0] + dc[1];
     const int d1 = dc[2] + dc[3];
     const int d2 = dc[0] - dc[1];
@@ -578,8 +649,9 @@ Dc2x2 idct_dequant_2x2_dconly(const Dc2x2& dc, int qp) {
     };
 }
 
-void idct_dequant_2x2_dc_to_blocks(const Dc2x2& dc, int qp, Blocks4& blocks) {
-    const Dc2x2 reconstructed = idct_dequant_2x2_dconly(dc, qp);
+void idct_dequant_2x2_dc_to_blocks(const Dc2x2& dc, int qp, Blocks4& blocks,
+                                   int category = kCqm4Pc) {
+    const Dc2x2 reconstructed = idct_dequant_2x2_dconly(dc, qp, category);
     for (int i = 0; i < 4; ++i)
         blocks[i][0] = reconstructed[i];
 }
@@ -708,38 +780,39 @@ void encode_luma(const Plane& source, Plane& reconstruction,
 }
 
 void encode_chroma_channel(const Plane& source, Plane& reconstruction, int channel,
-                           int qp, x264_rd::MbState& mb, bool& any_ac, bool& any_dc) {
+                           int qp, x264_rd::MbState& mb, bool& any_ac, bool& any_dc,
+                           int category, bool decimate) {
     Blocks4 blocks = make_blocks_8x8(source, reconstruction, 0, 0);
     Dc2x2 dc = dct2x2dc(blocks);
-    int decimate_score_value = 0;
+    int decimate_score_value = decimate ? 0 : 7;
     int ac_mask = 0;
 
     for (int local = 0; local < 4; ++local) {
-        if (!quant_block_impl(blocks[local], qp, kCqm4Pc))
+        if (!quant_block_impl(blocks[local], qp, category))
             continue;
         ac_mask |= 1 << local;
         const int index = 16 + channel * 16 + local;
         const Block scanned = scan4(blocks[local]);
         copy_scanned_block(mb, index, scanned);
-        dequant_block(blocks[local], qp, kCqm4Pc);
+        dequant_block(blocks[local], qp, category);
         if (decimate_score_value < 7)
             decimate_score_value += decimate_score(scanned.data() + 1, 15);
         set_nnz(mb, index, 1);
     }
 
-    const bool nonzero_dc = quant_dc(dc, qp);
+    const bool nonzero_dc = quant_dc(dc, qp, category);
     set_nnz(mb, x264_rd::CHROMA_DC + channel, nonzero_dc ? 1 : 0);
 
     if (decimate_score_value < 7 || ac_mask == 0) {
         clear_chroma_ac_nnz(mb, channel);
         if (!nonzero_dc)
             return;
-        if (!optimize_chroma_dc(dc, qp)) {
+        if (!optimize_chroma_dc(dc, qp, category)) {
             set_nnz(mb, x264_rd::CHROMA_DC + channel, 0);
             return;
         }
         copy_scanned_dc(mb, channel, scan2x2(dc));
-        const Dc2x2 reconstructed = idct_dequant_2x2_dconly(dc, qp);
+        const Dc2x2 reconstructed = idct_dequant_2x2_dconly(dc, qp, category);
         add8x8_idct_dc(reconstruction, 0, 0, reconstructed);
         any_dc = true;
         return;
@@ -748,7 +821,7 @@ void encode_chroma_channel(const Plane& source, Plane& reconstruction, int chann
     any_ac = true;
     if (nonzero_dc) {
         copy_scanned_dc(mb, channel, scan2x2(dc));
-        idct_dequant_2x2_dc_to_blocks(dc, qp, blocks);
+        idct_dequant_2x2_dc_to_blocks(dc, qp, blocks, category);
         any_dc = true;
     }
     add8x8_idct(reconstruction, 0, 0, blocks);
@@ -756,14 +829,15 @@ void encode_chroma_channel(const Plane& source, Plane& reconstruction, int chann
 
 void encode_chroma(const Plane& source_u, const Plane& source_v,
                    Plane& reconstruction_u, Plane& reconstruction_v,
-                   x264_rd::MbState& mb, int qp, P16RdResult& result) {
+                   x264_rd::MbState& mb, int qp, P16RdResult& result,
+                   bool inter = true) {
     std::int64_t prediction_ssd[2] = {0, 0};
     const std::int64_t variance = chroma_var2(
         source_u, reconstruction_u, source_v, reconstruction_v, prediction_ssd);
     const int threshold = (x264_rd::lambda2_for_qp(qp) + 32) >> 6;
 
     // Non-trellis inter chroma early termination in encoder/macroblock.c.
-    if (qp >= 18 && variance < static_cast<std::int64_t>(threshold) * 4) {
+    if (inter && qp >= 18 && variance < static_cast<std::int64_t>(threshold) * 4) {
         result.chroma_early_terminated = true;
         set_nnz(mb, x264_rd::CHROMA_DC + 0, 0);
         set_nnz(mb, x264_rd::CHROMA_DC + 1, 0);
@@ -792,8 +866,11 @@ void encode_chroma(const Plane& source_u, const Plane& source_v,
 
     bool any_ac = false;
     bool any_dc = false;
-    encode_chroma_channel(source_u, reconstruction_u, 0, qp, mb, any_ac, any_dc);
-    encode_chroma_channel(source_v, reconstruction_v, 1, qp, mb, any_ac, any_dc);
+    const int category = inter ? kCqm4Pc : kCqm4Ic;
+    encode_chroma_channel(source_u, reconstruction_u, 0, qp, mb, any_ac, any_dc,
+                          category, inter);
+    encode_chroma_channel(source_v, reconstruction_v, 1, qp, mb, any_ac, any_dc,
+                          category, inter);
 
     // Preserve the snapshot's += (DC flags | AC flag) expression.  It yields
     // 0=none, 1=DC only, 2=AC present (with or without DC).
@@ -801,6 +878,160 @@ void encode_chroma(const Plane& source_u, const Plane& source_v,
     cbp_chroma += ((any_dc ? 1 : 0) | cbp_chroma);
     mb.cbp_chroma = cbp_chroma;
     result.chroma_dc_only = cbp_chroma == 1;
+}
+
+constexpr int kBlockIdxX[16] = {
+    0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3
+};
+constexpr int kBlockIdxY[16] = {
+    0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3
+};
+constexpr int kBlockIdxXy1d[16] = {
+    0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15
+};
+
+x264_rd::MbState make_intra_mb_state(const IntraInput& input) {
+    x264_rd::MbState mb = input.initial_mb ? *input.initial_mb : x264_rd::MbState{};
+    if (!input.initial_mb) {
+        // macroblock_cache_load marks every unavailable neighbour as 0x80;
+        // the current MB's entries are cleared below.
+        mb.nnz.fill(0x80);
+        mb.intra4x4_cache.fill(-1);
+        mb.cbp_left = -1;
+        mb.cbp_top = -1;
+        mb.last_qp = input.qp;
+        mb.last_dqp = 0;
+        mb.prev_mb_type = x264_rd::I_4x4;
+        mb.prev_cbp = 0;
+        mb.neighbour_flags = 0;
+        mb.left_mb_type = x264_rd::I_4x4;
+        mb.top_mb_type = x264_rd::I_4x4;
+    }
+    mb.slice_type = x264_rd::SLICE_TYPE_I;
+    mb.mb_type = input.type == IntraType::I16x16 ? x264_rd::I_16x16 : x264_rd::I_4x4;
+    mb.partition = x264_rd::D_16x16;
+    mb.qp = input.qp;
+    mb.fref[0] = 1;
+    mb.fref[1] = 1;
+    mb.transform_8x8 = false;
+    mb.pps_transform_8x8_mode = false;
+    mb.chroma_format = x264_rd::CHROMA_420;
+    mb.profile_idc = x264_rd::PROFILE_HIGH;
+    mb.cbp_luma = 0;
+    mb.cbp_chroma = 0;
+    mb.cbp = 0;
+    for (int block = 0; block < 48; ++block)
+        set_nnz(mb, block, 0);
+    set_nnz(mb, x264_rd::LUMA_DC, 0);
+    set_nnz(mb, x264_rd::CHROMA_DC + 0, 0);
+    set_nnz(mb, x264_rd::CHROMA_DC + 1, 0);
+    for (auto& plane : mb.luma4)
+        for (auto& block : plane)
+            block.fill(0);
+    for (auto& plane : mb.luma8)
+        for (auto& block : plane)
+            block.fill(0);
+    for (auto& plane : mb.luma16_dc)
+        plane.fill(0);
+    for (auto& plane : mb.chroma_dc)
+        plane.fill(0);
+    mb.intra16x16_pred_mode = input.intra16x16_pred_mode;
+    mb.chroma_pred_mode = input.chroma_pred_mode;
+    mb.intra4x4_pred = input.intra4x4_pred;
+    mb.intra4x4_mode = input.intra4x4_mode;
+    return mb;
+}
+
+void encode_i16_luma(const Plane& source, const Plane& prediction, Plane& reconstruction,
+                     x264_rd::MbState& mb, int qp, P16RdResult& result) {
+    reconstruction = prediction;
+    std::array<Block, 16> blocks = make_blocks_16x16(source, prediction);
+    Block dc{};
+    for (int index = 0; index < 16; ++index) {
+        dc[kBlockIdxXy1d[index]] = blocks[index][0];
+        blocks[index][0] = 0;
+    }
+
+    int decimate_score_value = 0;
+    int block_cbp = 0;
+    bool any_ac = false;
+    for (int group = 0; group < 4; ++group) {
+        for (int local = 0; local < 4; ++local) {
+            const int index = group * 4 + local;
+            if (!quant_block_impl(blocks[index], qp, kCqm4Iy))
+                continue;
+            any_ac = true;
+            block_cbp = 0xf;
+            const Block scanned = scan4(blocks[index]);
+            copy_scanned_block(mb, index, scanned);
+            dequant_block(blocks[index], qp, kCqm4Iy);
+            if (decimate_score_value < 6)
+                decimate_score_value += decimate_score(scanned.data() + 1, 15);
+            set_nnz(mb, index, 1);
+        }
+    }
+    if (decimate_score_value < 6) {
+        clear_luma_nnz(mb);
+        block_cbp = 0;
+        result.luma_decimated = any_ac;
+    } else {
+        mb.cbp_luma |= block_cbp;
+    }
+
+    Block dc_quantized = dct4x4_dc(dc);
+    const QuantTables& tables = quant_tables();
+    const bool nonzero_dc = quant_values(
+        dc_quantized.data(), 16, tables.mf[kCqm4Iy][qp][0] >> 1,
+        tables.bias[kCqm4Iy][qp][0] << 1);
+    set_nnz(mb, x264_rd::LUMA_DC, nonzero_dc ? 1 : 0);
+    Block dc_dequantized{};
+    if (nonzero_dc) {
+        const Block scanned = scan4(dc_quantized);
+        for (int i = 0; i < 16; ++i)
+            mb.luma16_dc[0][i] = scanned[i];
+        dc_dequantized = idct4x4_dc(dc_quantized);
+        dequant_dc(dc_dequantized, qp, kCqm4Iy);
+        if (block_cbp) {
+            for (int index = 0; index < 16; ++index)
+                blocks[index][0] = dc_dequantized[kBlockIdxXy1d[index]];
+        }
+    }
+
+    if (block_cbp) {
+        for (int group = 0; group < 4; ++group) {
+            Blocks4 group_blocks{{blocks[group * 4 + 0], blocks[group * 4 + 1],
+                                  blocks[group * 4 + 2], blocks[group * 4 + 3]}};
+            add8x8_idct(reconstruction, (group & 1) * 8, (group >> 1) * 8, group_blocks);
+        }
+    } else if (nonzero_dc) {
+        for (int group = 0; group < 4; ++group) {
+            for (int local = 0; local < 4; ++local) {
+                const int index = group * 4 + local;
+                const int x = (group & 1) * 8 + (local & 1) * 4;
+                const int y = (group >> 1) * 8 + (local >> 1) * 4;
+                add4x4_idct_dc(reconstruction, x, y, dc_dequantized[kBlockIdxXy1d[index]]);
+            }
+        }
+    }
+}
+
+void encode_i4_luma(const Plane& source, const Plane& prediction, Plane& reconstruction,
+                    x264_rd::MbState& mb, int qp) {
+    reconstruction = prediction;
+    for (int index = 0; index < 16; ++index) {
+        const int x = kBlockIdxX[index] * 4;
+        const int y = kBlockIdxY[index] * 4;
+        Block block = dct4x4(residual_block(source, prediction, x, y));
+        const bool nonzero = quant_block_impl(block, qp, kCqm4Iy);
+        set_nnz(mb, index, nonzero ? 1 : 0);
+        if (!nonzero)
+            continue;
+        mb.cbp_luma |= 1 << (index >> 2);
+        const Block scanned = scan4(block);
+        copy_scanned_block(mb, index, scanned);
+        dequant_block(block, qp, kCqm4Iy);
+        add4x4_idct(reconstruction, x, y, block);
+    }
 }
 
 void finalize_cbp(x264_rd::MbState& mb) {
@@ -987,6 +1218,77 @@ P16RdResult produce_p16_rd(const P16Input& input, EntropyMode mode) {
         initial_cabac = *input.initial_cabac;
     else
         initial_cabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+    result.cabac = x264_rd::macroblock_size_cabac(cabac_mb, initial_cabac);
+
+    x264_rd::MbState selected_mb = result.mb;
+    x264_rd::CabacState selected_cabac = initial_cabac;
+    result.rd = x264_rd::rd_cost_mb_from_ssd(
+        selected_mb, selected_cabac, result.lambda2, result.ssd,
+        mode == EntropyMode::Cabac);
+    return result;
+}
+
+P16RdResult produce_intra_rd(const IntraInput& input, EntropyMode mode) {
+    validate_source(input.source_y, 16, 16, "intra source_y");
+    validate_source(input.source_u, 8, 8, "intra source_u");
+    validate_source(input.source_v, 8, 8, "intra source_v");
+    validate_source(input.prediction_y, 16, 16, "intra prediction_y");
+    validate_source(input.prediction_u, 8, 8, "intra prediction_u");
+    validate_source(input.prediction_v, 8, 8, "intra prediction_v");
+    require(input.qp >= 0 && input.qp <= 51, "intra QP must be in 0..51");
+    require(input.intra16x16_pred_mode >= 0 && input.intra16x16_pred_mode <= 6,
+            "intra16 prediction mode is out of range");
+    require(input.chroma_pred_mode >= 0 && input.chroma_pred_mode <= 6,
+            "intra chroma prediction mode is out of range");
+    if (input.type == IntraType::I4x4) {
+        for (int i = 0; i < 16; ++i) {
+            require(input.intra4x4_pred[i] >= 0 && input.intra4x4_pred[i] <= 8 &&
+                    input.intra4x4_mode[i] >= 0 && input.intra4x4_mode[i] <= 8,
+                    "I4x4 fixed prediction mode is out of range");
+        }
+    }
+
+    P16RdResult result;
+    result.prediction.y = input.prediction_y;
+    result.prediction.u = input.prediction_u;
+    result.prediction.v = input.prediction_v;
+    result.reconstructed_y = input.prediction_y;
+    result.reconstructed_u = input.prediction_u;
+    result.reconstructed_v = input.prediction_v;
+    result.mb = make_intra_mb_state(input);
+    result.chroma_qp = chroma_qp_for_luma_qp(input.qp);
+    result.lambda2 = x264_rd::lambda2_for_qp(input.qp);
+    result.chroma_lambda2_offset = kNoPsyChromaLambda2Offset;
+    result.mode = mode;
+
+    if (input.type == IntraType::I16x16)
+        encode_i16_luma(input.source_y, input.prediction_y, result.reconstructed_y,
+                        result.mb, input.qp, result);
+    else
+        encode_i4_luma(input.source_y, input.prediction_y, result.reconstructed_y,
+                       result.mb, input.qp);
+    encode_chroma(input.source_u, input.source_v, result.reconstructed_u,
+                  result.reconstructed_v, result.mb, result.chroma_qp, result, false);
+    result.cbp_luma = result.mb.cbp_luma;
+    result.cbp_chroma = result.mb.cbp_chroma;
+    finalize_cbp(result.mb);
+
+    result.ssd_luma = ssd_plane(input.source_y, result.reconstructed_y, 16, 16);
+    result.ssd_chroma_u = ssd_plane(input.source_u, result.reconstructed_u, 8, 8);
+    result.ssd_chroma_v = ssd_plane(input.source_v, result.reconstructed_v, 8, 8);
+    const std::int64_t chroma_ssd = result.ssd_chroma_u + result.ssd_chroma_v;
+    result.ssd = result.ssd_luma +
+        ((chroma_ssd * result.chroma_lambda2_offset + 128) >> 8);
+
+    x264_rd::MbState cavlc_mb = result.mb;
+    result.cavlc = x264_rd::macroblock_size_cavlc(cavlc_mb, true);
+
+    x264_rd::CabacState initial_cabac;
+    if (input.initial_cabac)
+        initial_cabac = *input.initial_cabac;
+    else
+        initial_cabac.init_context(x264_rd::SLICE_TYPE_I, input.qp, 0, false);
+    x264_rd::MbState cabac_mb = result.mb;
     result.cabac = x264_rd::macroblock_size_cabac(cabac_mb, initial_cabac);
 
     x264_rd::MbState selected_mb = result.mb;

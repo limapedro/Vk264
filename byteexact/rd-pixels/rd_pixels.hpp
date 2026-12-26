@@ -177,6 +177,39 @@ struct P16RdResult {
     EntropyMode mode = EntropyMode::Cavlc;
 };
 
+// Constrained whole-macroblock intra candidates for the same pinned 8-bit
+// 4:2:0, non-trellis, 4x4-transform profile.  Prediction planes are supplied
+// explicitly so this unit tests encoding/RD without hiding prediction or
+// neighbour-reconstruction policy.  I4x4 mode arrays use fixed mode numbers;
+// I16x16 and chroma modes use raw x264 prediction mode numbers.
+enum class IntraType {
+    I16x16,
+    I4x4,
+};
+
+struct IntraInput {
+    Plane source_y;                 // 16x16, padding must be zero
+    Plane source_u;                 // 8x8, padding must be zero
+    Plane source_v;                 // 8x8, padding must be zero
+    Plane prediction_y;             // 16x16 predicted pixels, padding zero
+    Plane prediction_u;             // 8x8 predicted pixels, padding zero
+    Plane prediction_v;             // 8x8 predicted pixels, padding zero
+    IntraType type = IntraType::I16x16;
+    int intra16x16_pred_mode = 6;   // raw x264 mode (DC_128 for no neighbours)
+    int chroma_pred_mode = 6;
+    std::array<int, 16> intra4x4_pred{};  // fixed predicted modes for I4x4
+    std::array<int, 16> intra4x4_mode{};  // fixed actual modes for I4x4
+    std::optional<x264_rd::MbState> initial_mb;
+    std::optional<x264_rd::CabacState> initial_cabac;
+    int qp = 19;                    // fixed luma QP, 0..51
+};
+
+// Produce one whole I16x16 or I4x4 candidate, including chroma, real
+// reconstruction, measured SSD, both entropy observations, and RD.  The
+// result container is the same P16RdResult layout; no inter reference or MV
+// fields are used for an intra candidate.
+P16RdResult produce_intra_rd(const IntraInput& input, EntropyMode mode);
+
 // Standard 8-bit 4:2:0 luma-QP to chroma-QP mapping (chroma QP offset zero).
 int chroma_qp_for_luma_qp(int qp);
 

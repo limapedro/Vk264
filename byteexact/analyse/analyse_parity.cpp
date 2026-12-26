@@ -57,6 +57,11 @@ enum { O_LAMBDA=0,O_LAMBDA2=1,O_CHOFF=2,O_MBRD=3,O_EARLY=4,O_PCM=5,O_S16=6,O_P16
  O_BP16=326,O_BP8=328,O_PRDTHR=330,O_PRD16=331,O_PRD16x8=332,O_PRD8x16=333,O_PRD8x8=334,O_PSUBRD=335,O_PSUBBC=339,O_PSUBCH=343,
  O_BRDTHR=347,O_BRD=348,O_PRET=355,O_PREP=356,O_PREC=357,O_TRAP=358,O_TRS=359,O_TRC=360,O_BSKIP=361,O_FINT=362,O_FINP=363,O_FINC=364 };
 static const int IN_STRIDE=420, OUT_STRIDE=368;
+static const int IR_IN_STRIDE=12, IR_OUT_STRIDE=8;
+static const int IR_QP=0,IR_SUBPEL=1,IR_FLAGS=2,IR_SATD16=3,IR_SATD4=4;
+static const int IR_SATD8=5,IR_RD16=6,IR_RD4=7,IR_RD8=8,IR_THRESH=9,IR_EARLY=10;
+static const int IR_O_RD16=0,IR_O_RD4=1,IR_O_RD8=2,IR_O_TYPE=3;
+static const int IR_O_COST=4,IR_O_PCM=5,IR_O_THRESH=6,IR_O_MBRD=7;
 
 #define IMIN(a,b) ((a)<(b)?(a):(b))
 
@@ -310,6 +315,31 @@ static void refDecision(const int32_t* in, int32_t* out){
     out[O_FINT]=finT;out[O_FINP]=finP;out[O_FINC]=finC;
 }
 
+// Independent transcription of the I-slice intra_rd decision layer.  RD
+// candidates are supplied exactly as they would be returned by rd_cost_mb;
+// no pixel encoder is hidden in this reference.
+static void refIntraRd(const int32_t* in, int32_t* out){
+    for(int i=0;i<IR_OUT_STRIDE;i++) out[i]=0;
+    int qp=in[IR_QP], subpel=in[IR_SUBPEL], flags=in[IR_FLAGS];
+    int threshold=in[IR_THRESH];
+    if(!in[IR_EARLY]) threshold=COST_MAX;
+    int mbrd=(subpel>=6)+(subpel>=8)+(subpel>=10);
+    int rd16=COST_MAX,rd4=COST_MAX,rd8=COST_MAX;
+    if(in[IR_SATD16]<threshold) rd16=in[IR_RD16];
+    if(in[IR_SATD4]<threshold) rd4=in[IR_RD4];
+    if(in[IR_SATD8]<threshold) rd8=in[IR_RD8];
+    uint64_t pcm64=((uint64_t)3088*(uint64_t)LAMBDA2_TAB[qp]+128)>>8;
+    int pcm=(! (flags&F_AVC) && !(flags&F_PSYRD) && mbrd && pcm64<COST_MAX)
+        ? (int)pcm64 : COST_MAX;
+    int type=I_16x16,cost=rd16;
+    if(rd4<cost){cost=rd4;type=I_4x4;}
+    if(rd8<cost){cost=rd8;type=I_8x8;}
+    if(pcm<cost) type=I_PCM;
+    out[IR_O_RD16]=rd16; out[IR_O_RD4]=rd4; out[IR_O_RD8]=rd8;
+    out[IR_O_TYPE]=type; out[IR_O_COST]=cost; out[IR_O_PCM]=pcm;
+    out[IR_O_THRESH]=threshold; out[IR_O_MBRD]=mbrd;
+}
+
 // ---- fixture generation ----
 
 static void fillPattern(int32_t* in, int pattern, std::mt19937& rng){
@@ -442,6 +472,53 @@ int main(int argc,char**argv){
             cmpWords("decision",(int)c,&bufs[1][c*OUT_STRIDE],e.data(),OUT_STRIDE);
         }
         std::printf("decision cases=%zu\n",cases.size());
+    }
+    // ---- task 2: I-slice intra_rd decision layer ----
+    {
+        std::mt19937 rng(9876);
+        std::vector<std::vector<int32_t>> cases;
+        auto addCase=[&](int qp,int subpel,int flags,int s16,int s4,int s8,
+                         int r16,int r4,int r8,int threshold,int early){
+            std::vector<int32_t> in(IR_IN_STRIDE,0);
+            in[IR_QP]=qp; in[IR_SUBPEL]=subpel; in[IR_FLAGS]=flags;
+            in[IR_SATD16]=s16; in[IR_SATD4]=s4; in[IR_SATD8]=s8;
+            in[IR_RD16]=r16; in[IR_RD4]=r4; in[IR_RD8]=r8;
+            in[IR_THRESH]=threshold; in[IR_EARLY]=early;
+            cases.push_back(in);
+        };
+        for(int qp:{0,22,26,51}) for(int subpel:{0,6,7,8,10,11}) for(int pat=0;pat<9;pat++){
+            int s16=100,s4=100,s8=100,r16=500,r4=400,r8=300;
+            int threshold=COST_MAX,early=pat&1,flags=0;
+            if(pat==1){r16=500;r4=400;r8=600;}                 // I4 wins
+            if(pat==2){r16=300;r4=400;r8=500;}                 // I16 wins
+            if(pat==3){r16=400;r4=400;r8=400;}                 // strict ties keep I16
+            if(pat==4){s16=COST_MAX;r16=1;}                    // gated I16 candidate
+            if(pat==5){s16=400;s4=300;s8=200;r16=1;r4=500;r8=600;threshold=350;early=1;}
+            if(pat==6)flags=F_AVC;                             // PCM disabled
+            if(pat==7)flags=F_PSYRD;                           // PCM disabled
+            if(pat==8){r16=40000;r4=50000;r8=60000;}           // PCM can win at QP22/subme7
+            addCase(qp,subpel,flags,s16,s4,s8,r16,r4,r8,threshold,early);
+        }
+        for(int f=0;f<400;f++){
+            const int values[]={0,1,100,400,COST_MAX-1,COST_MAX};
+            int qp=int(rng()%82),subpel=int(rng()%12);
+            int flags=(rng()%5==0?F_AVC:0)|(rng()%5==0?F_PSYRD:0);
+            addCase(qp,subpel,flags,values[rng()%6],values[rng()%6],values[rng()%6],
+                    values[rng()%6],values[rng()%6],values[rng()%6],values[rng()%6],int(rng()%2));
+        }
+        std::vector<std::vector<uint32_t>> bufs(2);
+        bufs[0].assign(cases.size()*IR_IN_STRIDE,0);
+        bufs[1].assign(cases.size()*IR_OUT_STRIDE,0xdeadbeefu);
+        for(size_t c=0;c<cases.size();c++) for(int i=0;i<IR_IN_STRIDE;i++)
+            bufs[0][c*IR_IN_STRIDE+i]=(uint32_t)cases[c][i];
+        std::vector<uint32_t> push={2,(uint32_t)cases.size(),IR_IN_STRIDE,IR_OUT_STRIDE};
+        gpu.run(argv[1],bufs,push,(uint32_t)cases.size());
+        for(size_t c=0;c<cases.size();c++){
+            std::vector<int32_t> expected(IR_OUT_STRIDE);
+            refIntraRd(cases[c].data(),expected.data());
+            cmpWords("intra_rd",(int)c,&bufs[1][c*IR_OUT_STRIDE],expected.data(),IR_OUT_STRIDE);
+        }
+        std::printf("intra_rd cases=%zu\n",cases.size());
     }
     std::printf("compared words=%ld mismatches=%ld\n",compared,mismatches);
     if(mismatches){ std::printf("FAIL\n"); return 1; }

@@ -154,6 +154,21 @@ const int O_TR_APPLIED=358, O_TR_SATD=359, O_TR_COST=360;
 const int O_BSKIP=361, O_FIN_TYPE=362, O_FIN_PART=363, O_FIN_COST=364;
 const int OUT_STRIDE = 368;
 
+// Task 2 is the I-slice intra_rd decision layer.  Pixel encoding and the
+// rd_cost_mb calls remain inputs, just as they are for the existing P/B RD
+// tasks.  Keeping this as a separate ABI avoids changing task 0/1 fixtures.
+// Input words: qp, subpel, flags, satd16, satd4, satd8, rd16, rd4, rd8,
+//              satd_threshold, early_terminate, reserved.
+// Output words: rd16, rd4, rd8, selected_type, canonical_i_cost, pcm_cost,
+//               effective_threshold, mbrd.
+const int IR_IN_STRIDE = 12;
+const int IR_OUT_STRIDE = 8;
+const int IR_QP=0, IR_SUBPEL=1, IR_FLAGS=2, IR_SATD16=3, IR_SATD4=4;
+const int IR_SATD8=5, IR_RD16=6, IR_RD4=7, IR_RD8=8, IR_THRESH=9;
+const int IR_EARLY=10;
+const int IR_O_RD16=0, IR_O_RD4=1, IR_O_RD8=2, IR_O_TYPE=3;
+const int IR_O_COST=4, IR_O_PCM=5, IR_O_THRESH=6, IR_O_MBRD=7;
+
 int I(int base, int off) { return int(buf0[base + off]); }
 void O(int base, int off, int v) { buf1[base + off] = uint(v); }
 
@@ -682,8 +697,49 @@ void runDecisionCase(int c) {
     // those hold luma stage values; chroma-added finals are recomputed by driver from O_SCH. fin* above uses them.)
 }
 
+// intra_rd (encoder/analyse.c:1023) for an I-slice candidate set.  The
+// supplied RD words are the results of rd_cost_mb after analyse_update_cache;
+// this task owns only the canonical gating and final COPY2_IF_LT selection.
+void runIntraRdCase(int c) {
+    int ib = c * int(pc.inStride);
+    int ob = c * int(pc.outStride);
+    for (int i = 0; i < IR_OUT_STRIDE; i++) buf1[ob + i] = 0u;
+
+    int qp = I(ib, IR_QP);
+    int subpel = I(ib, IR_SUBPEL);
+    int flags = I(ib, IR_FLAGS);
+    int satd16 = I(ib, IR_SATD16);
+    int satd4 = I(ib, IR_SATD4);
+    int satd8 = I(ib, IR_SATD8);
+    int threshold = I(ib, IR_THRESH);
+    if (I(ib, IR_EARLY) == 0) threshold = COST_MAX;
+
+    // mb_analyse_init: for an I slice subme == i_subpel_refine.
+    int mbrd = int(subpel >= 6) + int(subpel >= 8) + int(subpel >= 10);
+    int rd16 = COST_MAX, rd4 = COST_MAX, rd8 = COST_MAX;
+    if (satd16 < threshold) rd16 = I(ib, IR_RD16);
+    if (satd4 < threshold) rd4 = I(ib, IR_RD4);
+    if (satd8 < threshold) rd8 = I(ib, IR_RD8);
+
+    int lambda2 = LAMBDA2_TAB[clamp(qp, 0, 81)];
+    int pcm = pcmCost(lambda2, mbrd, flags);
+    int type = I_16x16;
+    int cost = rd16;
+    if (rd4 < cost) { cost = rd4; type = I_4x4; }
+    if (rd8 < cost) { cost = rd8; type = I_8x8; }
+    // The C code changes only h->mb.i_type for PCM; it does not assign
+    // i_cost.  Preserve that observation in IR_O_COST.
+    if (pcm < cost) type = I_PCM;
+
+    O(ob, IR_O_RD16, rd16); O(ob, IR_O_RD4, rd4); O(ob, IR_O_RD8, rd8);
+    O(ob, IR_O_TYPE, type); O(ob, IR_O_COST, cost); O(ob, IR_O_PCM, pcm);
+    O(ob, IR_O_THRESH, threshold); O(ob, IR_O_MBRD, mbrd);
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.nCases) return;
-    if (pc.task == 0) runCostCase(int(idx)); else runDecisionCase(int(idx));
+    if (pc.task == 0) runCostCase(int(idx));
+    else if (pc.task == 1) runDecisionCase(int(idx));
+    else runIntraRdCase(int(idx));
 }

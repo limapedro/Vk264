@@ -1,6 +1,7 @@
 #include "rd_pixels.hpp"
 #include "rd_pixels_internal.hpp"
 #include "c_oracle.h"
+#include "intra_mb0_fixture.inc"
 
 #include <algorithm>
 #include <array>
@@ -74,6 +75,27 @@ std::uint32_t hash_coefficients(const x264_rd::MbState& mb) {
     for (int channel = 0; channel < 2; ++channel)
         for (int i = 0; i < 8; ++i)
             hash = (hash ^ static_cast<std::uint32_t>(mb.chroma_dc[channel][i])) * 16777619u;
+    return hash;
+}
+
+// Compare only coefficients that x264 entropy coding can observe.  The C
+// transform scratch buffers retain stale values in zero-NNZ blocks; those
+// bytes are not part of the encoded macroblock and must not affect this hash.
+std::uint32_t hash_semantic_coefficients(const x264_rd::MbState& mb) {
+    std::uint32_t hash = 2166136261u;
+    for (int block = 0; block < 48; ++block) {
+        if (mb.nnz[x264_rd::cache_index(x264_rd::scan8(block))] == 0)
+            continue;
+        for (int i = 0; i < 16; ++i)
+            hash = (hash ^ static_cast<std::uint32_t>(mb.luma4[0][block][i])) * 16777619u;
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+        if (mb.nnz[x264_rd::cache_index(x264_rd::scan8(x264_rd::CHROMA_DC + channel))] == 0)
+            continue;
+        const int coefficient_count = 8 >> mb.chroma_v_shift();
+        for (int i = 0; i < coefficient_count; ++i)
+            hash = (hash ^ static_cast<std::uint32_t>(mb.chroma_dc[channel][i])) * 16777619u;
+    }
     return hash;
 }
 
@@ -520,6 +542,92 @@ void test_references_and_profile() {
                   "chroma QP mapping table", id + qp);
 }
 
+template <std::size_t N>
+rd_pixels::Plane plane_from_array(const std::uint8_t (&data)[N], int width, int height) {
+    rd_pixels::Plane plane(width, height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            plane.at(x, y) = data[y * width + x];
+    return plane;
+}
+
+rd_pixels::IntraInput make_mb0_intra_input(rd_pixels::IntraType type) {
+    rd_pixels::IntraInput input;
+    input.source_y = plane_from_array(kMb0SourceY, 16, 16);
+    input.source_u = plane_from_array(kMb0SourceU, 8, 8);
+    input.source_v = plane_from_array(kMb0SourceV, 8, 8);
+    input.prediction_y = rd_pixels::Plane(16, 16, 0, 128);
+    input.prediction_u = rd_pixels::Plane(8, 8, 0, 128);
+    input.prediction_v = rd_pixels::Plane(8, 8, 0, 128);
+    input.type = type;
+    input.qp = 19;
+    input.intra16x16_pred_mode = 6;
+    input.chroma_pred_mode = 6;
+    if (type == rd_pixels::IntraType::I4x4) {
+        const int bx[16] = {0,1,0,1,2,3,2,3,0,1,0,1,2,3,2,3};
+        const int by[16] = {0,0,1,1,0,0,1,1,2,2,3,3,2,2,3,3};
+        for (int block = 0; block < 16; ++block) {
+            input.intra4x4_pred[block] = kMb0I4Predicted[block];
+            input.intra4x4_mode[block] = kMb0I4Actual[block];
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x)
+                    input.prediction_y.at(bx[block] * 4 + x, by[block] * 4 + y) =
+                        static_cast<std::uint8_t>(kMb0I4Prediction[block][y * 4 + x]);
+        }
+    }
+    return input;
+}
+
+void test_intra_mb0_oracle() {
+    const int id = 5200;
+    for (auto mode : {rd_pixels::EntropyMode::Cavlc, rd_pixels::EntropyMode::Cabac}) {
+        const auto i16 = rd_pixels::produce_intra_rd(
+            make_mb0_intra_input(rd_pixels::IntraType::I16x16), mode);
+        expect_eq(i16.ssd_luma, 198, "MB0 I16 luma SSD", id);
+        expect_eq(i16.ssd_chroma_u, 55, "MB0 I16 U SSD", id + 1);
+        expect_eq(i16.ssd_chroma_v, 55, "MB0 I16 V SSD", id + 2);
+        expect_eq(i16.ssd, 308, "MB0 I16 total SSD", id + 3);
+        expect_eq(i16.cbp_luma, 15, "MB0 I16 CBP luma", id + 4);
+        expect_eq(i16.cbp_chroma, 2, "MB0 I16 CBP chroma", id + 5);
+        expect_eq(hash_semantic_coefficients(i16.mb), kMb0I16CoefficientHash,
+                  "MB0 I16 semantic coefficient hash", id + 6);
+        if (mode == rd_pixels::EntropyMode::Cavlc) {
+            expect_eq(i16.cavlc.bits, 854, "MB0 I16 CAVLC bits", id + 7);
+            expect_eq(i16.rd.bit_cost, 3873, "MB0 I16 CAVLC bit cost", id + 8);
+            expect_eq(i16.rd.cost, 4181, "MB0 I16 CAVLC RD", id + 9);
+        } else {
+            expect_eq(i16.cabac.f8_bits_encoded, 170910, "MB0 I16 CABAC f8", id + 10);
+            expect_eq(i16.rd.bit_cost, 3028, "MB0 I16 CABAC bit cost", id + 11);
+            expect_eq(i16.rd.cost, 3336, "MB0 I16 CABAC RD", id + 12);
+        }
+
+        const auto input = make_mb0_intra_input(rd_pixels::IntraType::I4x4);
+        const auto i4 = rd_pixels::produce_intra_rd(input, mode);
+        expect_eq(i4.ssd_luma, 268, "MB0 I4 luma SSD", id + 20);
+        expect_eq(i4.ssd_chroma_u, 55, "MB0 I4 U SSD", id + 21);
+        expect_eq(i4.ssd_chroma_v, 55, "MB0 I4 V SSD", id + 22);
+        expect_eq(i4.ssd, 378, "MB0 I4 total SSD", id + 23);
+        expect_eq(i4.cbp_luma, 15, "MB0 I4 CBP luma", id + 24);
+        expect_eq(i4.cbp_chroma, 2, "MB0 I4 CBP chroma", id + 25);
+        expect_eq(hash_semantic_coefficients(i4.mb), kMb0I4CoefficientHash,
+                  "MB0 I4 semantic coefficient hash", id + 26);
+        if (mode == rd_pixels::EntropyMode::Cavlc) {
+            expect_eq(i4.cavlc.bits, 759, "MB0 I4 CAVLC bits", id + 27);
+            expect_eq(i4.rd.bit_cost, 3442, "MB0 I4 CAVLC bit cost", id + 28);
+            expect_eq(i4.rd.cost, 3820, "MB0 I4 CAVLC RD", id + 29);
+        } else {
+            expect_eq(i4.cabac.f8_bits_encoded, 137007, "MB0 I4 CABAC f8", id + 30);
+            expect_eq(i4.rd.bit_cost, 2427, "MB0 I4 CABAC bit cost", id + 31);
+            expect_eq(i4.rd.cost, 2805, "MB0 I4 CABAC RD", id + 32);
+        }
+        expect(i4.rd.cost < i16.rd.cost, "MB0 RD selects I4 over I16", id + 33);
+        const auto repeat = rd_pixels::produce_intra_rd(input, mode);
+        expect_eq(hash_semantic_coefficients(repeat.mb), hash_semantic_coefficients(i4.mb),
+                  "MB0 I4 deterministic coefficients", id + 34);
+        expect_eq(repeat.rd.cost, i4.rd.cost, "MB0 I4 deterministic RD", id + 35);
+    }
+}
+
 void test_skip_probe() {
     const int id = 5100;
     rd_pixels::P16Input zero;
@@ -583,6 +691,7 @@ int main() {
         test_initial_mb_and_cabac_state();
         test_references_and_profile();
         test_skip_probe();
+        test_intra_mb0_oracle();
         // Invalid-input checks are kept separate so a fixture error cannot be
         // mistaken for a successful boundary test.
         rd_pixels::P16Input input = make_fixture();
