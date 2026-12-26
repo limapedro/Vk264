@@ -30,6 +30,16 @@ struct ParitySeiOptions {
     std::string_view analyse;
     std::string_view me;
     std::uint32_t trellis = 0;
+    // Strict-profile overrides. Defaults preserve the existing constrained
+    // ultrafast/superfast/veryfast/faster option strings byte-for-byte.
+    bool psy = true;
+    std::string_view psyRd; // empty selects pureUltrafast's legacy default
+    std::uint32_t mixedRef = 0;
+    std::uint32_t meRange = 16;
+    bool chromaMe = true;
+    bool fastPskip = true;
+    bool decimate = true;
+    std::uint32_t weightp = 0;
 };
 
 inline std::string paritySeiHex(std::uint32_t value) {
@@ -46,18 +56,25 @@ inline std::string parityOptionString(const ParitySeiOptions& p) {
     const std::string analyse = !p.analyse.empty() ? std::string(p.analyse) :
         (p.veryfast ? "0x1:0x111" : (p.superfast ? "0x1:0x1" : "0:0"));
     const std::string me = !p.me.empty() ? std::string(p.me) : (p.veryfast ? "hex" : "dia");
+    const std::string psyRd = !p.psyRd.empty() ? std::string(p.psyRd) :
+        (p.pureUltrafast ? "1.00:0.00" : "0.00:0.00");
     std::ostringstream out;
     out << "cabac=" << (p.cabac ? 1 : 0)
         << " ref=" << p.references
         << " deblock=" << (p.deblock ? 1 : 0) << ":0:0"
         << " analyse=" << analyse
         << " me=" << me << " subme=" << p.subme
-        << " psy=1 psy_rd=" << (p.pureUltrafast ? "1.00:0.00" : "0.00:0.00")
-        << " mixed_ref=0 me_range=16 chroma_me=1"
-        << " trellis=" << p.trellis << " 8x8dct=0 cqm=0 deadzone=21,11 fast_pskip=1"
+        << " psy=" << (p.psy ? 1 : 0);
+    if (p.psy)
+        out << " psy_rd=" << psyRd;
+    out << " mixed_ref=" << p.mixedRef << " me_range=" << p.meRange
+        << " chroma_me=" << (p.chromaMe ? 1 : 0)
+        << " trellis=" << p.trellis << " 8x8dct=0 cqm=0 deadzone=21,11 fast_pskip="
+        << (p.fastPskip ? 1 : 0)
         << " chroma_qp_offset=0 threads=1 lookahead_threads=1 sliced_threads=0"
-        << " nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0"
-        << " bframes=0 weightp=0"
+        << " nr=0 decimate=" << (p.decimate ? 1 : 0)
+        << " interlaced=0 bluray_compat=0 constrained_intra=0"
+        << " bframes=0 weightp=" << p.weightp
         << " keyint=" << p.gop << " keyint_min=" << keyintMin
         << " scenecut=0 intra_refresh=0 rc=cqp mbtree=0 qp=" << p.initialQp
         << " ip_ratio=1.40 aq=0";

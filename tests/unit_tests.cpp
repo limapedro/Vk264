@@ -222,6 +222,27 @@ void testParitySei() {
           "faster P16 HEX/subme option string");
     check(fasterOptions.find("trellis=0") != std::string::npos, "faster constrained trellis option string");
 
+    ParitySeiOptions fastProfile;
+    fastProfile.references = 2;
+    fastProfile.subme = 6;
+    fastProfile.analyse = "0x1:0x1";
+    fastProfile.me = "hex";
+    fastProfile.psy = false;
+    fastProfile.chromaMe = false;
+    fastProfile.fastPskip = false;
+    const std::string fastOptions = parityOptionString(fastProfile);
+    check(fastOptions.find("psy=0 mixed_ref=0 me_range=16 chroma_me=0") != std::string::npos,
+          "strict subme6 psy/chroma/reference option string");
+    check(fastOptions.find("psy_rd") == std::string::npos,
+          "no-psy omits psy-rd option string");
+    check(fastOptions.find("fast_pskip=0") != std::string::npos,
+          "strict subme6 fast-pskip option string");
+    check(fastOptions.find("decimate=1") != std::string::npos,
+          "strict subme6 decimation default remains explicit");
+    fastProfile.decimate = false;
+    check(parityOptionString(fastProfile).find("decimate=0") != std::string::npos,
+          "strict subme6 no-decimation option string");
+
     const auto sei = makeParitySeiNal(ParitySeiOptions{});
     check(sei.size() > 16 && static_cast<unsigned char>(sei[3]) == 6, "SEI NAL header");
     const unsigned char inputBytes[] = {
