@@ -96,6 +96,13 @@ foreach(unit IN ITEMS dct quant macroblock tables predict deblock cabac mvpred m
         DEPENDS extract_reference.py "../${folder}/${unit}.c" ${extra_reference_deps} VERBATIM)
     list(APPEND references "${reference}")
 endforeach()
+set(bipred_reference "${CMAKE_CURRENT_BINARY_DIR}/upstream_bipred.inc")
+add_custom_command(OUTPUT "${bipred_reference}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/extract_reference.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../common/macroblock.c" "${bipred_reference}"
+    DEPENDS extract_reference.py ../common/macroblock.c VERBATIM)
+list(APPEND references "${bipred_reference}")
+
 set(residual_reference "${CMAKE_CURRENT_BINARY_DIR}/upstream_cabac_residual.inc")
 add_custom_command(OUTPUT "${residual_reference}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/extract_reference.py"
@@ -185,6 +192,19 @@ add_custom_command(OUTPUT "${rate_control}"
             "${CMAKE_CURRENT_SOURCE_DIR}/rate_control.comp" -o "${rate_control}"
     DEPENDS rate_control.comp VERBATIM)
 list(APPEND shaders "${rate_control}")
+set(b_direct_test_shader "${CMAKE_CURRENT_BINARY_DIR}/b_direct_test.spv")
+add_custom_command(OUTPUT "${b_direct_test_shader}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/../../shaders"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../byteexact/b-direct/b_direct_test.comp"
+            -o "${b_direct_test_shader}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../byteexact/b-direct/b_direct_test.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/direct_math.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/history.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../shaders/reference_metadata.glsl"
+            VERBATIM)
+list(APPEND shaders "${b_direct_test_shader}")
+
 add_custom_target(dct_inputs DEPENDS ${shaders} ${references})
 
 add_library(x264_vulkan_backend STATIC dct_parity.cpp)
@@ -206,6 +226,8 @@ foreach(stage IN LISTS stages)
     add_test(NAME x264_${stage}_parity
              COMMAND dct_parity ${stage} "${CMAKE_CURRENT_BINARY_DIR}/${stage}.spv")
 endforeach()
+add_test(NAME x264_b_direct_upstream_parity
+         COMMAND dct_parity b_direct "${b_direct_test_shader}")
 add_test(NAME x264_reference_frame_parity
          COMMAND dct_parity reference_frame "${reference_frame}")
 add_test(NAME x264_deblock_frame_tiled_parity

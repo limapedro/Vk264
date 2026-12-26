@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "encoder_backend.hpp"
+#include "../../byteexact/harness/parity_harness.hpp"
+#include "../../src/reference_lists.hpp"
 
 #include <vulkan/vulkan.hpp>
 #include <algorithm>
@@ -91,13 +93,32 @@ struct x264_cabac_t {
     std::uint8_t padding[12];
 };
 constexpr int SLICE_TYPE_P = 0, SLICE_TYPE_B = 1, SLICE_TYPE_I = 2;
+
+// Minimal frame view used by the extracted direct-B mvpred routines.  The
+// production encoder has the full x264_frame_t; this fixture keeps only the
+// fields those routines read so the upstream C can be compiled unchanged.
+struct x264_frame_t {
+    int i_poc = 0;
+    int i_delta_poc[2] = {};
+    std::int8_t* mb_type = nullptr;
+    std::uint8_t* mb_partition = nullptr;
+    std::int16_t (*mv[2])[2] = {};
+    std::uint8_t* field = nullptr;
+    std::int8_t* ref[2] = {};
+    int i_ref[2] = {};
+    int ref_poc[2][16] = {};
+};
+
 struct x264_t {
     int i_frame;
     bool chroma444;
     int chromaVShift;
     int interlaced;
     x264_cabac_t cabac;
-    struct { int i_type; } sh;
+    struct { int i_type; int b_mbaff; int b_direct_spatial_mv_pred; } sh;
+    x264_frame_t* fdec = nullptr;
+    x264_frame_t* fref[2][19] = {};
+    int i_ref[2] = {};
     struct {
         int (*coeff_last[14])(dctcoef*);
     } quantf;
@@ -118,27 +139,43 @@ struct x264_t {
     struct {
         bool b_annexb;
         int i_avcintra_class;
+        int i_threads = 1;
+        int b_interlaced = 0;
         struct {
             int i_me_range;
+            int i_direct_mv_pred = 1;
+            int b_weighted_bipred = 1;
         } analyse;
     } param;
     struct {
         std::uint8_t* (*nal_escape)(std::uint8_t*, std::uint8_t*, std::uint8_t*);
     } bsf;
     struct {
+        // Direct-B fixture state (the full encoder keeps these in its MB
+        // state as well).  Keep the names used by upstream mvpred.c.
+        int i_mb_x = 0, i_mb_y = 0, i_mb_xy = 0, i_mb_stride = 1;
+        int i_b8_stride = 2, i_b4_stride = 4, i_b8_xy = 0, i_b4_xy = 0;
+        int i_partition = 16;
+        std::int16_t dist_scale_factor_buf[2][2][32][4] = {};
+        std::int16_t (*dist_scale_factor)[4] = nullptr;
+        std::int8_t bipred_weight_buf[2][2][32][4] = {};
+        std::int8_t map_col_to_list0[18] = {};
         std::int16_t mv_limit_fpel[2][2];
         std::int16_t mv_min_spel[2], mv_max_spel[2];
-        int i_subpel_refine, i_me_method, i_mb_y, i_qp;
+        int i_subpel_refine, i_me_method, i_qp;
         bool b_chroma_me;
         int i_intra16x16_pred_mode, i_chroma_pred_mode, i_cbp_luma, i_cbp_chroma;
         int i_neighbour, i_mb_left_xy[2], i_mb_top_xy;
-        int i_type, i_last_qp, i_last_dqp, i_mb_xy, i_mb_prev_xy, b_transform_8x8;
+        int i_type, i_last_qp, i_last_dqp, i_mb_prev_xy, b_transform_8x8;
         const std::uint8_t* type;
         const std::int16_t* cbp;
         const std::uint8_t* chroma_pred_mode;
         struct {
             std::int16_t mv[2][X264_SCAN8_LUMA_SIZE][2];
             std::int8_t ref[2][X264_SCAN8_LUMA_SIZE];
+            std::int16_t direct_mv[2][4][2] = {};
+            std::int8_t direct_ref[2][4] = {};
+            int direct_partition = 16;
             int i_cbp_left, i_cbp_top, i_neighbour_transform_size, i_neighbour_skip;
         } cache;
         struct {
@@ -285,7 +322,72 @@ std::uint16_t load16(const void* address) {
 #define CHROMA_FORMAT 0
 #define MB_INTERLACED (h->interlaced)
 #include "upstream_me.inc"
+
+// The extracted direct-B routines use the same scan8 and cache helpers as
+// x264.  Keep the existing RD stubs untouched for upstream_me.inc, and redirect
+// only this include to scalar fixture implementations with identical layout.
+constexpr int D_8x8 = 13, D_16x8 = 14, D_8x16 = 15, D_16x16 = 16;
+constexpr int X264_DIRECT_PRED_NONE = 0;
+#define IS_INTRA(type) ((type) == I_4x4 || (type) == I_8x8 || (type) == I_16x16 || (type) == I_PCM)
+#define X264_MIN3(a,b,c) std::min({(a), (b), (c)})
+#define SLICE_MBAFF (h->sh.b_mbaff)
+#define PARAM_INTERLACED (h->param.b_interlaced)
+#define map_col_to_list0(col) (h->mb.map_col_to_list0[(col)+2])
+static const std::uint8_t b_direct_scan8[51] =
+{
+    4+ 1*8, 5+ 1*8, 4+ 2*8, 5+ 2*8,
+    6+ 1*8, 7+ 1*8, 6+ 2*8, 7+ 2*8,
+    4+ 3*8, 5+ 3*8, 4+ 4*8, 5+ 4*8,
+    6+ 3*8, 7+ 3*8, 6+ 4*8, 7+ 4*8,
+    4+ 6*8, 5+ 6*8, 4+ 7*8, 5+ 7*8,
+    6+ 6*8, 7+ 6*8, 6+ 7*8, 7+ 7*8,
+    4+ 8*8, 5+ 8*8, 4+ 9*8, 5+ 9*8,
+    6+ 8*8, 7+ 8*8, 6+ 9*8, 7+ 9*8,
+    4+11*8, 5+11*8, 4+12*8, 5+12*8,
+    6+11*8, 7+11*8, 6+12*8, 7+12*8,
+    4+13*8, 5+13*8, 4+14*8, 5+14*8,
+    6+13*8, 7+13*8, 6+14*8, 7+14*8,
+    0+ 0*8, 0+ 5*8, 0+10*8
+};
+#define x264_scan8 b_direct_scan8
+
+void b_direct_cache_ref(x264_t* h, int x, int y, int width, int height, int list, int ref) {
+    for (int row = 0; row < height; ++row)
+        for (int col = 0; col < width; ++col)
+            h->mb.cache.ref[list][X264_SCAN8_0 + x + 8*y + col + 8*row] =
+                static_cast<std::int8_t>(ref);
+}
+void b_direct_cache_mv(x264_t* h, int x, int y, int width, int height, int list, std::uint32_t packed) {
+    std::int16_t pair[2];
+    std::memcpy(pair, &packed, sizeof(pair));
+    for (int row = 0; row < height; ++row)
+        for (int col = 0; col < width; ++col) {
+            auto* dst = h->mb.cache.mv[list][X264_SCAN8_0 + x + 8*y + col + 8*row];
+            dst[0] = pair[0];
+            dst[1] = pair[1];
+        }
+}
+void b_direct_cache_mv_ptr(x264_t* h, int x, int y, int width, int height, int list, const std::int16_t* mv) {
+    for (int row = 0; row < height; ++row)
+        for (int col = 0; col < width; ++col) {
+            auto* dst = h->mb.cache.mv[list][X264_SCAN8_0 + x + 8*y + col + 8*row];
+            dst[0] = mv[0];
+            dst[1] = mv[1];
+        }
+}
+#define x264_macroblock_cache_ref b_direct_cache_ref
+#define x264_macroblock_cache_mv b_direct_cache_mv
+#define x264_macroblock_cache_mv_ptr b_direct_cache_mv_ptr
 #include "upstream_mvpred.inc"
+#undef x264_macroblock_cache_mv_ptr
+#undef x264_macroblock_cache_mv
+#undef x264_macroblock_cache_ref
+#undef x264_scan8
+#undef map_col_to_list0
+#undef PARAM_INTERLACED
+#undef SLICE_MBAFF
+#undef X264_MIN3
+#undef IS_INTRA
 #undef MB_INTERLACED
 #undef CHROMA_FORMAT
 #undef CHROMA_H_SHIFT
@@ -307,6 +409,10 @@ std::uint16_t load16(const void* address) {
 #undef x264_weight_none
 #undef x264_template
 #undef ALWAYS_INLINE
+
+#define SLICE_MBAFF (h->sh.b_mbaff)
+#include "upstream_bipred.inc"
+#undef SLICE_MBAFF
 
 struct bs_t {
     std::uint8_t *p_start, *p, *p_end;
@@ -2252,6 +2358,424 @@ void verifyMvPrediction(const char* shader) {
             throw std::runtime_error("Motion prediction differs from x264 in fixture " + std::to_string(i));
     }
     std::cout << cases.size() << " motion predictor cases matched x264 16x16, P-skip and delta contexts.\n";
+}
+
+namespace bDirectUpstream {
+constexpr std::uint32_t W = 3, H = 2, MB = W * H, REFS = 2, SLOTS = REFS + 2;
+constexpr std::uint32_t VECTOR_ENTRIES = MB * (10 + REFS);
+constexpr std::uint32_t HISTORY_WORDS = SLOTS * MB * 36;
+constexpr std::uint32_t TOTAL_WORDS = 4 * VECTOR_ENTRIES + HISTORY_WORDS + MB * 36;
+
+struct Mv { int x = 0, y = 0; };
+bool operator==(Mv a, Mv b) { return a.x == b.x && a.y == b.y; }
+struct MbData {
+    int type = 4, partition = 16;
+    std::array<std::array<int, 4>, 2> refs{};
+    std::array<std::array<Mv, 16>, 2> mvs{};
+};
+
+MbData constantMb(int type, int partition, int ref0, Mv mv0, int ref1, Mv mv1) {
+    MbData data;
+    data.type = type;
+    data.partition = partition;
+    for (int list = 0; list < 2; ++list) {
+        data.refs[list].fill(list == 0 ? ref0 : ref1);
+        data.mvs[list].fill(list == 0 ? mv0 : mv1);
+    }
+    return data;
+}
+
+std::uint32_t packMv(Mv mv) {
+    return (static_cast<std::uint32_t>(mv.x) & 65535u) |
+           ((static_cast<std::uint32_t>(mv.y) & 65535u) << 16u);
+}
+Mv unpackMv(std::uint32_t value) {
+    const int x = static_cast<int>(value & 65535u);
+    const int y = static_cast<int>((value >> 16u) & 65535u);
+    return {x >= 32768 ? x - 65536 : x, y >= 32768 ? y - 65536 : y};
+}
+std::uint32_t historyBase(std::uint32_t slot, std::uint32_t mb) {
+    return 4u * VECTOR_ENTRIES + (slot * MB + mb) * 36u;
+}
+std::uint32_t directBase(std::uint32_t mb) {
+    return 4u * VECTOR_ENTRIES + HISTORY_WORDS + mb * 36u;
+}
+void setWord(std::vector<std::uint32_t>& words, std::uint32_t index, std::uint32_t value) {
+    words.at(index) = value;
+}
+std::uint32_t getWord(const std::vector<std::uint32_t>& words, std::uint32_t index) {
+    return words.at(index);
+}
+void setMb(std::vector<std::uint32_t>& words, std::uint32_t slot, std::uint32_t mb,
+           const MbData& data) {
+    const std::uint32_t base = historyBase(slot, mb);
+    setWord(words, base, static_cast<std::uint32_t>(data.type) |
+           (static_cast<std::uint32_t>(data.partition) << 8u));
+    for (int list = 0; list < 2; ++list) {
+        std::uint32_t refWord = 0;
+        for (int quadrant = 0; quadrant < 4; ++quadrant)
+            refWord |= (static_cast<std::uint32_t>(data.refs[list][quadrant]) & 255u) << (8u * quadrant);
+        setWord(words, base + 1u + list, refWord);
+        for (int block = 0; block < 16; ++block)
+            setWord(words, base + 3u + list * 16u + block, packMv(data.mvs[list][block]));
+    }
+    setWord(words, base + 35u, 0u);
+}
+
+struct Fixture {
+    std::array<MbData, MB> col{}, current{};
+    std::uint32_t target = 4;
+    bool spatial = false;
+    std::array<int, 18> mapCol{};
+    std::array<int, 16> scale{};
+    int threads = 1;
+    int maxMvY = 32767;
+    Fixture() {
+        mapCol.fill(-2);
+        mapCol[0] = -2;
+        mapCol[1] = -1;
+        scale.fill(256);
+    }
+};
+
+Fixture makeFixture(bool spatial) {
+    Fixture fixture;
+    for (std::uint32_t mb = 0; mb < MB; ++mb) {
+        fixture.current[mb] = constantMb(8, 16, 0, {0, 0}, 1, {0, 0});
+        fixture.col[mb] = constantMb(4, 16, 1, {0, 0}, 1, {0, 0});
+    }
+    fixture.spatial = spatial;
+    fixture.mapCol[2] = 0; // collocated L0 ref 0 maps to current L0 ref 0
+    fixture.scale[0] = 128;
+    return fixture;
+}
+
+void setNeighbours(Fixture& fixture, bool zeroFlag) {
+    const Mv left0 = zeroFlag ? Mv{8, 8} : Mv{4, 8};
+    const Mv top0 = zeroFlag ? Mv{8, 8} : Mv{10, 12};
+    const Mv tr0 = zeroFlag ? Mv{8, 8} : Mv{20, 24};
+    const Mv left1 = zeroFlag ? Mv{12, 12} : Mv{1, 2};
+    const Mv top1 = zeroFlag ? Mv{12, 12} : Mv{3, 4};
+    const Mv tr1 = zeroFlag ? Mv{12, 12} : Mv{5, 6};
+    fixture.current[3] = constantMb(8, 16, 0, left0, 1, left1);
+    fixture.current[1] = constantMb(8, 16, 0, top0, 1, top1);
+    fixture.current[2] = constantMb(8, 16, 0, tr0, 1, tr1);
+    fixture.current[0] = constantMb(8, 16, 0, {100, 100}, 1, {7, 8});
+}
+
+struct PackedFixture {
+    std::vector<std::uint32_t> motion = std::vector<std::uint32_t>(TOTAL_WORDS, 0);
+    std::vector<std::uint32_t> aux = std::vector<std::uint32_t>(
+        16 + MB + x264_reference::x264ReferenceMetadataWords, 0);
+};
+PackedFixture packFixture(const Fixture& fixture) {
+    PackedFixture packed;
+    for (std::uint32_t mb = 0; mb < MB; ++mb) {
+        setMb(packed.motion, 1, mb, fixture.col[mb]);
+        setMb(packed.motion, 2, mb, fixture.current[mb]);
+    }
+    packed.aux[0] = 1;
+    packed.aux[5] = 1; // collocated history slot
+    packed.aux[7] = 2; // current history slot
+    packed.aux[8] = 1;
+    packed.aux[10] = fixture.spatial ? 1u : 0u;
+    x264_reference::PictureReferenceInfo info;
+    info.list[0].count = 1;
+    info.list[0].entries[0].slot = 0;
+    info.list[0].entries[0].poc = 0;
+    info.list[1].count = 1;
+    info.list[1].entries[0].slot = 1;
+    info.list[1].entries[0].poc = 8;
+    for (int i = 0; i < 18; ++i) info.colToList0[i] = fixture.mapCol[i];
+    for (int i = 0; i < 16; ++i) info.temporalScale[i] = fixture.scale[i];
+    const auto metadata = x264_reference::packPictureReferenceInfo(info);
+    std::copy(metadata.begin(), metadata.end(), packed.aux.begin() + 16 + MB);
+    return packed;
+}
+
+struct CResult {
+    bool available = false;
+    int partition = 16;
+    std::array<std::array<int, 16>, 2> refs{};
+    std::array<std::array<Mv, 16>, 2> mvs{};
+};
+
+CResult runUpstream(const Fixture& fixture) {
+    std::int8_t mbType[MB] = {};
+    std::uint8_t mbPartition[MB] = {}, field[MB] = {};
+    std::int8_t refStorage[2][4 * MB] = {};
+    std::int16_t mvStorage[2][16 * MB][2] = {};
+    x264_frame_t colFrame;
+    colFrame.mb_type = mbType;
+    colFrame.mb_partition = mbPartition;
+    colFrame.field = field;
+    colFrame.ref[0] = refStorage[0];
+    colFrame.ref[1] = refStorage[1];
+    colFrame.mv[0] = mvStorage[0];
+    colFrame.mv[1] = mvStorage[1];
+    for (std::uint32_t mb = 0; mb < MB; ++mb) {
+        const auto& data = fixture.col[mb];
+        mbType[mb] = static_cast<std::int8_t>(data.type);
+        mbPartition[mb] = static_cast<std::uint8_t>(data.partition);
+        const int x = static_cast<int>(mb % W), y = static_cast<int>(mb / W);
+        const int base4 = 16 * static_cast<int>(W) * y + 4 * x;
+        const int base8 = 4 * static_cast<int>(W) * y + 2 * x;
+        for (int list = 0; list < 2; ++list) {
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col) {
+                    const Mv mv = data.mvs[list][4 * row + col];
+                    mvStorage[list][base4 + row * 4 * static_cast<int>(W) + col][0] =
+                        static_cast<std::int16_t>(mv.x);
+                    mvStorage[list][base4 + row * 4 * static_cast<int>(W) + col][1] =
+                        static_cast<std::int16_t>(mv.y);
+                }
+            for (int quadrant = 0; quadrant < 4; ++quadrant)
+                refStorage[list][base8 + (quadrant >> 1) * 2 * static_cast<int>(W) + (quadrant & 1)] =
+                    static_cast<std::int8_t>(data.refs[list][quadrant]);
+        }
+    }
+    x264_frame_t currentFrame;
+    x264_t h{};
+    h.interlaced = 0;
+    h.sh.b_mbaff = 0;
+    h.sh.b_direct_spatial_mv_pred = fixture.spatial;
+    h.param.b_interlaced = 0;
+    h.param.i_threads = fixture.threads;
+    h.param.analyse.i_direct_mv_pred = fixture.spatial ? 1 : 2;
+    h.fdec = &currentFrame;
+    h.fref[1][0] = &colFrame;
+    h.mb.i_mb_x = static_cast<int>(fixture.target % W);
+    h.mb.i_mb_y = static_cast<int>(fixture.target / W);
+    h.mb.i_mb_xy = static_cast<int>(fixture.target);
+    h.mb.i_mb_stride = static_cast<int>(W);
+    h.mb.i_b8_stride = 2 * static_cast<int>(W);
+    h.mb.i_b4_stride = 4 * static_cast<int>(W);
+    h.mb.i_b8_xy = 4 * static_cast<int>(W) * h.mb.i_mb_y + 2 * h.mb.i_mb_x;
+    h.mb.i_b4_xy = 16 * static_cast<int>(W) * h.mb.i_mb_y + 4 * h.mb.i_mb_x;
+    h.mb.i_partition = 16;
+    h.mb.mv_max_spel[1] = static_cast<std::int16_t>(fixture.maxMvY);
+    h.mb.dist_scale_factor = &h.mb.dist_scale_factor_buf[0][0][0];
+    for (int i = 0; i < 18; ++i) h.mb.map_col_to_list0[i] = static_cast<std::int8_t>(fixture.mapCol[i]);
+    for (int i = 0; i < 16; ++i) h.mb.dist_scale_factor_buf[0][0][i][0] = static_cast<std::int16_t>(fixture.scale[i]);
+    for (int list = 0; list < 2; ++list) {
+        for (int i = 0; i < X264_SCAN8_LUMA_SIZE; ++i) {
+            h.mb.cache.ref[list][i] = -2;
+            h.mb.cache.mv[list][i][0] = h.mb.cache.mv[list][i][1] = 0;
+        }
+    }
+    auto loadNeighbour = [&](int mb, int cache, int quadrant, int block) {
+        for (int list = 0; list < 2; ++list) {
+            h.mb.cache.ref[list][cache] = static_cast<std::int8_t>(fixture.current[mb].refs[list][quadrant]);
+            h.mb.cache.mv[list][cache][0] = static_cast<std::int16_t>(fixture.current[mb].mvs[list][block].x);
+            h.mb.cache.mv[list][cache][1] = static_cast<std::int16_t>(fixture.current[mb].mvs[list][block].y);
+        }
+    };
+    const int x = h.mb.i_mb_x, y = h.mb.i_mb_y;
+    if (x > 0) loadNeighbour(static_cast<int>(fixture.target) - 1, X264_SCAN8_0 - 1, 1, 3);
+    if (y > 0) {
+        loadNeighbour(static_cast<int>(fixture.target) - static_cast<int>(W), X264_SCAN8_0 - 8, 2, 12);
+        if (x + 1 < static_cast<int>(W))
+            loadNeighbour(static_cast<int>(fixture.target) - static_cast<int>(W) + 1, X264_SCAN8_0 - 8 + 4, 2, 12);
+        if (x > 0)
+            loadNeighbour(static_cast<int>(fixture.target) - static_cast<int>(W) - 1, X264_SCAN8_0 - 8 - 1, 3, 15);
+    }
+    const int available = x264_mb_predict_mv_direct16x16(&h, nullptr);
+    CResult result;
+    result.available = available != 0;
+    result.partition = h.mb.i_partition;
+    for (int list = 0; list < 2; ++list)
+        for (int block = 0; block < 16; ++block) {
+            const int cache = X264_SCAN8_0 + (block & 3) + 8 * (block >> 2);
+            result.refs[list][block] = h.mb.cache.ref[list][cache];
+            result.mvs[list][block] = {h.mb.cache.mv[list][cache][0], h.mb.cache.mv[list][cache][1]};
+        }
+    return result;
+}
+
+struct GpuResult {
+    bool available = false;
+    int partition = 16;
+    std::array<std::array<int, 4>, 2> refs{};
+    std::array<std::array<Mv, 16>, 2> mvs{};
+};
+GpuResult runGpu(byteexact::Gpu& gpu, const char* shader, const Fixture& fixture) {
+    auto packed = packFixture(fixture);
+    std::vector<std::vector<std::uint32_t>> buffers{packed.motion, packed.aux};
+    gpu.run(shader, buffers, {W, H, REFS}, 1);
+    const auto& words = buffers[0];
+    const std::uint32_t base = directBase(fixture.target);
+    GpuResult result;
+    result.available = getWord(words, base + 35u) != 0;
+    result.partition = static_cast<int>((getWord(words, base) >> 8u) & 255u);
+    for (int list = 0; list < 2; ++list) {
+        const std::uint32_t refWord = getWord(words, base + 1u + list);
+        for (int quadrant = 0; quadrant < 4; ++quadrant) {
+            const int value = static_cast<int>((refWord >> (8u * quadrant)) & 255u);
+            result.refs[list][quadrant] = value >= 128 ? value - 256 : value;
+        }
+        for (int block = 0; block < 16; ++block)
+            result.mvs[list][block] = unpackMv(getWord(words, base + 3u + list * 16u + block));
+    }
+    return result;
+}
+
+int failures = 0, cases = 0;
+void compareCase(const Fixture& fixture, const CResult& expected, const GpuResult& actual) {
+    ++cases;
+    auto fail = [&](const char* what) {
+        if (failures++ < 10)
+            std::fprintf(stderr, "b-direct upstream case %d: %s\n", cases - 1, what);
+    };
+    if (expected.available != actual.available) { fail("availability"); return; }
+    if (!expected.available) return;
+    if (expected.partition != actual.partition) { fail("partition"); return; }
+    const int representative[4] = {0, 2, 8, 10};
+    for (int list = 0; list < 2; ++list) {
+        for (int quadrant = 0; quadrant < 4; ++quadrant)
+            if (expected.refs[list][representative[quadrant]] != actual.refs[list][quadrant]) {
+                fail("quadrant reference"); return;
+            }
+        for (int block = 0; block < 16; ++block)
+            if (!(expected.mvs[list][block] == actual.mvs[list][block])) {
+                fail("4x4 motion vector"); return;
+            }
+    }
+}
+
+void runCase(byteexact::Gpu& gpu, const char* shader, const Fixture& fixture) {
+    compareCase(fixture, runUpstream(fixture), runGpu(gpu, shader, fixture));
+}
+
+void checkBipredCase(int currentPoc, int poc0, int poc1, bool weighted) {
+    x264_frame_t l0, l1, current;
+    l0.i_poc = poc0;
+    l1.i_poc = poc1;
+    current.i_poc = currentPoc;
+    x264_t h{};
+    h.i_ref[0] = h.i_ref[1] = 1;
+    h.fref[0][0] = &l0;
+    h.fref[1][0] = &l1;
+    h.fdec = &current;
+    h.sh.b_mbaff = 0;
+    h.param.analyse.b_weighted_bipred = weighted;
+    x264_macroblock_bipred_init(&h);
+    const int expectedScale = h.mb.dist_scale_factor_buf[0][0][0][0];
+    const int expectedWeight = h.mb.bipred_weight_buf[0][0][0][0];
+    const int actualScale = x264_reference::x264TemporalDistanceScale(currentPoc, poc0, poc1);
+    const int actualWeight = x264_reference::x264BipredWeight(currentPoc, poc0, poc1, weighted);
+    if (expectedScale != actualScale || expectedWeight != actualWeight) {
+        std::fprintf(stderr, "bipred mismatch poc=%d/%d/%d weighted=%d: C scale/weight=%d/%d host=%d/%d\n",
+                     currentPoc, poc0, poc1, int(weighted), expectedScale, expectedWeight,
+                     actualScale, actualWeight);
+        throw std::runtime_error("Upstream bipred metadata mismatch");
+    }
+}
+
+void verifyBipredMetadata() {
+    const int cases[][4] = {
+        {2, 0, 8, 1}, {6, 4, 8, 1}, {2, 8, 0, 1}, {6, 0, 0, 1},
+        {2, 0, 8, 0}, {-3, -8, 4, 1}, {5, -7, 9, 1}, {0, -1, 1, 1},
+        {10, -20, 30, 1}, {-20, -30, -10, 1}, {1000, -1000, 1000, 1},
+        {-1000, 1000, -1000, 1}, {0, -128, 127, 1}, {0, 127, -128, 1},
+    };
+    int non32 = 0, negative = 0;
+    for (const auto& item : cases) {
+        checkBipredCase(item[0], item[1], item[2], item[3] != 0);
+        const int weight = x264_reference::x264BipredWeight(item[0], item[1], item[2], item[3] != 0);
+        non32 += weight != 32;
+        negative += item[0] < 0 || item[1] < 0 || item[2] < 0;
+    }
+    if (!non32 || !negative) throw std::runtime_error("Bipred coverage is incomplete");
+
+    // Check the actual host-built metadata, not just the standalone helpers.
+    for (const auto& item : {std::array<int, 4>{2, 0, 8, 1}, std::array<int, 4>{-3, -8, 4, 1}}) {
+        const int currentPoc = item[0], poc0 = item[1], poc1 = item[2];
+        const bool weighted = item[3] != 0;
+        x264_frame_t l0, l1, current;
+        l0.i_poc = poc0;
+        l1.i_poc = poc1;
+        current.i_poc = currentPoc;
+        x264_t h{};
+        h.i_ref[0] = h.i_ref[1] = 1;
+        h.fref[0][0] = &l0;
+        h.fref[1][0] = &l1;
+        h.fdec = &current;
+        h.sh.b_mbaff = 0;
+        h.param.analyse.b_weighted_bipred = weighted;
+        x264_macroblock_bipred_init(&h);
+
+        std::vector<x264_reference::ReferencePicture> dpb(2);
+        dpb[0].display = 0; dpb[0].slot = 0; dpb[0].poc = poc0;
+        dpb[1].display = 1; dpb[1].slot = 1; dpb[1].poc = poc1;
+        std::vector<x264_reference::PictureReferenceInfo> history(2);
+        history[1].list[0].count = 1;
+        history[1].list[0].entries[0].poc = poc0;
+        const auto built = x264_reference::buildPictureReferenceInfo(
+            dpb, history, 2, currentPoc, 1, 1, true, weighted);
+        if (built.list[0].count != 1 || built.list[1].count != 1)
+            throw std::runtime_error("Bipred fixture did not build both reference lists");
+        const auto packed = x264_reference::packPictureReferenceInfo(built);
+        if (packed[52] != static_cast<std::uint32_t>(h.mb.dist_scale_factor_buf[0][0][0][0]) ||
+            packed[68] != static_cast<std::uint32_t>(h.mb.bipred_weight_buf[0][0][0][0]))
+            throw std::runtime_error("Packed bipred metadata differs from upstream C");
+    }
+    std::cout << "upstream bipred scale/weight and packed metadata matched " << std::size(cases)
+              << " POC cases (" << non32 << " non-32 weights).\n";
+}
+
+} // namespace bDirectUpstream
+
+void verifyBDirectPrediction(const char* shader) {
+    using namespace bDirectUpstream;
+    verifyBipredMetadata();
+    byteexact::Gpu gpu;
+    for (int partition : {13, 14, 15, 16}) {
+        auto fixture = makeFixture(false);
+        fixture.col[4].partition = partition;
+        fixture.col[4].refs[0].fill(0);
+        fixture.col[4].refs[1].fill(0);
+        const int sampled[4] = {0, 3, 12, 15};
+        for (int quadrant = 0; quadrant < 4; ++quadrant)
+            fixture.col[4].mvs[0][sampled[quadrant]] = {quadrant + 1, quadrant + 2};
+        fixture.scale[0] = 256;
+        runCase(gpu, shader, fixture);
+    }
+    {
+        auto fixture = makeFixture(false);
+        fixture.col[4] = constantMb(4, 16, 0, {4, -3}, 0, {0, 0});
+        runCase(gpu, shader, fixture);
+        fixture.col[4] = constantMb(4, 16, 0, {-3, -3}, 0, {0, 0});
+        runCase(gpu, shader, fixture);
+        fixture.scale[0] = 256;
+        fixture.col[4] = constantMb(4, 16, 0, {7, 9}, 0, {0, 0});
+        runCase(gpu, shader, fixture);
+        fixture.mapCol[2] = -2;
+        runCase(gpu, shader, fixture);
+        fixture = makeFixture(false);
+        fixture.col[4] = constantMb(2, 16, 0, {0, 0}, 0, {0, 0});
+        fixture.mapCol.fill(-2);
+        runCase(gpu, shader, fixture);
+    }
+    {
+        auto fixture = makeFixture(true);
+        setNeighbours(fixture, false);
+        runCase(gpu, shader, fixture);
+        fixture = makeFixture(true);
+        setNeighbours(fixture, true);
+        fixture.col[4] = constantMb(4, 16, 0, {1, 1}, 1, {0, 0});
+        runCase(gpu, shader, fixture);
+        fixture = makeFixture(true);
+        setNeighbours(fixture, true);
+        fixture.col[4] = constantMb(4, 13, 0, {1, 1}, 1, {0, 0});
+        fixture.col[4].refs[0] = {0, 1, 1, 1};
+        runCase(gpu, shader, fixture);
+        fixture = makeFixture(true);
+        fixture.target = 0;
+        runCase(gpu, shader, fixture);
+    }
+    std::cout << cases << " upstream direct-B cases compared with the Vulkan stage, "
+              << failures << " failures.\n";
+    if (failures) throw std::runtime_error("Upstream direct-B comparison failed");
 }
 
 namespace motionCorpus {
@@ -5852,6 +6376,7 @@ int runParityTests(int argc, char** argv) try {
     else if (side == "deblock_strength") verifyDeblockStrength(argv[2]);
     else if (side == "cabac") verifyCabac(argv[2]);
     else if (side == "mv_predict") verifyMvPrediction(argv[2]);
+    else if (side == "b_direct") verifyBDirectPrediction(argv[2]);
     else if (side == "motion_compensation") verifyMotionCompensation(argv[2]);
     else if (side == "reference_frame") verifyReferenceFrame(argv[2]);
     else if (side == "motion_metrics") verifyMotionMetrics(argv[2]);

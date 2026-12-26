@@ -15,6 +15,8 @@ elif path.name == "quant.c":
     functions = ("quant_4x4", "quant_8x8", "quant_4x4x4", "dequant_4x4", "dequant_8x8",
                  "quant_4x4_dc", "quant_2x2_dc", "dequant_4x4_dc",
                  "idct_dequant_2x4_dc", "idct_dequant_2x4_dconly")
+elif path.name == "macroblock.c" and path.parent.name == "common":
+    macros = functions = ()
 elif path.name == "macroblock.c":
     macros = ("IDCT_DEQUANT_2X2_START",)
     functions = ("idct_dequant_2x2_dc", "idct_dequant_2x2_dconly", "dct2x2dc")
@@ -43,6 +45,12 @@ for name in functions:
     match = re.search(pattern, source, flags=re.MULTILINE | re.DOTALL)
     if not match:
         raise SystemExit(f"Cannot find {name} in {path}")
+    output.append(match[0])
+if path.name == "macroblock.c" and path.parent.name == "common":
+    match = re.search(r"^void x264_macroblock_bipred_init\([^\n]*\n\{.*?^\}", source,
+                      flags=re.MULTILINE | re.DOTALL)
+    if not match:
+        raise SystemExit(f"Cannot find x264_macroblock_bipred_init in {path}")
     output.append(match[0])
 if path.name == "dct.c":
     start = source.index("#define ZIG(i,y,x) level[i] = dct[x*8+y];")
@@ -150,7 +158,12 @@ elif path.name == "mvpred.c":
         start = base.index(first)
         output.append(base[start:base.index(last, start)])
     start = source.index("void x264_mb_predict_mv_16x16(")
-    output.append(source[start:source.index("static int mb_predict_mv_direct16x16_temporal(", start)])
+    # Keep the direct-B routines as well as the P predictors.  The standalone
+    # dct_parity harness supplies a minimal frame/cache fixture for these
+    # routines; stopping at the temporal helper used to hide them from the
+    # upstream-C oracle entirely.
+    end = source.index("/* This just improves encoder performance", start)
+    output.append(source[start:end])
 elif path.name == "mc.c":
     start = source.index("static inline void pixel_avg(")
     end = source.index("void x264_plane_copy_c(", start)

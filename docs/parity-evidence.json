@@ -1737,6 +1737,20 @@
     },
     "note": "Constrained native encoder checkpoint only. Default medium still lacks subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and broader full-stream coverage."
   },
+  "b_direct_upstream_oracle": {
+    "status": "component_oracle_pass",
+    "full_medium_parity": false,
+    "reference": "vendored x264 c24e06c2 direct mvpred and x264_macroblock_bipred_init routines",
+    "direct_cases": 13,
+    "direct_failures": 0,
+    "bipred_poc_cases": 14,
+    "non32_bipred_weights": 9,
+    "packed_metadata_equal": true,
+    "motion_bidir_cases": 448,
+    "motion_bidir_failures": 0,
+    "ctest": "x264_b_direct_upstream_parity and x264_motion_bidir_parity passed; all non-golden tests and both golden suites passed",
+    "note": "Component-level upstream-C/GPU evidence only. It does not establish B L0/L1/BI encoder RD, CABAC, multi-B/BREF integration, default medium, or full preset parity."
+  },
   "b_wave_smoke": {
     "status": "constrained_integration_checkpoint",
     "full_medium_parity": false,
