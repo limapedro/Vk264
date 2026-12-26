@@ -60,7 +60,7 @@ struct P16Input {
     Plane source_y;                 // 16x16, padding must be zero
     Plane source_u;                 // 8x8, padding must be zero
     Plane source_v;                 // 8x8, padding must be zero
-    std::vector<Reference> references; // one or two ordered L0 references
+    std::vector<Reference> references; // one to three ordered L0 references
     int reference = 0;              // zero-based index into references
     MV mv;                          // quarter-pel luma MV
     MV mvp;                         // quarter-pel predicted MV, for MVD syntax

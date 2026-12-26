@@ -487,7 +487,27 @@ void test_references_and_profile() {
            "reference selection changes real pixels", id);
     expect_eq(first.mb.ref[0][x264_rd::cache_index(x264_rd::scan8(0))], 0,
               "selected first reference cache", id);
+
+    rd_pixels::Reference reference2;
+    reference2.y = rd_pixels::make_edge_replicated(pattern_plane(32, 32, 71), 8);
+    reference2.u = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 83), 8);
+    reference2.v = rd_pixels::make_edge_replicated(pattern_plane(16, 16, 97), 8);
+    input.references.push_back(reference2);
+    input.reference = 2;
+    const auto third = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc);
+    expect_eq(third.mb.fref[0], 3, "three-reference count", id);
+    expect_eq(third.mb.ref[0][x264_rd::cache_index(x264_rd::scan8(0))], 2,
+              "selected third reference cache", id);
+    expect(hash_plane(third.prediction.y) != hash_plane(first.prediction.y) &&
+           hash_plane(third.prediction.y) != hash_plane(second.prediction.y),
+           "third reference changes real pixels", id);
+    const auto third_cabac = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
+    expect_eq(third_cabac.mb.fref[0], 3, "three-reference CABAC count", id);
+    expect_eq(third_cabac.mb.ref[0][x264_rd::cache_index(x264_rd::scan8(0))], 2,
+              "third reference CABAC cache", id);
+
     input.references.resize(1);
+    input.reference = 0;
     const auto one = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
     expect_eq(one.mb.fref[0], 1, "one-reference count", id);
 
@@ -520,8 +540,9 @@ int main() {
                        "empty references rejected", 6000);
         input = make_fixture();
         input.references.push_back(input.references[0]);
+        input.references.push_back(input.references[0]);
         expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },
-                       "three references rejected", 6001);
+                       "four references rejected", 6001);
         input = make_fixture();
         input.reference = 2;
         expect_invalid([&] { rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cavlc); },

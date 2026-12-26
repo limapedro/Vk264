@@ -17,7 +17,7 @@ The first oracle is pinned to the following profile:
 | --- | --- |
 | Pixel format | 8-bit, progressive 4:2:0 |
 | Candidate | one whole `P_L0` / `D_16x16` macroblock |
-| References | one or two ordered L0 references; selected by `reference` |
+| References | one to three ordered L0 references; selected by `reference` |
 | MV | quarter-pel luma MV; `mvp` is used for MVD syntax |
 | QP | fixed luma QP 0..51; standard 4:2:0 chroma QP mapping, offset zero |
 | Transform | 4x4 only; no 8x8 transform |
@@ -54,7 +54,7 @@ read-only and used for the final syntax/RD connection.  The full vendored
 
 For one input candidate, `produce_p16_rd` performs:
 
-1. Validate unpadded 16x16 Y and 8x8 U/V source planes and one or two explicit
+1. Validate unpadded 16x16 Y and 8x8 U/V source planes and one to three explicit
    reference planes.
 2. Motion compensate the selected reference:
    * the snapshot's six-tap half-pel filters, `hpel_ref0/1` selection, and
@@ -97,6 +97,16 @@ triplet is total SSD/raw entropy bits/RD cost and the reference list was
 `[frame 1, frame 0]`.  These are single-MB oracle results, not full-stream or
 `fast`-preset parity; replay artifacts remain under ignored
 `build/parity/rd-oracle-output/`.
+
+A medium-oriented refs=3 checkpoint also matched canonical core-164 replays.
+Frame 3/MB 0 used reference list `[frame 2, frame 1, frame 0]` and matched SSD
+`1027`, CAVLC `235` raw bits/RD `3159`, and CABAC `56985` f8 bits/RD `3046`.
+For a nonzero third-reference index, frame 3/MB 53 matched CAVLC at QP 20
+(SSD `682`, `640` raw bits, bit cost `3655`, RD `4337`) and CABAC at QP 22
+(SSD `827`, `124495` f8 bits, bit cost `4411`, RD `5238`), both with `ref=2`
+and `fref=3`.  These remain single-MB producer/oracle checkpoints, not
+full-stream or medium-preset parity; artifacts are under ignored
+`build/parity/medium-profile/`.
 
 The result contains prediction and reconstructed planes, the canonical
 `MbState`, CBP/NNZ diagnostics, per-plane and total SSD, both entropy
@@ -175,10 +185,10 @@ A normal C11/C++17 compiler installation can be substituted for the LLVM paths.
 
 ## Exact verification performed
 
-Direct Clang and MSVC/CMake builds both produced:
+The direct GCC and MSVC/CMake builds produced:
 
 ```text
-rd_pixels_cpu: PASS checks=886 failures=0 groups=8
+rd_pixels_cpu: PASS checks=905 failures=0 groups=9
 ```
 
 CTest result:
@@ -201,9 +211,9 @@ supplied explicitly, the producer matched the canonical SSD and both entropy
 paths: luma/chroma/total SSD `500/398/898`, CAVLC `518` raw bits and RD `5596`,
 and CABAC `131275` f8 bits and RD `5549`.
 
-The direct Clang build was warning-free.  The MSVC build emitted only the two
-pre-existing C4458 member-hiding warnings in `byteexact/rd-cost/rd_cost.cpp`;
-that existing file was not modified.
+The direct GCC build emitted one pre-existing aggressive-loop-optimization
+warning in `byteexact/rd-cost/rd_cost.cpp`.  The MSVC build emitted only the two
+pre-existing C4458 member-hiding warnings in that file; it was not modified.
 
 Coverage includes:
 
@@ -214,7 +224,7 @@ Coverage includes:
   quarter-pel MVs for luma and chroma.
 * Whole-macroblock golden values, including exact plane/coefficient/entropy
   hashes, CAVLC RBSP bytes, CABAC state hashes, SSD, and RD rounding.
-* Zero-residual, early chroma DC-only, QP 0/51, luma-decimation, one/two
+* Zero-residual, early chroma DC-only, QP 0/51, luma-decimation, one/two/three
   reference, deterministic-repeat, profile, invalid-input, and explicit
   initial-NNZ/unavailable-neighbour checks.
 
@@ -247,7 +257,9 @@ This milestone deliberately does **not** provide:
   or deadzones, high bit depths, other chroma formats, or interlaced/field MC.
 * Full x264 frame-border expansion, automatic preceding-macroblock neighbour
   history, CABAC init-IDC variation, complete macroblock cache side effects, rate
-  control, NAL escaping, or a complete slice/bitstream.
+  control, NAL escaping, or a complete slice/bitstream.  The refs=3 nonzero-index
+  replay uses interior MBs; partial bottom-MB filtered-border replay remains
+  unverified.
 * A compiled full vendored `x264_t` macroblock path or byte-exact fast-preset
   output.  The C oracle is an independent scalar primitive oracle; the golden
   whole-MB values verify this constrained implementation, not full encoder

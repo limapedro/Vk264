@@ -49,7 +49,7 @@
       "name": "medium",
       "status": "in_progress",
       "verified": false,
-      "note": "Restricted CABAC and missing B/lookahead/MB-tree"
+      "note": "Constrained refs=3 P16 producer/oracle replays pass for CAVLC and CABAC, including ref=2; full medium remains pending subme=7 RD, B/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT and full-stream gates."
     },
     {
       "name": "slow",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open."
+  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open. A constrained refs=3 P16 producer/oracle checkpoint also passed canonical CAVLC/CABAC single-MB replays, including nonzero ref=2; it is not full medium parity."
 }

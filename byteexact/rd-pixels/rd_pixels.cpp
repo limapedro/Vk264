@@ -104,8 +104,8 @@ void validate_input(const P16Input& input, bool check_qp) {
     validate_source(input.source_y, 16, 16, "source_y");
     validate_source(input.source_u, 8, 8, "source_u");
     validate_source(input.source_v, 8, 8, "source_v");
-    require(!input.references.empty() && input.references.size() <= 2,
-            "P16 supports one or two references");
+    require(!input.references.empty() && input.references.size() <= 3,
+            "P16 supports one to three references");
     require(input.reference >= 0 &&
             input.reference < static_cast<int>(input.references.size()),
             "P16 reference index is out of range");

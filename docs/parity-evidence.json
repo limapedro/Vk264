@@ -1574,5 +1574,105 @@
     ],
     "corpus_log": "build/parity/faster-partitions/corpus_ref2_after_guard.log",
     "verification": "Small refs=2 partition streams pass byte identity and repeat/decode/reconstruction gates. Larger partition corpus is byte-exact in both modes; it is not counted as a repeat/reconstruction gate run."
+  },
+  "medium_ref3_oracle": {
+    "status": "constrained_single_mb_oracle_checkpoint",
+    "full_medium_parity": false,
+    "reference": "canonical vendored x264 core 164 (c24e06c2e184345ceb33eb20a15d1024d9fd3497)",
+    "fixture": "194x130 deterministic motion; 6 frames; GOP 4; three ordered L0 references; P16; deblock disabled; no psy; no 8x8 DCT",
+    "streams": [
+      {
+        "entropy": "cavlc",
+        "qp": 22,
+        "bytes": 36174,
+        "sha256": "8e2b75174ccbbe082efc9f8b80a9161519d2dbffb7140421df9b33be1ac509a9",
+        "repeat_equal": true,
+        "decode_clean": true
+      },
+      {
+        "entropy": "cabac",
+        "qp": 22,
+        "bytes": 25233,
+        "sha256": "0ab9ca24237818e0f5727d844f365caa6fe886ae1ba8ebecf4022e6988e0314c",
+        "repeat_equal": true,
+        "decode_clean": true
+      },
+      {
+        "entropy": "cavlc",
+        "qp": 20,
+        "bytes": 38535,
+        "sha256": "b415afd412d665ee32b680d24e117c669e909832b0fb2de86378f62dfbed9808",
+        "repeat_equal": true,
+        "decode_clean": true
+      }
+    ],
+    "replays": [
+      {
+        "frame": 3,
+        "mb": 0,
+        "entropy": "cavlc",
+        "qp": 22,
+        "reference_list": [
+          2,
+          1,
+          0
+        ],
+        "selected_ref": 0,
+        "ssd_total": 1027,
+        "raw_bits": 235,
+        "bit_cost": 2132,
+        "rd_cost": 3159
+      },
+      {
+        "frame": 3,
+        "mb": 0,
+        "entropy": "cabac",
+        "qp": 22,
+        "reference_list": [
+          2,
+          1,
+          0
+        ],
+        "selected_ref": 0,
+        "ssd_total": 1027,
+        "raw_f8_bits": 56985,
+        "bit_cost": 2019,
+        "rd_cost": 3046
+      },
+      {
+        "frame": 3,
+        "mb": 53,
+        "entropy": "cavlc",
+        "qp": 20,
+        "reference_list": [
+          2,
+          1,
+          0
+        ],
+        "selected_ref": 2,
+        "ssd_total": 682,
+        "raw_bits": 640,
+        "bit_cost": 3655,
+        "rd_cost": 4337
+      },
+      {
+        "frame": 3,
+        "mb": 53,
+        "entropy": "cabac",
+        "qp": 22,
+        "reference_list": [
+          2,
+          1,
+          0
+        ],
+        "selected_ref": 2,
+        "ssd_total": 827,
+        "raw_f8_bits": 124495,
+        "bit_cost": 4411,
+        "rd_cost": 5238
+      }
+    ],
+    "artifacts": "build/parity/medium-profile/ (ignored)",
+    "note": "Single-MB producer/oracle evidence only. Full medium still requires subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and full-stream byte/decode/reconstruction/determinism gates. Partial bottom-MB filtered-border replay is not claimed."
   }
 }
