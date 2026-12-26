@@ -32,7 +32,7 @@
     "build": "x264 core 164",
     "status": "canonical source revision pinned; retained local core-164 golden streams used for this matrix"
   },
-  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles pass the expanded pinned serial/wave suites, including QP 22/30/38, CAVLC/CABAC, AUD removal, automatic level/MV-range selection, and pure-default psy_rd SEI text. Fresh and retained long full-gate cases and the short corpus matrix are recorded separately. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
+  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles and the superfast constrained profile pass expanded pinned serial/wave suites and short QP matrices. Superfast pure defaults still require B-frames, 8x8 DCT, deblocking, weighted prediction, and other default features; they are not claimed as parity-complete. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
   "summary": {
     "cases": 26,
     "full_byte_identical": 26,
@@ -1074,16 +1074,31 @@
   },
   "expanded_golden_suites": {
     "harness": "harness/parity_serial_golden.py",
-    "cases_per_mode": 20,
+    "cases_per_mode": 24,
     "ultrafast_cases_per_mode": 14,
+    "superfast_cases_per_mode": 6,
     "pure_ultrafast_cases_per_mode": 8,
     "serial": {
       "exit_code": 0,
-      "output": "build/parity/ultrafast-golden-serial"
+      "output": "build/parity/superfast-golden-serial"
     },
     "wave": {
       "exit_code": 0,
-      "output": "build/parity/ultrafast-golden-wave"
+      "output": "build/parity/superfast-golden-wave"
     }
+  },
+  "superfast_short_matrix": {
+    "cases": 18,
+    "all_ok": true,
+    "serial": true,
+    "output": "build/parity/superfast-broad",
+    "fixture": "194x130 deterministic motion; frames 1/3/6; QP 22/30/38; GOP 4; CAVLC/CABAC"
+  },
+  "superfast_corpus_matrix": {
+    "cases": 8,
+    "all_ok": true,
+    "serial": true,
+    "output": "build/parity/superfast-corpus",
+    "fixtures": "480x494 and 720x1280; 16 frames; QP 22/38; GOP 120; CAVLC/CABAC"
   }
 }

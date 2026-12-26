@@ -172,6 +172,15 @@ level 1.1/3.0 streams. A separate 18-case short QP matrix also passes. The
 same-name `--preset ultrafast` CLI alias and broader corpus/CI regeneration
 remain separate integration gates.
 
+### Superfast scope
+
+Pure x264 `superfast` defaults are not equivalent to the constrained parity
+profile. The core-164 reference enables CABAC, B-frames, 8×8 DCT, deblocking,
+weighted prediction, and scene-cut analysis by default. The current byte-exact
+superfast work therefore keeps those features explicitly constrained off and
+does not claim pure-default preset parity. B-frame, transform-size, deblocking,
+and weighted-prediction support must land before that alias can be made exact.
+
 Cross-cutting gaps (all presets): SEI emission for higher presets and rate-control
 modes; I8x8 signalling with transform8 on; RD (`i_mbrd>0`); trellis; B-frames;
 weighted pred; AQ/ABR; broader QP/corpus and CI reference regeneration. The default

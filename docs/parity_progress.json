@@ -25,7 +25,7 @@
       "name": "superfast",
       "status": "in_progress",
       "verified": false,
-      "note": "4/4 cases match full x264 streams; broader QP/corpus and CI reference regeneration pending"
+      "note": "4 retained long cases plus 18 short QP cases, 8 diverse-corpus cases, and 6 pinned cases per scheduler pass; pure defaults still require B/8x8/deblock/weighted-pred features"
     },
     {
       "name": "veryfast",
@@ -95,7 +95,7 @@
       "name": "Early preset ladder",
       "status": "in_progress",
       "verified": false,
-      "note": "Ultrafast constrained and pure-default serial/wave golden suites pass; superfast and veryfast local matrices remain green; broader corpus/CI verification is still open"
+      "note": "Ultrafast constrained/pure-default and superfast constrained serial/wave golden suites pass with expanded QP and corpus coverage; broader corpus/CI verification remains open"
     },
     {
       "id": "P3",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. Ultrafast now has expanded constrained and pure-default byte-exact evidence across QP and scheduler modes; the default partitioned P wave/count scheduler remains a bounded heuristic. Broader corpus diversity, exact-serial convergence coverage, and CI reference regeneration remain open."
+  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default and superfast constrained profiles have expanded byte-exact evidence; pure superfast defaults and the default partitioned P wave/count scheduler remain open. Broader corpus diversity and CI reference regeneration are still required."
 }
