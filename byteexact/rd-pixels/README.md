@@ -88,8 +88,14 @@ first-MB defaults and `initial_nnz` behavior are unchanged.
 A canonical core-164 frame-1/MB-1 replay was checked with this interface using
 the CABAC-specific decoded reference and captured history.  It matched SSD
 `197/166/166/529`, CBP `0/2`, CABAC fixed-point bits `37649`, bit cost `1334`,
-and RD cost `1863`.  This is a single-MB oracle result, not full-stream or
-`fast`-preset parity; the replay artifacts remain under ignored
+and RD cost `1863`.  The same generalized replay also matched frame-1/MB-2
+CAVLC (`SSD 223/133/133/489`, `247` raw bits, RD `2729`) and CABAC
+(`SSD 265/133/133/531`, fixed-point bits `37912`, RD `1874`).  Frame-2 refs=2
+replays matched MB 0 (CAVLC `1066`/`531`/`5882`, CABAC `1066`/`136768`/`5912`)
+and MB 1 (CAVLC `359`/`210`/`2264`, CABAC `396`/`38704`/`1767`), where each
+triplet is total SSD/raw entropy bits/RD cost and the reference list was
+`[frame 1, frame 0]`.  These are single-MB oracle results, not full-stream or
+`fast`-preset parity; replay artifacts remain under ignored
 `build/parity/rd-oracle-output/`.
 
 The result contains prediction and reconstructed planes, the canonical

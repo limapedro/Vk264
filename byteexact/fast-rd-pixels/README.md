@@ -114,8 +114,11 @@ oracles agree on those values.
 
 ## Remaining boundaries
 
-This harness does not provide full frame-border expansion, neighbour/history
-state, intra/PCM analysis, P16x8/P8x16/P8x8 or subpartition RD, skip probing,
+This harness does not provide full frame-border expansion or automatic
+neighbour/history capture.  The underlying `rd-pixels` producer accepts an
+explicit `initial_mb`/`initial_cabac` for a captured non-first MB; this harness
+does not derive that state from a complete frame.  It also does not provide
+intra/PCM analysis, P16x8/P8x16/P8x8 or subpartition RD, skip probing,
 transform RD, RD quarter-pel refinement, weighted/psy prediction, rate control,
 NAL escaping, or a complete slice/bitstream. It also does not dispatch the
 real-helper `shaders/fast.glsl` or claim byte-exact fast-preset output. Those
