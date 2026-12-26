@@ -1674,5 +1674,67 @@
     ],
     "artifacts": "build/parity/medium-profile/ (ignored)",
     "note": "Single-MB producer/oracle evidence only. Full medium still requires subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and full-stream byte/decode/reconstruction/determinism gates. Partial bottom-MB filtered-border replay is not claimed."
+  },
+  "medium_ref3_encoder": {
+    "status": "constrained_full_stream_checkpoint",
+    "full_medium_parity": false,
+    "reference": "canonical vendored x264 core 164 (c24e06c2e184345ceb33eb20a15d1024d9fd3497)",
+    "profile": "native Vulkan P16, refs=3, subme=4, HEX, deblock=0, no psy, no 8x8 DCT",
+    "fixture": "194x130 deterministic motion; 6 frames; GOP 4; QP 22/30/38; CAVLC and CABAC",
+    "scheduler_modes": [
+      "wave",
+      "serial"
+    ],
+    "cases": [
+      {
+        "qp": 22,
+        "entropy": "cavlc",
+        "bytes": 36708,
+        "sha256": "05a5ca3be8760f8ee0fcbf8cee01636ece82f0e0c2e0d36d13c8c90807449540"
+      },
+      {
+        "qp": 22,
+        "entropy": "cabac",
+        "bytes": 25401,
+        "sha256": "881806ab8b5514e6164906f33aa45dd708935ef17088af7b2f86a8be728a1193"
+      },
+      {
+        "qp": 30,
+        "entropy": "cavlc",
+        "bytes": 23343,
+        "sha256": "02ef989bcb63dad2b77ad4ab3bc5e28337ae1bc54ec65025eb71d475f4a537f4"
+      },
+      {
+        "qp": 30,
+        "entropy": "cabac",
+        "bytes": 17888,
+        "sha256": "95075ffd2b736890e76a7a4819d687aff5de6a842b21242b9f408a71df8d4d30"
+      },
+      {
+        "qp": 38,
+        "entropy": "cavlc",
+        "bytes": 14309,
+        "sha256": "711e8797747c38475b7c635ea77b9b6d530354543e0c09692a44d4079b90ec4f"
+      },
+      {
+        "qp": 38,
+        "entropy": "cabac",
+        "bytes": 12154,
+        "sha256": "833f6f36f19d0624333b7aba6b83fc3b9eb393c6e3df0ea6b0361d690d13a145"
+      }
+    ],
+    "gates": {
+      "byte_identical": true,
+      "deterministic_repeat": true,
+      "decode_clean": true,
+      "reconstruction_equal": true,
+      "decoded_reference_equal": true
+    },
+    "regression": {
+      "refs1_ref2_p16_comparisons": "24/24 passed",
+      "refs2_partition_comparisons": "12/12 passed",
+      "ctest": "54/54 passed with one pre-existing skip"
+    },
+    "note": "Constrained native encoder checkpoint only. Default medium still lacks subme=7 RD, B-frames/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT, deblocking and broader full-stream coverage."
   }
 }

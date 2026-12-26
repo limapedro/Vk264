@@ -49,7 +49,7 @@
       "name": "medium",
       "status": "in_progress",
       "verified": false,
-      "note": "Constrained refs=3 P16 producer/oracle replays pass for CAVLC and CABAC, including ref=2; full medium remains pending subme=7 RD, B/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT and full-stream gates."
+      "note": "Native constrained refs=3 P16 full-stream CAVLC/CABAC goldens pass in wave and serial for QP 22/30/38 with repeat, decode, reconstruction and deterministic gates. Full medium remains pending subme=7 RD, B/lookahead/MB-tree, trellis, AQ, weighted prediction, 8x8 DCT and broader gates."
     },
     {
       "name": "slow",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open. A constrained refs=3 P16 producer/oracle checkpoint also passed canonical CAVLC/CABAC single-MB replays, including nonzero ref=2; it is not full medium parity."
+  "note": "No preset is counted as fully verified yet. The current full golden harness passes 42 cases per scheduler mode and CTest passes 54/54 with one pre-existing skip. Constrained faster P16 refs=1/2 and refs=2 partitions have new byte-exact evidence; P16 refs=2 also passes all 16 corpus gates. The next milestone is the subme=6 macroblock-RD layer required by x264 fast. Pure superfast defaults, normal faster/fast features, broader corpus/CI regeneration, and performance work remain open. A constrained refs=3 P16 producer/oracle checkpoint also passed canonical CAVLC/CABAC single-MB replays, including nonzero ref=2; it is not full medium parity. The native constrained refs=3 P16 encoder now also passes full-stream CAVLC/CABAC goldens in both scheduler modes; this is not default medium parity."
 }

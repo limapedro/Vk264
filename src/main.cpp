@@ -546,11 +546,11 @@ static int runMain(int argc, char** argv) try {
     if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
     if (parityFlag && paritySubme == 4u && config.partitions == 0u &&
-        config.references > 2u)
-        throw std::runtime_error("subme=4 P16 parity supports only one or two reference pictures");
+        config.references > 3u)
+        throw std::runtime_error("subme=4 P16 parity supports only one to three reference pictures");
     std::vector<char> paritySei;
     const bool fasterP16Parity = parityFlag && intra46Flag && paritySubme == 4u &&
-        config.references >= 1u && config.references <= 2u && config.partitions == 0u &&
+        config.references >= 1u && config.references <= 3u && config.partitions == 0u &&
         config.subpel == 0u && config.deblock == 0u && trellis == 0u &&
         !twoPass && config.targetBits == 0u && !parityDefaultStream;
     const bool fasterPartitionParity = preservePartitionReferences &&

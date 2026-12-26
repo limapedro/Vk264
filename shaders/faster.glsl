@@ -1,7 +1,7 @@
 #ifndef VK264_FASTER_GLSL
 #define VK264_FASTER_GLSL
 
-// P16-only x264 faster profile: refs=2, HEX, subme=4.  The search is kept
+// P16-only x264 faster profile: refs=1..3, HEX, subme=4.  The search is kept
 // separate from the verified subme=0/1/2 paths so their behavior is unchanged.
 // All MVs in this file are quarter-pel units unless a function name says full.
 
@@ -257,8 +257,8 @@ void fasterP16(uint mb, ivec2 origin, int qp,
     uint activeRefs = availableReferences();
     int threshold = 0x7fffffff;
     bool thresholdEnabled = activeRefs > 1u;
-    ivec2 preMv[2], bestMvp[2];
-    int preCost[2], preCostMv[2], refCost[2];
+    ivec2 preMv[3], bestMvp[3];
+    int preCost[3], preCostMv[3], refCost[3];
     int bestRef = 0, bestTotal = 0x3fffffff;
     ivec2 bestPreMv = ivec2(0);
     int bestPreCost = 0;
@@ -286,7 +286,7 @@ void fasterP16(uint mb, ivec2 origin, int qp,
         }
         // cost_table->ref[qp][activeRefs-1][ref]: the row is the
         // active-reference count minus one, not the selected ref index.
-        // With two active refs both indices pay lambda (bs_size_te(1, *) = 1).
+        // costRef applies the x264 te syntax for the active-reference count.
         refCost[ref] = costRef(qp, int(activeRefs) - 1, ref);
         int adjustedThreshold = threshold - refCost[ref];
         fasterSearch16(origin, mvp, candidates, count, qp, 16, 16, ref, fasterAddress(ref),

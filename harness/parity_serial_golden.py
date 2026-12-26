@@ -10,7 +10,8 @@ and 3.0. Ultrafast cases pin QP 22/30/38 with IDR and P pictures in both
 constrained and pure default-stream modes. Superfast cases pin the same QP
 sweep for the constrained profile. Faster cases pin the constrained P16-only
 refs=2/subme=4 profile for QP 22/30/38 in both entropy modes. Faster P16
-refs=1 cases pin the same subme=4 profile with one reference. Faster-partition
+refs=1 and refs=3 cases pin the same subme=4 profile with one and three
+references. Faster-partition
 cases pin the refs=2/subme=4 P8x8/P16x8/P8x16 profile with explicit per-partition
 reference indices in both entropy modes.
 """
@@ -79,6 +80,14 @@ FASTER_P16_REF1_QP_EXPECTED = {
     ("cavlc", 38): (14032, "8912a91c276d0f3ad764f1ed88751d2a207643833a0ce5c2963501714566b37b"),
     ("cabac", 38): (11976, "1d5c0a1d0f5b28191ff3a74ace7b7af07a176082a9076289db527e0e5e8662a9"),
 }
+FASTER_P16_REF3_QP_EXPECTED = {
+    ("cavlc", 22): (36708, "05a5ca3be8760f8ee0fcbf8cee01636ece82f0e0c2e0d36d13c8c90807449540"),
+    ("cabac", 22): (25401, "881806ab8b5514e6164906f33aa45dd708935ef17088af7b2f86a8be728a1193"),
+    ("cavlc", 30): (23343, "02ef989bcb63dad2b77ad4ab3bc5e28337ae1bc54ec65025eb71d475f4a537f4"),
+    ("cabac", 30): (17888, "95075ffd2b736890e76a7a4819d687aff5de6a842b21242b9f408a71df8d4d30"),
+    ("cavlc", 38): (14309, "711e8797747c38475b7c635ea77b9b6d530354543e0c09692a44d4079b90ec4f"),
+    ("cabac", 38): (12154, "833f6f36f19d0624333b7aba6b83fc3b9eb393c6e3df0ea6b0361d690d13a145"),
+}
 FASTER_PARTITION_QP_EXPECTED = {
     ("cavlc", 22): (36528, "377c6688e09d0e52aa5b6eec221f20cee3da52c7bea302c3b627633055ef8e6c"),
     ("cabac", 22): (25422, "3ec263cde7c5dd6708e61ea33cd33c0b72e0f6d2c28dc921ca5010e3a39b08d1"),
@@ -92,7 +101,8 @@ FASTER_PARTITION_QP_EXPECTED = {
 def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
                     recon: Path | None = None, width=WIDTH, height=HEIGHT,
                     frames=FRAMES, fps=FPS, qp=QP, gop=GOP):
-    reference_count = "2" if preset in ("faster", "faster-partitions") else "1"
+    reference_count = "3" if preset == "faster-p16-ref3" else (
+        "2" if preset in ("faster", "faster-partitions") else "1")
     command = [args.encoder, source, stream, width, height, frames, fps,
                "--preset", "fast", "--ref", reference_count, "--deblock", "0", "--subpel", "0",
                "--parity", "1", "--qp", qp, "--gop", gop,
@@ -101,7 +111,7 @@ def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
         command += ["--parity-default", "1"]
     if preset == "superfast":
         command += ["--intra46", "1", "--psubme", "1"]
-    if preset in ("faster", "faster-partitions", "faster-p16-ref1"):
+    if preset in ("faster", "faster-partitions", "faster-p16-ref1", "faster-p16-ref3"):
         command += ["--intra46", "1", "--psubme", "4"]
     if preset == "faster-partitions":
         command += ["--partitions", "1", "--p-slice-rows", "2"]
@@ -176,6 +186,9 @@ def main():
         for (entropy, qp), expected in FASTER_P16_REF1_QP_EXPECTED.items():
             config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
             run_case(args, root, source, config, "faster-p16-ref1", entropy, expected, label=f"qp{qp}")
+        for (entropy, qp), expected in FASTER_P16_REF3_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "faster-p16-ref3", entropy, expected, label=f"qp{qp}")
         for (entropy, qp), expected in FASTER_PARTITION_QP_EXPECTED.items():
             config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
             run_case(args, root, source, config, "faster-partitions", entropy, expected, label=f"qp{qp}")

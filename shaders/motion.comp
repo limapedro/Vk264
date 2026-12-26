@@ -266,7 +266,7 @@ void main() {
 #ifndef VK264_PARITY_SERIAL_INCLUDE
             const bool fasterParity4 = parityMode() && intra46Mode() &&
                 paritySubme() == 4u && pc.subpel == 0u && pc.deblock == 0u &&
-                !trellisMode() && pc.references <= 2u;
+                !trellisMode() && pc.references <= 3u;
             if (pc.partitions == 0u && fasterParity4) {
                 fasterP16(mb, origin, qp, mnx, mxx, mny, mxy,
                           limX0, limX1, limY0, limY1);
