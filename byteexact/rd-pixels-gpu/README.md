@@ -114,6 +114,13 @@ negative quarter-pel motion, aligned full-pel motion, half-pel motion, exact
 planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD comparisons, and deterministic
 repeated dispatch.
 
+An ignored canonical core-164 replay also passed all four frame-2 refs=2
+cases (MB 0 and MB 1, CAVLC and CABAC) through the real Vulkan shader.  The
+reference list was `[frame 1, frame 0]`; MB 1 matched CAVLC total SSD/raw
+bits/RD `359/210/2264` and CABAC `396/38704/1767`, while MB 0 matched
+`1066/531/5882` and `1066/136768/5912`.  These are single-MB oracle checks,
+not a full-stream or encoder-dispatch parity claim.
+
 ## Remaining boundaries
 
 This unit does not provide automatic frame-border expansion or automatic
