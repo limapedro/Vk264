@@ -97,11 +97,46 @@ ivec2 directRecordQuadrantMv(uint mb, int list, int quadrant) {
     return directRecordMv(mb, list, directQuadrantBlock(quadrant));
 }
 
+#ifndef VK264_B_DIRECT_STANDALONE
+// B-L1 motion is appended after the existing history and direct records.
+// Keeping it at the end avoids changing any established Vectors offset.
+uint bMotionBase() {
+    const uint mbCount = pc.mbWidth * pc.mbHeight;
+    const uint vectorEntries = (10u + pc.references) * mbCount;
+    const uint historyWords = (pc.references + 2u) * mbCount * HISTORY_STRIDE;
+    const uint directWords = mbCount * HISTORY_STRIDE;
+    return vectorEntries + (historyWords + directWords) / 4u;
+}
+uint bMotionIndex(uint mb, uint slot) {
+    return bMotionBase() + MATCH_STRIDE * mb + slot;
+}
+
+uint bMotionMode(uint mb, int list, uint slot) {
+    return list == 0 ? matches[MATCH_STRIDE * mb + slot].mode
+                     : matches[bMotionIndex(mb, slot)].mode;
+}
+bool bList0Enabled(uint mb, uint slot) {
+    return (bMotionMode(mb, 0, slot) & bList0Flag) != 0u;
+}
+bool bList1Enabled(uint mb, uint slot) {
+    return (bMotionMode(mb, 1, slot) & bList1Flag) != 0u;
+}
+int bMotionRef(uint mb, int list, uint slot) {
+    const uint mode = bMotionMode(mb, list, slot);
+    if ((mode & bMotionNoRef) != 0u) return -1;
+    return list == 0 ? int(partitionReferenceIndex(mb, slot))
+                     : int((mode >> 1u) & 15u);
+}
+ivec2 bMotionMv(uint mb, int list, uint slot) {
+    return list == 0 ? matches[MATCH_STRIDE * mb + slot].mv
+                     : matches[bMotionIndex(mb, slot)].mv;
+}
+#endif // VK264_B_DIRECT_STANDALONE
+
 #ifndef VK264_HISTORY_READ_ONLY
 // Write the final cache representation used by x264_macroblock_cache_save.
-// P/I, the current B_L0 milestone, and direct records are representable now.
-// B L1/BI history remains a separate implementation task.  The caller invokes
-// this once per MB after residual finalization.
+// Explicit B L0/L1/BI records use the same per-4x4 representation as direct
+// records; legacy B_L0 and all P/I behavior remains unchanged.
 void writeMotionHistory(uint mb) {
     if (!historyEnabled()) return;
     const uint slot = historySlot();
@@ -109,12 +144,29 @@ void writeMotionHistory(uint mb) {
     const uint matchBase = MATCH_STRIDE * mb;
     const bool intra = isIntraMb(mb);
     const uint shape = intra ? 0u : partitionShape(mb);
+    const bool explicitB = bFrame() && bExplicitMotion(mb);
     int type = 2; // I_16x16
     if (intra) type = isI4x4Mb(mb) ? 0 : 2; // I_4x4 / I_16x16
     else if (bFrame()) {
         if (bIsSkip(mb)) type = 18;       // B_SKIP
         else if (bIsDirect(mb)) type = 7; // B_DIRECT
-        else type = 8;                   // current B_L0_L0 milestone
+        else if (explicitB && shape == 1u) type = 17; // B_8x8
+        else if (explicitB && shape == 0u) {
+            const bool l0 = bList0Enabled(mb, 0u);
+            const bool l1 = bList1Enabled(mb, 0u);
+            type = l0 && l1 ? 16 : l1 ? 12 : 8; // B_BI_BI / B_L1_L1 / B_L0_L0
+        } else if (explicitB) {
+            // x264 analyse.c: B_L0_L0 + 3*list_class(partition0)
+            //                  + list_class(partition1), with L0/L1/BI = 0/1/2.
+            const uint first = shape == 2u ? 5u : 7u;
+            const bool l00 = bList0Enabled(mb, first);
+            const bool l01 = bList1Enabled(mb, first);
+            const bool l10 = bList0Enabled(mb, first + 1u);
+            const bool l11 = bList1Enabled(mb, first + 1u);
+            const int c0 = l00 && l01 ? 2 : l01 ? 1 : 0;
+            const int c1 = l10 && l11 ? 2 : l11 ? 1 : 0;
+            type = 8 + 3 * c0 + c1;
+        } else type = 8;                   // current B_L0_L0 milestone
     } else if ((matches[matchBase].mode & 0x80000000u) != 0u || bIsSkip(mb)) {
         type = 6; // P_SKIP
     } else if (shape == 1u) {
@@ -123,6 +175,7 @@ void writeMotionHistory(uint mb) {
         type = 4; // P_L0
     }
     const bool directHistory = bFrame() && type == 7 && directRecordAvailable(mb);
+    const bool explicitHistory = explicitB && type >= 8 && type <= 17;
     const int partitionType = directHistory ? directRecordPartition(mb) :
                               intra || shape == 0u ? 16 :
                               shape == 1u ? 13 : shape == 2u ? 14 : 15;
@@ -134,11 +187,16 @@ void writeMotionHistory(uint mb) {
             int ref = -1;
             if (directHistory) {
                 ref = directRecordRef(mb, list, quadrant);
-            } else if (!intra && (!bFrame() || type == 8)) {
+            } else if (!intra && (!bFrame() || type == 8 || explicitHistory)) {
                 const int bx = (quadrant & 1) * 2;
                 const int by = (quadrant >> 1) * 2;
                 const uint part = partitionSlot(shape, 0, bx, by);
-                ref = list == 0 ? int(partitionReferenceIndex(mb, part)) : -1;
+                if (list == 0) {
+                    ref = explicitHistory && !bList0Enabled(mb, part) ? -1
+                                                                   : int(partitionReferenceIndex(mb, part));
+                } else if (explicitHistory) {
+                    ref = bList1Enabled(mb, part) ? bMotionRef(mb, 1, part) : -1;
+                }
             }
             refWords[list] |= (uint(ref) & 255u) << (8u * uint(quadrant));
         }
@@ -150,11 +208,12 @@ void writeMotionHistory(uint mb) {
             ivec2 mv = ivec2(0);
             if (directHistory) {
                 mv = directRecordMv(mb, list, block);
-            } else if (!intra && (!bFrame() || type == 8)) {
+            } else if (!intra && (!bFrame() || type == 8 || explicitHistory)) {
                 const int bx = block & 3;
                 const int by = block >> 2;
                 const uint part = partitionSlot(shape, 0, bx, by);
                 if (list == 0) mv = matches[matchBase + part].mv;
+                else if (explicitHistory && bList1Enabled(mb, part)) mv = bMotionMv(mb, 1, part);
             }
             historySetWord(base + 3u + uint(list) * 16u + uint(block), historyPackMv(mv));
         }

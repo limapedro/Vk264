@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Frame {
+    uint mbWidth, mbHeight, references, referenceStrideWords;
+    uint plane, blockX, blockY, partitioned, shape, x, y;
+} pc;
+
+struct MotionMatch { ivec2 mv; uint cost; uint mode; };
+layout(std430, binding = 0) buffer Motion { MotionMatch matches[]; };
+layout(std430, binding = 1) buffer BAux { uint bWords[]; };
+layout(std430, binding = 2) buffer Output { uint predictionOutput[]; };
+
+const uint MATCH_STRIDE = 9u;
+const uint bList0Flag = 1u << 16u;
+const uint bList1Flag = 1u << 17u;
+const uint bExplicitFlag = 1u << 18u;
+const uint bMotionNoRef = 1u << 19u;
+
+uint partitionReferenceIndex(uint mb, uint slot) {
+    return (matches[MATCH_STRIDE * mb + slot].mode >> 1u) & 15u;
+}
+uint partitionSlot(uint shape, int plane, int blockX, int blockY) {
+    if (shape == 1u) return plane == 0 ? 1u + uint((blockX >> 1) + 2 * (blockY >> 1)) : 1u + uint(blockY * 2 + blockX);
+    if (shape == 2u) return 5u + uint(plane == 0 ? (blockY >> 1) : blockY);
+    if (shape == 3u) return 7u + uint(plane == 0 ? (blockX >> 1) : blockX);
+    return 0u;
+}
+
+// Minimal B-only shims for the real history writer.  The production shader
+// supplies these from layout.glsl; this harness keeps its small ABI.
+bool isIntraMb(uint mb) { return false; }
+uint partitionShape(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 12u) & 3u; }
+bool bIsSkip(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 9u)) != 0u; }
+bool bIsDirect(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 8u)) != 0u; }
+bool isI4x4Mb(uint mb) { return false; }
+bool bFrame() { return true; }
+bool bExplicitMotion(uint mb) { return (matches[MATCH_STRIDE * mb].mode & bExplicitFlag) != 0u; }
+
+#include "history.glsl"
+
+uint bMetaBase() { return 16u + pc.mbWidth * pc.mbHeight; }
+uint bReferenceCount(int list) { return bWords[bMetaBase() + uint(list)]; }
+uint bReferenceSlot(int list, int index) {
+    return bWords[bMetaBase() + 2u + uint(list) * 16u + uint(index)];
+}
+int bBipredWeight(int ref0, int ref1) {
+    return int(bWords[bMetaBase() + 68u + uint(ref0) * 16u + uint(ref1)]);
+}
+uint bReferenceAddress(int list, int ref) {
+    return bReferenceSlot(list, ref) * pc.referenceStrideWords;
+}
+
+// Synthetic integer reference samples make the expected weighting and slot
+// selection independently reproducible on the CPU.
+int prediction(int plane, ivec2 xy, ivec2 mv, uint address) {
+    return clamp(int(address) + mv.x * 3 + mv.y * 5 + plane * 11 + xy.x + 2 * xy.y, 0, 255);
+}
+
+#include "b_prediction.glsl"
+
+void main() {
+    const uint mb = gl_GlobalInvocationID.x;
+    if (mb >= pc.mbWidth * pc.mbHeight) return;
+    predictionOutput[mb] = uint(bPredictionSample(int(pc.plane), ivec2(int(pc.x), int(pc.y)), mb,
+                                       int(pc.blockX), int(pc.blockY), pc.partitioned != 0u, pc.shape));
+    if (mb + 1u == pc.mbWidth * pc.mbHeight) writeMotionHistory(mb);
+}

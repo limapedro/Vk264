@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "layout.glsl"
 #include "history.glsl"
+#include "b_prediction.glsl"
 #include "transform.glsl"
 #include "rdcost.glsl"
 #include "cabac_tables.glsl"
@@ -1446,10 +1447,13 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         ivec2 mv = mbIntra ? ivec2(0) : matches[matchIndex].mv;
         uint ref = mbIntra ? 0u : partitionReferenceIndex(mb, matchIndex - matchBase);
         const bool directMb = bWaveMode() && directRecordAvailable(mb);
+        const bool explicitB = bFrame() && !directMb && bExplicitMotion(mb);
         // Legacy B milestone: every B macroblock is B_L0_16x16 with a zero
-        // motion vector.  The opt-in wave path instead consumes direct records.
-        uint address = bFrame() && !directMb ? bList0() : (ref == 0u ? pc.previousWords : referenceOffset(ref));
-        if (bFrame() && !directMb) mv = ivec2(0);
+        // motion vector.  The opt-in wave path consumes direct records, while
+        // explicit B records use their ordered L0/L1 references and MVs.
+        uint address = bFrame() && !directMb && !explicitB ? bList0()
+                                                          : (ref == 0u ? pc.previousWords : referenceOffset(ref));
+        if (bFrame() && !directMb && !explicitB) mv = ivec2(0);
         for (int y = 0; y < 4; ++y) {
             ivec4 residual;
             for (int x = 0; x < 4; ++x) {
@@ -1457,6 +1461,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 int p = mbIntra ? (plane == 0 ? predictI16(chosenMode, blockX * 4 + x, blockY * 4 + y)
                                            : predictChroma(chosenChromaMode, plane - 1, blockX * 4 + x, blockY * 4 + y))
                               : directMb ? bDirectPrediction(plane, xy, mb, blockX, blockY)
+                              : explicitB ? bPredictionSample(plane, xy, mb, blockX, blockY, partitioned, uint(partShape))
                               : prediction(plane, xy, mv, address);
                 predicted[y][x] = p;
                 residual[x] = srcPixel(plane, xy) - p;
@@ -1785,9 +1790,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }
         const bool directMb = bWaveMode() && directRecordAvailable(mb);
-        if (!directMb)
-            matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
-                                             : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
+        const bool explicitBMode = bFrame() && bExplicitMotion(mb);
+        if (!directMb) {
+            uint mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
+                               : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
+            if (explicitBMode)
+                mode |= matches[matchBase].mode & (bList0Flag | bList1Flag | bExplicitFlag);
+            matches[matchBase].mode = mode;
+        }
         // Wave26 chroma: never discard chroma coefficients the quantizer
         // produced.  The legacy rdBitCost screen above (which still sets the
         // skip tradeoff) was pricing a chroma AC block near its full syntax

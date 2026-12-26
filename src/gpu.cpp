@@ -373,11 +373,14 @@ struct EncoderGpu::Impl {
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
         const VkDeviceSize vectorEntries = mbCount * (10 + c.references);
         // 36 packed words per MB = 9 MotionMatch entries.  Reserve history
-        // for anchors plus the B scratch slot, and one direct-result record
-        // for the current picture.
+        // for anchors plus the B scratch slot, one direct-result record for
+        // the current picture, and an appended 9-entry B-L1 region per MB.
+        // The B region is deliberately after all existing records so the
+        // established history/direct offsets remain stable.
         const VkDeviceSize historyEntries = VkDeviceSize(c.references + 2) * mbCount * 9;
         const VkDeviceSize directEntries = mbCount * 9;
-        createBuffer(Vectors, (vectorEntries + historyEntries + directEntries) * 16, storage | transferSrc, deviceMemory); // matches/seeds/mirror + history + direct results
+        const VkDeviceSize bMotionEntries = mbCount * 9;
+        createBuffer(Vectors, (vectorEntries + historyEntries + directEntries + bMotionEntries) * 16, storage | transferSrc, deviceMemory); // matches/seeds/mirror + history + direct + B-L1 results
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, (paired || parityCabacPartitions) ? mbCount * 8 : 8, storage, deviceMemory);

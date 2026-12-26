@@ -105,6 +105,14 @@ uint partitionSlot(uint shape, int plane, int blockX, int blockY) {
 }
 bool bIsSkip(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 9u)) != 0u; }
 bool bIsDirect(uint mb) { return (matches[MATCH_STRIDE * mb].mode & (1u << 8u)) != 0u; }
+// Explicit B motion uses otherwise-free high mode bits.  The flags are
+// repeated on each partition slot so B_8x8 and 16x8/8x16 records can describe
+// different list usage in different regions.  They are never emitted for P/I.
+const uint bList0Flag = 1u << 16u;
+const uint bList1Flag = 1u << 17u;
+const uint bExplicitFlag = 1u << 18u;
+const uint bMotionNoRef = 1u << 19u;
+bool bExplicitMotion(uint mb) { return (matches[MATCH_STRIDE * mb].mode & bExplicitFlag) != 0u; }
 
 const uint sliceWidth = 64u;
 const uint maxPairedSliceMbs = 512u; // up to four rows of 128 macroblocks (or two of 256)

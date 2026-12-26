@@ -1759,6 +1759,23 @@
     "ctest": "x264_b_direct_upstream_parity and x264_motion_bidir_parity passed; all non-golden tests and both golden suites passed",
     "note": "Component-level upstream-C/GPU evidence only. It does not establish B L0/L1/BI encoder RD, CABAC, multi-B/BREF integration, default medium, or full preset parity."
   },
+  "b_explicit_prediction": {
+    "status": "component_gpu_oracle_pass",
+    "full_medium_parity": false,
+    "production_motion_analysis_integration": false,
+    "checks": 25,
+    "failures": 0,
+    "coverage": [
+      "L0-only and L1-only prediction",
+      "implicit bipred weighting",
+      "invalid-list fallback",
+      "partition and chroma slot selection",
+      "appended L1 motion-record addressing",
+      "B_BI_BI, B_L1_L1, and B_8x8 history serialization"
+    ],
+    "regression": "53 non-golden root tests and both golden suites passed; constrained B-wave stream and reconstruction remained byte-identical in wave and exact-serial modes",
+    "note": "Component-level explicit B prediction/history evidence only. Production motion analysis does not emit the explicit-B flags yet; B RD, CAVLC/CABAC B syntax, multi-B/BREF integration, default medium, and full preset parity remain open."
+  },
   "b_wave_smoke": {
     "status": "constrained_integration_checkpoint",
     "full_medium_parity": false,
