@@ -6,6 +6,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Parameters needed to reproduce x264 core 164's fixed-QP early-preset
@@ -24,6 +25,11 @@ struct ParitySeiOptions {
     std::uint32_t fpsNumerator = 25;
     std::uint32_t fpsDenominator = 1;
     std::uint32_t initialQp = 30;
+    // Optional overrides for profiles whose option dump is not one of the
+    // original ultrafast/superfast/veryfast presets.
+    std::string_view analyse;
+    std::string_view me;
+    std::uint32_t trellis = 0;
 };
 
 inline std::string paritySeiHex(std::uint32_t value) {
@@ -37,15 +43,18 @@ inline std::string parityOptionString(const ParitySeiOptions& p) {
     const std::uint32_t fps = p.fpsDenominator ? p.fpsNumerator / p.fpsDenominator : 0u;
     std::uint32_t keyintMin = std::min(p.gop / 10u, fps);
     keyintMin = std::max(1u, std::min(keyintMin, p.gop / 2u + 1u));
+    const std::string analyse = !p.analyse.empty() ? std::string(p.analyse) :
+        (p.veryfast ? "0x1:0x111" : (p.superfast ? "0x1:0x1" : "0:0"));
+    const std::string me = !p.me.empty() ? std::string(p.me) : (p.veryfast ? "hex" : "dia");
     std::ostringstream out;
     out << "cabac=" << (p.cabac ? 1 : 0)
         << " ref=" << p.references
         << " deblock=" << (p.deblock ? 1 : 0) << ":0:0"
-        << " analyse=" << (p.veryfast ? "0x1:0x111" : (p.superfast ? "0x1:0x1" : "0:0"))
-        << " me=" << (p.veryfast ? "hex" : "dia") << " subme=" << p.subme
+        << " analyse=" << analyse
+        << " me=" << me << " subme=" << p.subme
         << " psy=1 psy_rd=" << (p.pureUltrafast ? "1.00:0.00" : "0.00:0.00")
         << " mixed_ref=0 me_range=16 chroma_me=1"
-        << " trellis=0 8x8dct=0 cqm=0 deadzone=21,11 fast_pskip=1"
+        << " trellis=" << p.trellis << " 8x8dct=0 cqm=0 deadzone=21,11 fast_pskip=1"
         << " chroma_qp_offset=0 threads=1 lookahead_threads=1 sliced_threads=0"
         << " nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0"
         << " bframes=0 weightp=0"

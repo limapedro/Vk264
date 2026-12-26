@@ -246,7 +246,7 @@ void vfP16Candidates(uint mb, out ivec2 candidates[8], out int count) {
             if (ti == 1 && mbx + 1u >= pc.mbWidth) continue;
             if (ti == 2 && mby + 1u >= pc.mbHeight) continue;
             uint ridx = mb + uint(tof[ti].x) + uint(tof[ti].y) * pc.mbWidth;
-            candidates[count++] = matches[10u * pc.mbWidth * pc.mbHeight + ridx].mv;
+            candidates[count++] = matches[parityPreviousMirrorIndex() + ridx].mv;
         }
     }
     for (int i = count; i < 8; ++i) candidates[i] = ivec2(0);

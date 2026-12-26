@@ -35,9 +35,9 @@
     },
     {
       "name": "faster",
-      "status": "not_started",
+      "status": "in_progress",
       "verified": false,
-      "note": "Requires refs=2 and subme=4"
+      "note": "6 constrained P16 cases per scheduler pass (QP 22/30/38, CAVLC/CABAC) match full x264 streams; full P8x8/trellis/default features and broader corpus remain pending"
     },
     {
       "name": "fast",
@@ -95,7 +95,7 @@
       "name": "Early preset ladder",
       "status": "in_progress",
       "verified": false,
-      "note": "Ultrafast constrained/pure-default and superfast constrained serial/wave golden suites pass with expanded QP and corpus coverage; broader corpus/CI verification remains open"
+      "note": "Ultrafast constrained/pure-default, superfast constrained, and faster constrained P16 serial/wave golden suites pass with expanded QP and corpus coverage; broader corpus/CI verification remains open"
     },
     {
       "id": "P3",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default and superfast constrained profiles have expanded byte-exact evidence; pure superfast defaults and the default partitioned P wave/count scheduler remain open. Broader corpus diversity and CI reference regeneration are still required."
+  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default, superfast constrained, and faster constrained P16 profiles have expanded byte-exact serial/wave evidence; pure superfast defaults, full normal faster features, and the default partitioned P wave/count scheduler remain open. Broader corpus diversity and CI reference regeneration are still required."
 }

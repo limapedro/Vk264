@@ -211,6 +211,16 @@ void testParitySei() {
     const std::string veryfast = parityOptionString(options);
     check(veryfast.find("analyse=0x1:0x111") != std::string::npos, "veryfast analyse flags");
     check(veryfast.find("me=hex subme=2") != std::string::npos, "veryfast HEX and subme option string");
+    ParitySeiOptions faster;
+    faster.references = 2;
+    faster.subme = 4;
+    faster.analyse = "0x1:0x1";
+    faster.me = "hex";
+    const std::string fasterOptions = parityOptionString(faster);
+    check(fasterOptions.find("ref=2") != std::string::npos, "faster reference option string");
+    check(fasterOptions.find("analyse=0x1:0x1 me=hex subme=4") != std::string::npos,
+          "faster P16 HEX/subme option string");
+    check(fasterOptions.find("trellis=0") != std::string::npos, "faster constrained trellis option string");
 
     const auto sei = makeParitySeiNal(ParitySeiOptions{});
     check(sei.size() > 16 && static_cast<unsigned char>(sei[3]) == 6, "SEI NAL header");

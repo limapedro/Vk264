@@ -538,11 +538,15 @@ static int runMain(int argc, char** argv) try {
     if (parityDefaultStream) config.aq |= 1u << 31;
     finalizeFrameConfig(config);
     std::vector<char> paritySei;
+    const bool fasterP16Parity = parityFlag && intra46Flag && paritySubme == 4u &&
+        config.references == 2u && config.partitions == 0u && trellis == 0u && !parityDefaultStream;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
-        config.targetBits == 0u && !(config.aq & 1u) && config.references == 1u &&
+        config.targetBits == 0u && !(config.aq & 1u) &&
+        (config.references == 1u || fasterP16Parity) &&
         config.subpel == 0u && config.deblock == 0u &&
         (config.partitions == 0u || (intra46Flag && paritySubme == 2u)) &&
-        ((!intra46Flag && paritySubme == 0u) || (intra46Flag && (paritySubme == 1u || paritySubme == 2u)));
+        ((!intra46Flag && paritySubme == 0u) ||
+         (intra46Flag && (paritySubme == 1u || paritySubme == 2u)) || fasterP16Parity);
     if (earlyParitySei) {
         ParitySeiOptions options;
         options.cabac = cabac;
@@ -555,6 +559,11 @@ static int runMain(int argc, char** argv) try {
         options.references = config.references;
         options.deblock = config.deblock;
         options.subme = paritySubme;
+        if (fasterP16Parity) {
+            options.analyse = "0x1:0x1";
+            options.me = "hex";
+            options.trellis = 0;
+        }
         options.gop = config.gop;
         options.fpsNumerator = config.fpsNumerator;
         options.fpsDenominator = config.fpsDenominator;

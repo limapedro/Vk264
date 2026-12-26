@@ -103,7 +103,7 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{}, paritySerial{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
@@ -144,7 +144,6 @@ struct EncoderGpu::Impl {
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
             if (repack) vkDestroyPipeline(device, repack, nullptr);
             if (parityCounts) vkDestroyPipeline(device, parityCounts, nullptr);
-            if (paritySerial) vkDestroyPipeline(device, paritySerial, nullptr);
             if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -370,7 +369,7 @@ struct EncoderGpu::Impl {
         // B side channel: 16 config words, host-written per picture.
         createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
-        createBuffer(Vectors, mbCount * 11 * 16, storage | transferSrc, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
+        createBuffer(Vectors, mbCount * (10 + c.references) * 16, storage | transferSrc, deviceMemory); // MATCH_STRIDE(9) + per-reference seeds + parity prev-frame ref0 mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
         createBuffer(QuarterLuma, mbCount * 16 * 4, storage, deviceMemory);
         createBuffer(Syntax, (paired || parityCabacPartitions) ? mbCount * 8 : 8, storage, deviceMemory);
@@ -467,11 +466,10 @@ struct EncoderGpu::Impl {
         // decision once a later P picture has enough intra neighbours.
         if ((c.aq & (1u << 22)) != 0u && (parallelCapable || c.partitions != 0u))
             parityCounts = makePipeline("parity_counts");
-        // The combined parity_serial shader can stall driver pipeline creation
-        // on some parity paths.  It remains opt-in; the standalone
-        // Motion/Residual wave scheduler is the default.
-        if ((c.aq & (1u << 22)) != 0u && envFlag("VK264_PARITY_SERIAL"))
-            paritySerial = makePipeline("parity_serial");
+        // Exact parity serial execution uses the standalone Motion and
+        // Residual pipelines, one macroblock per dispatch.  Do not create the
+        // combined parity_serial pipeline here: its large combined translation
+        // unit can stall driver pipeline creation on some Vulkan drivers.
 
         RT("init: pipelines done");
         auto commandPoolInfo = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -809,20 +807,20 @@ struct EncoderGpu::Impl {
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;
         if (parityP) {
-            if (paritySerial != VK_NULL_HANDLE) {
-                // Correctness-first raster scheduler. The combined shader
-                // finishes each MB before starting the next, so the fast-intra
-                // prefix count is exact without a fixed-point iteration.
-                constexpr std::uint32_t serialChunk = 64;
-                for (std::uint32_t first = 0; first < mbCount; first += serialChunk) {
+            if (envFlag("VK264_PARITY_SERIAL")) {
+                // Exact raster order without the combined shader.  Each
+                // standalone dispatch handles one MB; the host barrier makes
+                // its matches, coefficients and reconstruction visible before
+                // the next MB reads its neighbours.
+                for (std::uint32_t mb = 0; mb < mbCount; ++mb) {
                     FrameConfig serial = c;
                     serial.aq |= (1u << 30);
-                    serial.idrWave = first;
+                    serial.idrWave = mb;
                     vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                        0, sizeof(serial), &serial);
-                    dispatchPipeline(paritySerial, 1);
-                    // Keep raster order across chunk boundaries and make all
-                    // coefficient, match and reconstruction writes visible.
+                    dispatchPipeline(pipelines[Motion], 1);
+                    barrier(compute, write, compute, read | write);
+                    dispatchPipeline(pipelines[Residual], 1);
                     barrier(compute, write, compute, read | write);
                 }
             } else {
@@ -864,7 +862,12 @@ struct EncoderGpu::Impl {
         bool flatIntra = paired && c.flatIntra && !parity; // parity: x264 has no flat-intra conversion stage
         dispatch(FlatIntra, flatIntra ? c.sliceCount : 0);
         if (flatIntra) barrier(compute, write, compute, read | write);
-        bool mbFlags = paired || isB || cabacPartitions;
+        // Multi-reference parity P pictures need the DPB reference count even
+        // when their collapsed whole-frame layout did not enable the paired
+        // slice path.  Keep MbFlags ahead of entropy so slice headers and
+        // ref-index bins see the same active-reference count.
+        bool mbFlags = paired || isB || cabacPartitions ||
+                       (parity && !intra && !isB && c.references > 1u);
         dispatch(MbFlags, mbFlags ? c.sliceCount : 0);
         if (mbFlags) barrier(compute, write, compute, read | write);
         dispatchDeblock(c);
@@ -909,7 +912,7 @@ struct EncoderGpu::Impl {
             // Parity: snapshot this frame's mvr mirror (seed region) as the
             // previous frame's temporal-candidate source for the next frame.
             barrier(compute, write, transfer, VK_ACCESS_TRANSFER_READ_BIT);
-            VkBufferCopy region{VkDeviceSize(9) * mbCount * 16, VkDeviceSize(10) * mbCount * 16,
+            VkBufferCopy region{VkDeviceSize(9) * mbCount * 16, VkDeviceSize(9 + c.references) * mbCount * 16,
                                 VkDeviceSize(mbCount) * 16};
             vkCmdCopyBuffer(commands, buffers[Vectors].handle, buffers[Vectors].handle, 1, &region);
             barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);

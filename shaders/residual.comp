@@ -150,7 +150,11 @@ ivec2 interPredictorRd(uint mb, int ref, bool left, bool top) {
 // Neighbour MVs read here belong to this workgroup's slice in raster order
 // (left and the row above inside a paired-row band), so they are final.
 ivec2 skipPredictor(uint mb, bool left, bool top) {
-    if (parityMode() && parityWholeFrame()) {
+    if (parityMode() && (parityWholeFrame() ||
+        (pc.partitions == 0u && paritySubme() == 4u && pc.references > 1u))) {
+        // The subme=4 multi-reference path uses the same final-cache P-skip
+        // predictor as x264_mb_predict_mv_pskip, including ref-aware median
+        // selection and the unavailable/zero-neighbour rules.
         ivec2 predictor;
         vfPredictSkipFinal(mb, predictor);
         return predictor;
@@ -695,7 +699,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                                     (left && top && isIntraMb(mb - pc.mbWidth - 1u)) ||
                                     (topRight && isIntraMb(mb - pc.mbWidth + 1u));
                     bool prevP = pc.frameIndex >= 1u && (pc.frameIndex % pc.gop != 1u);
-                    bool refIntra = !prevP || (matches[10u * pc.mbWidth * pc.mbHeight + mb].mode & 1u) != 0u;
+                    bool refIntra = !prevP || (matches[parityPreviousMirrorIndex() + mb].mode & 1u) != 0u;
                     if (!anyIntra && !refIntra) {
                         uint cnt;
                         if (paritySerialMode()) {
@@ -718,6 +722,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                         fastIntra = !(mb < 3u * cnt);
                     }
                 }
+                int planeThreshold = 0x7fffffff;
+                if (fastIntra) {
+                    const int planeThreshLut[11] = int[11](2, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4);
+                    planeThreshold = (planeThreshLut[min(int(paritySubme()), 10)] *
+                                      int(matches[matchBase].cost)) >> 1;
+                }
                 for (int pi = 0; pi < np; ++pi) {
                     int mode = plist[pi];
                     if (fastIntra && mode == 3) continue;
@@ -739,12 +749,12 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     if (cost < bestCost) { bestCost = cost; best = mode; }
                 }
                 parityFastIntra = fastIntra;
-                i16ResiduePlane = (np == 4) && (!fastIntra || bestCost <= int(matches[matchBase].cost));
+                i16ResiduePlane = (np == 4) && (!fastIntra || bestCost <= planeThreshold);
                 // x264 fdec residue after i16 analysis (analyse.c:698-715):
                 // cat4 leaves DC (x3), then Plane if evaluated; cat<4 loop
                 // leaves its last listed mode.
                 i16ResidueMode = np == 4 ? (i16ResiduePlane ? 3 : 2) : plist[np - 1];
-                if (fastIntra && np == 4 && bestCost <= int(matches[matchBase].cost)) {
+                if (fastIntra && np == 4 && bestCost <= planeThreshold) {
                     int total = 0;
                     if (pc.subpel == 0u && !paritySatdMetric()) {
                         for (int i = 0; i < 16; ++i) total += sadModeCost[3][i];
@@ -861,6 +871,20 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                             (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
                             (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
                 bool pass = gate;
+                if (parityMode() && paritySubme() == 4u && pc.references > 1u) {
+                    // For subme>=3 x264 tries the P_SKIP probe from ref0's
+                    // completed in-search result, without requiring a skipped
+                    // neighbour.  The probe is gated by residual cost and by
+                    // proximity to the predicted skip MV (analyse.c:1296).
+                    uint seed = motionSeedIndexForRef(0u, mb);
+                    ivec2 searchMv = matches[seed].mv;
+                    ivec2 mvp;
+                    vfPredict16Final(mb, mvp);
+                    int searchMvCost = costMv(qp, searchMv.x - mvp.x) +
+                                       costMv(qp, searchMv.y - mvp.y);
+                    pass = matches[seed].cost - searchMvCost < 300 * lambdaQp(qp) &&
+                           abs(searchMv.x - skipMv.x) + abs(searchMv.y - skipMv.y) <= 1;
+                }
                 if (pass) {
                     int s = 0;
                     for (int i = 0; i < 16; ++i) s += decimateScoreShared(i * 16, false);
@@ -1695,7 +1719,8 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         if (parityMode() && parityProbeSkip) {
             // master: analyse.c:3026-3027 skip_analysis zeroes mvr for
             // probe-skipped MBs (ME candidates of later MBs read mvr).
-            matches[motionSeedIndex(mb)] = MotionMatch(ivec2(0), 0u, 0u);
+            for (uint ref = 0u; ref < motionSeedCount(); ++ref)
+                matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }
         matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)
                                          : (ref << 1u) | uint(partitioned) | (uint(partShape) << 12u);
@@ -1876,7 +1901,7 @@ void main() {
         // wave path remains available for the original parallel scheduler.
         uint mb;
         if (paritySerialMode()) {
-            mb = paritySerialMb;
+            mb = paritySerialIndex();
         } else {
             uint wave = residualWave();
             uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;

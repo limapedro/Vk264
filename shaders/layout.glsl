@@ -136,6 +136,16 @@ bool paritySatdMetric() { return parityMode() && paritySubme() >= 2u; }
 // shader uses this flag and a shared MB index for true raster-order execution.
 shared uint paritySerialMb;
 bool paritySerialMode() { return (pc.aq & (1u << 30u)) != 0u; }
+// The combined serial shader publishes its MB through shared memory.  The
+// standalone Motion/Residual pipelines instead receive one MB per dispatch in
+// pc.idrWave; keeping both entry points here avoids a second shader variant.
+uint paritySerialIndex() {
+#ifdef VK264_PARITY_SERIAL_INCLUDE
+    return paritySerialMb;
+#else
+    return pc.idrWave;
+#endif
+}
 // SHADER: IDR pictures use one entire-frame slice (gpu.cpp sets sliceCount=1)
 // so that reconstructed above/above-left samples are in the same slice and can
 // legally drive directional 16x16 prediction.  See x264 common/macroblock.c:
@@ -218,7 +228,14 @@ uint offsetInPair(uint mb) { return mb % (pc.sliceRows * pc.mbWidth); }
 ivec2 medianMv(ivec2 a, ivec2 b, ivec2 c) { return min(max(a, b), max(min(a, b), c)); }
 bool spatialMotion() { return pc.partitions == 0u && pc.subpel != 0u && pc.motionRadius >= 4u; }
 int hierarchicalMotionLimit() { return int(pc.motionRadius) * (pc.satdCandidates >= 4u ? 16 : 8); }
-uint motionSeedIndex(uint mb) { return MATCH_STRIDE * pc.mbWidth * pc.mbHeight + mb; }
+uint motionSeedCount() { return max(pc.references, 1u); }
+uint motionSeedIndexForRef(uint ref, uint mb) {
+    return MATCH_STRIDE * pc.mbWidth * pc.mbHeight + ref * pc.mbWidth * pc.mbHeight + mb;
+}
+uint parityPreviousMirrorIndex() {
+    return (MATCH_STRIDE + motionSeedCount()) * pc.mbWidth * pc.mbHeight;
+}
+uint motionSeedIndex(uint mb) { return motionSeedIndexForRef(0u, mb); }
 uint referenceIndex(uint mb) { return (matches[MATCH_STRIDE * mb].mode >> 1u) & 15u; }
 bool isIntraMb(uint mb) { return (matches[MATCH_STRIDE * mb].mode & mbIntraMode) != 0u; }
 // SHADER: H.264 table 7-11 / x264 encoder/cavlc.c:310-311 encode the I16x16

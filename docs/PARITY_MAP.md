@@ -27,7 +27,7 @@ A decode-clean stream or a matching average bitrate is **not** sufficient for by
 - Vendored reference snapshot in this tree: `c24e06c2e184345ceb33eb20a15d1024d9fd3497` (`x264-vulkan/UPSTREAM-REVISION`).
 - Canonical reference for this effort: the vendored `x264-vulkan` snapshot at `c24e06c2e184345ceb33eb20a15d1024d9fd3497`, which identifies itself as x264 core 164. The installed FFmpeg uses core 165 and is not substituted for this reference. CI golden regeneration remains a separate gate.
 - Each increment gets its own branch and PR. Merge only after the relevant build, unit, reconstruction, determinism, and golden-stream checks pass.
-- The Hilbert parity implementation and core-164 settings SEI are integrated on `vibe/hilbert-parity-integration` and have been rerun here. Expanded pinned suites pass in both serial and wave modes: 24 cases per mode, including 14 ultrafast cases (constrained and pure-default) and six superfast constrained cases, plus level 1.1/3.0 pure-default streams. Separate 18-case ultrafast and superfast short QP matrices and an eight-case superfast diverse-corpus matrix also pass. Broader corpus and CI reference regeneration remain required before marking presets verified.
+- The Hilbert parity implementation and core-164 settings SEI are integrated on `vibe/hilbert-parity-integration` and have been rerun here. Expanded pinned suites pass in both serial and wave modes: 30 cases per mode, including 14 ultrafast cases (constrained and pure-default), six superfast constrained cases, and six constrained faster P16 cases, plus level 1.1/3.0 pure-default streams. Separate 18-case ultrafast and superfast short QP matrices and an eight-case superfast diverse-corpus matrix also pass. Broader corpus and CI reference regeneration remain required before marking presets verified.
 - `harness/parity.py` is the reusable fixed-QP matrix runner and Annex-B comparator. It reports full and SEI-stripped hashes, first byte/NAL differences, clean decode, reconstruction, and deterministic repeats. `docs/parity-evidence.json` records the retained early/long cases and the expanded serial/wave suite metadata.
 
 ## 3. Preset matrix
@@ -39,7 +39,7 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 | ultrafast | 1 ref, DIA, subme 0, no B, no deblock, CAVLC by default; CABAC variant | Constrained parity profile plus `--parity-default 1` pure-default AUD/level/SEI mode; expanded serial/wave goldens pass | in progress; CLI preset alias, broader corpus and CI verification pending |
 | superfast | 1 ref, DIA, subme 1, intra 4x4/8x8 analysis, no 8x8 DCT/deblock/AQ/B/weighted pred in the constrained reference | Constrained I4x4/subme=1 profile; expanded serial/wave goldens, short QP and diverse-corpus checks pass | in progress; pure-default features, CLI alias and CI verification pending |
 | veryfast | subme 2, lookahead 10, CABAC and default feature set | subme=2 HEX and partitioned analysis integrated; CAVLC and CABAC byte-exact checkpoints through 120 frames pass | in progress; broader QP/corpus verification pending |
-| faster | 2 refs, subme 4, lookahead 20 | Not implemented as a preset | not started |
+| faster | 2 refs, subme 4, lookahead 20 | Constrained P16 refs=2/subme=4 HEX profile; six QP/entropy goldens pass in serial and wave modes | in progress; full P8x8 analysis, trellis=1, default features and broader corpus pending |
 | fast | 2 refs, subme 6, lookahead 30, weighted prediction simple | Vk264 `fast` has refs 2 but different radius/entropy/decision behavior | in progress, not parity-verified |
 | medium | x264 defaults: 3 refs, subme 7, B3, lookahead 40, trellis 1, AQ, MB-tree | Vk264 `medium` has refs 3 and restricted CABAC | in progress, not parity-verified |
 | slow | 5 refs, subme 8, direct auto, trellis 2, lookahead 50 | Vk264 `slow` has refs 5 and restricted CABAC | in progress, not parity-verified |
@@ -49,7 +49,7 @@ x264 preset names: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medi
 
 The existing four Vk264 names are not a substitute for this matrix. A same-name comparison is only one part of the work; the final CLI must expose the same preset names and semantics as x264.
 
-Scheduler caveat: the default partitioned P wave/count path is a bounded heuristic, not a convergence proof on arbitrary content. The exact raster scheduler remains available with `VK264_PARITY_SERIAL=1`; full-preset parity is not claimed until that path and broader content are gated. CABAC framing normalization preserves length-delimited zero payload bytes. The committed 194x130 GOP4 and 640x360@30 GOP4 golden suites also cover veryfast CAVLC/CABAC and level-dependent MV ranges at levels 1.1 and 3.0.
+Scheduler caveat: the default partitioned P wave/count path is a bounded heuristic, not a convergence proof on arbitrary content. The exact raster scheduler is available with `VK264_PARITY_SERIAL=1` and now dispatches the standalone Motion and Residual pipelines one macroblock at a time, avoiding the combined-shader pipeline-creation stall. Full-preset parity is not claimed until broader content is gated. CABAC framing normalization preserves length-delimited zero payload bytes. The committed 194x130 GOP4 and 640x360@30 GOP4 golden suites also cover veryfast CAVLC/CABAC and level-dependent MV ranges at levels 1.1 and 3.0.
 
 ## 4. Work packages
 

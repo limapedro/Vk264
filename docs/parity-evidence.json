@@ -32,7 +32,7 @@
     "build": "x264 core 164",
     "status": "canonical source revision pinned; retained local core-164 golden streams used for this matrix"
   },
-  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles and the superfast constrained profile pass expanded pinned serial/wave suites and short QP matrices. Superfast pure defaults still require B-frames, 8x8 DCT, deblocking, weighted prediction, and other default features; they are not claimed as parity-complete. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
+  "policy": "Full Annex-B and SEI-stripped comparisons are reported. Ultrafast constrained and pure-default profiles, the superfast constrained profile, and the constrained faster P16 profile pass expanded pinned serial/wave suites and short QP matrices. Superfast pure defaults still require B-frames, 8x8 DCT, deblocking, weighted prediction, and other default features; full normal faster P8x8/trellis/default behavior is also not claimed. No preset is marked fully verified until broader corpus and CI reference-regeneration gates pass.",
   "summary": {
     "cases": 26,
     "full_byte_identical": 26,
@@ -1074,18 +1074,34 @@
   },
   "expanded_golden_suites": {
     "harness": "harness/parity_serial_golden.py",
-    "cases_per_mode": 24,
+    "cases_per_mode": 30,
     "ultrafast_cases_per_mode": 14,
     "superfast_cases_per_mode": 6,
+    "faster_p16_cases_per_mode": 6,
     "pure_ultrafast_cases_per_mode": 8,
     "serial": {
       "exit_code": 0,
-      "output": "build/parity/superfast-golden-serial"
+      "output": "build/parity/faster-golden-serial"
     },
     "wave": {
       "exit_code": 0,
-      "output": "build/parity/superfast-golden-wave"
+      "output": "build/parity/faster-golden-wave"
     }
+  },
+  "faster_p16_matrix": {
+    "cases": 6,
+    "all_ok": true,
+    "serial": true,
+    "wave": true,
+    "fixture": "194x130 deterministic motion; 6 frames; GOP 4; refs=2; subme=4; P16-only; deblock=0; CAVLC/CABAC",
+    "cases_detail": [
+      { "entropy": "cavlc", "qp": 22, "bytes": 36466, "sha256": "b2c8738c25b208775d26dda8e16554ca521768bc74527ae923d77ba14d77c098" },
+      { "entropy": "cabac", "qp": 22, "bytes": 25346, "sha256": "d69956d71d8ba2c6f81171b04dcc504d7226cdb97c7aeb13397203f40ece312c" },
+      { "entropy": "cavlc", "qp": 30, "bytes": 23202, "sha256": "1d481d4b9cc4003d5386e94eefd0e3b15dc01b27df4f5ce193cb71c1d8dd9a64" },
+      { "entropy": "cabac", "qp": 30, "bytes": 17805, "sha256": "698bed53d6e7018c824ca5f4fb3d3eb05074571f1c5c41fd4a5e7b790ef99cfb" },
+      { "entropy": "cavlc", "qp": 38, "bytes": 14029, "sha256": "15213bb3802005b9cfa75cd1fbf3655e6053a44ff444c0be43a0497777e7d691" },
+      { "entropy": "cabac", "qp": 38, "bytes": 11948, "sha256": "099863692e1054a3d42aeb94ac259b21f361cf0756d6037af09c85e860f73cb8" }
+    ]
   },
   "superfast_short_matrix": {
     "cases": 18,

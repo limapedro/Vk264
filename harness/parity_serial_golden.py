@@ -8,7 +8,8 @@ scene-cut, AQ, weighted prediction, 8x8 DCT or deblocking. The veryfast cases
 also pin partitioned P analysis and level-dependent MV ranges at levels 1.1
 and 3.0. Ultrafast cases pin QP 22/30/38 with IDR and P pictures in both
 constrained and pure default-stream modes. Superfast cases pin the same QP
-sweep for the constrained profile.
+sweep for the constrained profile. Faster cases pin the constrained P16-only
+refs=2/subme=4 profile for QP 22/30/38 in both entropy modes.
 """
 from __future__ import annotations
 
@@ -59,19 +60,30 @@ SUPERFAST_QP_EXPECTED = {
     ("cavlc", 38): (14401, "5e27842cf829ec9344f626a054df5ac0b63e8d60ef45617a307f02446a4b16f3"),
     ("cabac", 38): (12702, "299c373c03c96c3445908698c7a9ea58d7f406f74c78c3a10ef6f433c3e7c99a"),
 }
+FASTER_QP_EXPECTED = {
+    ("cavlc", 22): (36466, "b2c8738c25b208775d26dda8e16554ca521768bc74527ae923d77ba14d77c098"),
+    ("cabac", 22): (25346, "d69956d71d8ba2c6f81171b04dcc504d7226cdb97c7aeb13397203f40ece312c"),
+    ("cavlc", 30): (23202, "1d481d4b9cc4003d5386e94eefd0e3b15dc01b27df4f5ce193cb71c1d8dd9a64"),
+    ("cabac", 30): (17805, "698bed53d6e7018c824ca5f4fb3d3eb05074571f1c5c41fd4a5e7b790ef99cfb"),
+    ("cavlc", 38): (14029, "15213bb3802005b9cfa75cd1fbf3655e6053a44ff444c0be43a0497777e7d691"),
+    ("cabac", 38): (11948, "099863692e1054a3d42aeb94ac259b21f361cf0756d6037af09c85e860f73cb8"),
+}
 
 
 def encoder_command(args, source: Path, stream: Path, preset: str, entropy: str,
                     recon: Path | None = None, width=WIDTH, height=HEIGHT,
                     frames=FRAMES, fps=FPS, qp=QP, gop=GOP):
+    reference_count = "2" if preset == "faster" else "1"
     command = [args.encoder, source, stream, width, height, frames, fps,
-               "--preset", "fast", "--ref", "1", "--deblock", "0", "--subpel", "0",
+               "--preset", "fast", "--ref", reference_count, "--deblock", "0", "--subpel", "0",
                "--parity", "1", "--qp", qp, "--gop", gop,
                "--cabac", "1" if entropy == "cabac" else "0"]
     if preset == "ultrafast-pure":
         command += ["--parity-default", "1"]
     if preset == "superfast":
         command += ["--intra46", "1", "--psubme", "1"]
+    if preset == "faster":
+        command += ["--intra46", "1", "--psubme", "4"]
     if preset == "veryfast":
         command += ["--parity-default", "1", "--intra46", "1", "--psubme", "2",
                     "--partitions", "1", "--p-slice-rows", "2"]
@@ -137,6 +149,9 @@ def main():
         for (entropy, qp), expected in SUPERFAST_QP_EXPECTED.items():
             config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
             run_case(args, root, source, config, "superfast", entropy, expected, label=f"qp{qp}")
+        for (entropy, qp), expected in FASTER_QP_EXPECTED.items():
+            config = (WIDTH, HEIGHT, FRAMES, FPS, str(qp), GOP)
+            run_case(args, root, source, config, "faster", entropy, expected, label=f"qp{qp}")
         level30_source = root / "input-level30.yuv"
         make_source(level30_source, *LEVEL30_CONFIG[:3], "motion")
         for (preset, entropy), expected in LEVEL30_EXPECTED.items():

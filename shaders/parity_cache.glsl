@@ -20,7 +20,7 @@ void vfExternalValue(uint nmb, int rx, int ry, out ivec2 mv, out int ref) {
     else if (shape == 2u) slot = 5u + uint(ry >> 1);
     else if (shape == 3u) slot = 7u + uint(rx >> 1);
     mv = matches[base + slot].mv;
-    ref = 0;
+    ref = int(referenceIndex(nmb));
 }
 
 void vfCacheValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
@@ -65,7 +65,7 @@ void vfFinalValue(uint mb, int nx, int ny, out ivec2 mv, out int ref) {
     else if (shape == 2u) slot = 5u + uint(ry >> 1);
     else if (shape == 3u) slot = 7u + uint(rx >> 1);
     mv = matches[base + slot].mv;
-    ref = 0;
+    ref = int(referenceIndex(nmb));
 }
 
 void vfPredict(uint mb, int index, int width, int partitionKind, out ivec2 mvp) {

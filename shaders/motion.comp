@@ -93,51 +93,63 @@ ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int gw, int 
 
 // x264 common/mc.c hpel_filter (6-tap (1,-5,20,20,-5,1)/32) sample at a
 // fullpel ref position; htype 0=full, 1=h-half, 2=v-half, 3=diag-half.
-int parityHalfRef(ivec2 xy, int htype) {
-    if (htype == 0) return refPixelAt(0, xy, pc.previousWords);
+int parityHalfRefAt(ivec2 xy, int htype, uint address) {
+    if (htype == 0) return refPixelAt(0, xy, address);
     const int tap[6] = int[6](1, -5, 20, 20, -5, 1);
     if (htype == 1 || htype == 2) {
         int s = 0;
         for (int i = 0; i < 6; ++i)
-            s += tap[i] * refPixelAt(0, xy + (htype == 1 ? ivec2(i - 2, 0) : ivec2(0, i - 2)), pc.previousWords);
+            s += tap[i] * refPixelAt(0, xy + (htype == 1 ? ivec2(i - 2, 0) : ivec2(0, i - 2)), address);
         return clamp((s + 16) >> 5, 0, 255);
     }
     int s = 0;
     for (int j = 0; j < 6; ++j) {
         int row = 0;
-        for (int i = 0; i < 6; ++i) row += tap[i] * refPixelAt(0, xy + ivec2(i - 2, j - 2), pc.previousWords);
+        for (int i = 0; i < 6; ++i) row += tap[i] * refPixelAt(0, xy + ivec2(i - 2, j - 2), address);
         s += tap[j] * row;
     }
     return clamp((s + 512) >> 10, 0, 255);
 }
 
+int parityHalfRef(ivec2 xy, int htype) {
+    return parityHalfRefAt(xy, htype, pc.previousWords);
+}
+
 // Quarterpel sample: average of two halfpel samples (x264 mc_luma get_ref).
-int paritySubpelRef(ivec2 xy, ivec2 mv) {
+int paritySubpelRefAt(ivec2 xy, ivec2 mv, uint address) {
     ivec2 base = xy + (mv >> 2), frac = mv & 3;
     bool oddX = (frac.x & 1) != 0, oddY = (frac.y & 1) != 0;
     int horizontal = frac.x >> 1, vertical = (frac.y >> 1) * 2;
-    if (!oddX && !oddY) return parityHalfRef(base, horizontal + vertical);
+    if (!oddX && !oddY) return parityHalfRefAt(base, horizontal + vertical, address);
     int a, b;
     if (oddX && oddY) {
-        a = parityHalfRef(base + ivec2(0, frac.y == 3 ? 1 : 0), 1);
-        b = parityHalfRef(base + ivec2(frac.x == 3 ? 1 : 0, 0), 2);
+        a = parityHalfRefAt(base + ivec2(0, frac.y == 3 ? 1 : 0), 1, address);
+        b = parityHalfRefAt(base + ivec2(frac.x == 3 ? 1 : 0, 0), 2, address);
     } else if (oddX) {
-        a = parityHalfRef(base, horizontal + vertical);
-        b = parityHalfRef(base + ivec2(horizontal, 0), (1 - horizontal) + vertical);
+        a = parityHalfRefAt(base, horizontal + vertical, address);
+        b = parityHalfRefAt(base + ivec2(horizontal, 0), (1 - horizontal) + vertical, address);
     } else {
-        a = parityHalfRef(base, horizontal + vertical);
-        b = parityHalfRef(base + ivec2(0, vertical / 2), horizontal + (2 - vertical));
+        a = parityHalfRefAt(base, horizontal + vertical, address);
+        b = parityHalfRefAt(base + ivec2(0, vertical / 2), horizontal + (2 - vertical), address);
     }
     return (a + b + 1) >> 1;
 }
 
-int paritySad16(ivec2 origin, ivec2 mvQ) {
+int paritySubpelRef(ivec2 xy, ivec2 mv) {
+    return paritySubpelRefAt(xy, mv, pc.previousWords);
+}
+
+int paritySad16At(ivec2 origin, ivec2 mvQ, uint address) {
     int s = 0;
     for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
         ivec2 xy = origin + ivec2(xx, yy);
-        s += abs(srcPixel(0, xy) - paritySubpelRef(xy, mvQ));
+        s += abs(srcPixel(0, xy) - paritySubpelRefAt(xy, mvQ, address));
     }
     return s;
+}
+
+int paritySad16(ivec2 origin, ivec2 mvQ) {
+    return paritySad16At(origin, mvQ, pc.previousWords);
 }
 
 // Local copies keep motion.comp standalone; parity_serial includes this file
@@ -160,7 +172,7 @@ int paritySatd4(ivec4 block[4]) {
 
 // x264 pixel_satd_16x16: eight 8x4 blocks.  Each 8x4 block is two
 // independent 4x4 Hadamards whose raw sums are rounded once together.
-int paritySatd16(ivec2 origin, ivec2 mvQ) {
+int paritySatd16At(ivec2 origin, ivec2 mvQ, uint address) {
     int total = 0;
     for (int by = 0; by < 16; by += 4) {
         for (int bx = 0; bx < 16; bx += 8) {
@@ -170,7 +182,7 @@ int paritySatd16(ivec2 origin, ivec2 mvQ) {
                 for (int y = 0; y < 4; ++y) {
                     for (int x = 0; x < 4; ++x) {
                         ivec2 xy = origin + ivec2(bx + side * 4 + x, by + y);
-                        block[y][x] = srcPixel(0, xy) - paritySubpelRef(xy, mvQ);
+                        block[y][x] = srcPixel(0, xy) - paritySubpelRefAt(xy, mvQ, address);
                     }
                 }
                 pair += paritySatd4(block);
@@ -181,7 +193,14 @@ int paritySatd16(ivec2 origin, ivec2 mvQ) {
     return total;
 }
 
+int paritySatd16(ivec2 origin, ivec2 mvQ) {
+    return paritySatd16At(origin, mvQ, pc.previousWords);
+}
+
 #include "veryfast.glsl"
+#ifndef VK264_PARITY_SERIAL_INCLUDE
+#include "faster.glsl"
+#endif
 
 void main() {
     uint part0 = gl_WorkGroupID.y;
@@ -193,7 +212,7 @@ void main() {
         if (gl_LocalInvocationID.x == 0u) {
             uint mb;
             if (paritySerialMode()) {
-                mb = paritySerialMb;
+                mb = paritySerialIndex();
             } else {
                 uint wave = pc.idrWave;
                 uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
@@ -236,6 +255,13 @@ void main() {
             int limX0 = (mnx >> 2) + 6, limX1 = (mxx >> 2) - 6;
             int limY0 = (mny >> 2) + 6, limY1 = (mxy >> 2) - 6;
             int qp = frameQp();
+#ifndef VK264_PARITY_SERIAL_INCLUDE
+            if (pc.partitions == 0u && paritySubme() == 4u && pc.references > 1u) {
+                fasterP16(mb, origin, qp, mnx, mxx, mny, mxy,
+                          limX0, limX1, limY0, limY1);
+                return;
+            }
+#endif
             if (pc.partitions != 0u && paritySubme() == 2u) {
                 vfPartitions(mb, origin, mvp, qp, mnx, mxx, mny, mxy,
                              limX0, limX1, limY0, limY1);
@@ -285,7 +311,7 @@ void main() {
                     if (ti == 1 && mbx + 1u >= pc.mbWidth) continue;
                     if (ti == 2 && mby + 1u >= pc.mbHeight) continue;
                     uint ridx = mb + uint(tof[ti].x) + uint(tof[ti].y) * pc.mbWidth;
-                    ivec2 q = matches[10u * pc.mbWidth * pc.mbHeight + ridx].mv;
+                    ivec2 q = matches[parityPreviousMirrorIndex() + ridx].mv;
                     int cx = (q.x + 2) >> 2;
                     int cy = (q.y + 2) >> 2;
                     if ((cx == 0 && cy == 0) || (cx == bx && cy == by)) continue;
