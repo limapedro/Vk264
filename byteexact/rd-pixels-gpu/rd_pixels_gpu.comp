@@ -1,0 +1,611 @@
+// Standalone, single-invocation Vulkan P16 real-pixel producer.
+// Correctness milestone: no encoder dispatch and no full-preset claim.
+// The private ABI uses one uint32 per sample; see rd_pixels_gpu_test.cpp and
+// README.md for the exact input/output layout.  transform.glsl and rdcost.glsl
+// supply the already verified quantizer, transform, and lambda tables.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Push {
+    uint qp;
+    int mv_x, mv_y;
+    int mvp_x, mvp_y;
+    uint reserved[11];
+} pc;
+
+layout(std430, binding = 0) readonly buffer InputWords { uint inputWords[]; };
+layout(std430, binding = 1) buffer OutputWords { uint outputWords[]; };
+layout(std430, binding = 2) readonly buffer CodeTables { uint codes[]; };
+
+// transform.glsl's chromaQp helper uses this flag.  The standalone profile is
+// the parity/no-psy profile, so chroma QP offset is zero.
+bool parityMode() { return true; }
+#include "rdcost.glsl"
+#include "transform.glsl"
+
+const int IN_HEADER = 16;
+const int IN_SRC_Y = 16;
+const int IN_SRC_U = 272;
+const int IN_SRC_V = 336;
+const int IN_REF_Y = 400;
+const int IN_REF_U = 2704;
+const int IN_REF_V = 3728;
+const int IN_WORDS = 4752;
+
+const int REF_BORDER = 8;
+const int REF_Y_STRIDE = 48;
+const int REF_C_STRIDE = 32;
+
+const int OUT_HEADER = 32;
+const int OUT_PRED_Y = 32;
+const int OUT_PRED_U = 288;
+const int OUT_PRED_V = 352;
+const int OUT_RECON_Y = 416;
+const int OUT_RECON_U = 672;
+const int OUT_RECON_V = 736;
+const int OUT_LUMA4 = 800;
+const int OUT_CHROMA_DC = 1568;
+const int OUT_NNZ = 1584;
+const int OUT_NNZ_WORDS = 256;
+const int OUT_WORDS = 1840;
+
+const int scan8Table[51] = int[51](
+    12,13,20,21,14,15,22,23,28,29,36,37,30,31,38,39,
+    52,53,60,61,54,55,62,63,68,69,76,77,70,71,78,79,
+    92,93,100,101,94,95,102,103,108,109,116,117,110,111,118,119,
+    0,40,80);
+const int scan4Table[16] = int[16](0,4,1,2,5,8,12,9,6,3,7,10,13,14,11,15);
+const int hpelRef0[16] = int[16](0,1,1,1,0,1,1,1,2,3,3,3,0,1,1,1);
+const int hpelRef1[16] = int[16](0,0,1,0,2,2,3,2,2,2,3,2,2,2,3,2);
+
+shared int workBlock[16];
+shared int workScan[16];
+shared int workBlocks[4][16];
+shared int workDc[4];
+shared int workOriginal[4];
+shared int workResult[4];
+shared int inverseOut[16];
+shared int dctTmp[16];
+shared int gCbpLuma, gCbpChroma;
+shared int gLumaDecimated, gChromaDcOnly, gChromaEarly;
+
+int srcY(int x, int y) { return int(inputWords[IN_SRC_Y + y * 16 + x]); }
+int srcU(int x, int y) { return int(inputWords[IN_SRC_U + y * 8 + x]); }
+int srcV(int x, int y) { return int(inputWords[IN_SRC_V + y * 8 + x]); }
+int srcC(int channel, int x, int y) { return channel == 0 ? srcU(x,y) : srcV(x,y); }
+
+int refY(int x, int y) {
+    return int(inputWords[IN_REF_Y + (y + REF_BORDER) * REF_Y_STRIDE + x + REF_BORDER]);
+}
+int refU(int x, int y) {
+    return int(inputWords[IN_REF_U + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+}
+int refV(int x, int y) {
+    return int(inputWords[IN_REF_V + (y + REF_BORDER) * REF_C_STRIDE + x + REF_BORDER]);
+}
+int refC(int channel, int x, int y) { return channel == 0 ? refU(x,y) : refV(x,y); }
+
+int predY(int x, int y) { return int(outputWords[OUT_PRED_Y + y * 16 + x]); }
+int predU(int x, int y) { return int(outputWords[OUT_PRED_U + y * 8 + x]); }
+int predV(int x, int y) { return int(outputWords[OUT_PRED_V + y * 8 + x]); }
+int reconY(int x, int y) { return int(outputWords[OUT_RECON_Y + y * 16 + x]); }
+int reconU(int x, int y) { return int(outputWords[OUT_RECON_U + y * 8 + x]); }
+int reconV(int x, int y) { return int(outputWords[OUT_RECON_V + y * 8 + x]); }
+int reconC(int channel, int x, int y) { return channel == 0 ? reconU(x,y) : reconV(x,y); }
+
+void setPredY(int x, int y, int v) {
+    outputWords[OUT_PRED_Y + y * 16 + x] = uint(v);
+    outputWords[OUT_RECON_Y + y * 16 + x] = uint(v);
+}
+void setPredU(int x, int y, int v) {
+    outputWords[OUT_PRED_U + y * 8 + x] = uint(v);
+    outputWords[OUT_RECON_U + y * 8 + x] = uint(v);
+}
+void setPredV(int x, int y, int v) {
+    outputWords[OUT_PRED_V + y * 8 + x] = uint(v);
+    outputWords[OUT_RECON_V + y * 8 + x] = uint(v);
+}
+void setReconC(int channel, int x, int y, int v) {
+    if (channel == 0) outputWords[OUT_RECON_U + y * 8 + x] = uint(v);
+    else outputWords[OUT_RECON_V + y * 8 + x] = uint(v);
+}
+
+int coefficient(int block, int i) { return int(outputWords[OUT_LUMA4 + block * 16 + i]); }
+void setCoefficient(int block, int i, int v) { outputWords[OUT_LUMA4 + block * 16 + i] = uint(v); }
+void clearCoefficient(int block) { for (int i=0; i<16; ++i) setCoefficient(block,i,0); }
+void setChromaDc(int channel, int i, int v) {
+    outputWords[OUT_CHROMA_DC + channel * 8 + i] = uint(v);
+}
+int chromaDc(int channel, int i) { return int(outputWords[OUT_CHROMA_DC + channel * 8 + i]); }
+
+void setNnzBlock(int block, int value) {
+    outputWords[OUT_NNZ + scan8Table[block]] = uint(value);
+}
+int getNnzBlock(int block) { return int(outputWords[OUT_NNZ + scan8Table[block]]); }
+
+int clip8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+int floorDiv(int v, int d) {
+    if (v>=0) return v/d;
+    int magnitude=-v;
+    int q=magnitude/d;
+    if (q*d==magnitude) return -q;
+    return -q-1;
+}
+int positiveMod(int v, int d) {
+    return v-floorDiv(v,d)*d;
+}
+int ashift(int v, int s) {
+    if (s == 0 || v == 0) return v;
+    if (v >= 0) return v >> s;
+    int magnitude = -v;
+    int rounded = (magnitude + ((1 << s) - 1)) >> s;
+    return -rounded;
+}
+
+int horizontalTap(int x, int y) {
+    return refY(x-2,y) + refY(x+3,y) - 5 * (refY(x-1,y) + refY(x+2,y))
+         + 20 * (refY(x,y) + refY(x+1,y));
+}
+int verticalTap(int x, int y) {
+    return refY(x,y-2) + refY(x,y+3) - 5 * (refY(x,y-1) + refY(x,y+2))
+         + 20 * (refY(x,y) + refY(x,y+1));
+}
+int horizontalHalf(int x, int y) { return clip8(ashift(horizontalTap(x,y)+16,5)); }
+int verticalHalf(int x, int y) { return clip8(ashift(verticalTap(x,y)+16,5)); }
+int centeredHalf(int x, int y) {
+    int value = verticalTap(x-2,y) + verticalTap(x+3,y)
+              - 5 * (verticalTap(x-1,y) + verticalTap(x+2,y))
+              + 20 * (verticalTap(x,y) + verticalTap(x+1,y));
+    return clip8(ashift(value+512,10));
+}
+int sampleHalf(int which, int x, int y) {
+    if (which == 0) return refY(x,y);
+    if (which == 1) return horizontalHalf(x,y);
+    if (which == 2) return verticalHalf(x,y);
+    return centeredHalf(x,y);
+}
+
+void mcLuma(int mvx, int mvy) {
+    int baseX = floorDiv(mvx,4), baseY = floorDiv(mvy,4);
+    int remX = positiveMod(mvx,4), remY = positiveMod(mvy,4);
+    int qpel = (remY << 2) + remX;
+    for (int y=0; y<16; ++y) for (int x=0; x<16; ++x) {
+        int x1 = baseX+x;
+        int y1 = baseY+y+((remY==3)?1:0);
+        int a = sampleHalf(hpelRef0[qpel],x1,y1);
+        int value = a;
+        if ((qpel & 5) != 0) {
+            int x2 = baseX+x+((remX==3)?1:0);
+            int y2 = baseY+y;
+            int b = sampleHalf(hpelRef1[qpel],x2,y2);
+            value = (a+b+1)>>1;
+        }
+        setPredY(x,y,value);
+    }
+}
+
+void mcChroma(int channel, int mvx, int mvy) {
+    int baseX = floorDiv(mvx,8), baseY = floorDiv(mvy,8);
+    int d8x = positiveMod(mvx,8), d8y = positiveMod(mvy,8);
+    int ca = (8-d8x)*(8-d8y), cb = d8x*(8-d8y);
+    int cc = (8-d8x)*d8y, cd = d8x*d8y;
+    for (int y=0; y<8; ++y) for (int x=0; x<8; ++x) {
+        int sx=baseX+x, sy=baseY+y;
+        int p00=refC(channel,sx,sy), p10=refC(channel,sx+1,sy);
+        int p01=refC(channel,sx,sy+1), p11=refC(channel,sx+1,sy+1);
+        int value = (ca*p00+cb*p10+cc*p01+cd*p11+32)>>6;
+        if (channel == 0) setPredU(x,y,value);
+        else setPredV(x,y,value);
+    }
+}
+
+// Scalar 4x4 DCT, in the same natural-order layout as rd_pixels.cpp.
+void dct4(inout int d[16]) {
+    for (int i=0; i<4; ++i) {
+        int s03=d[i*4+0]+d[i*4+3], s12=d[i*4+1]+d[i*4+2];
+        int d03=d[i*4+0]-d[i*4+3], d12=d[i*4+1]-d[i*4+2];
+        dctTmp[0*4+i]=s03+s12;
+        dctTmp[1*4+i]=2*d03+d12;
+        dctTmp[2*4+i]=s03-s12;
+        dctTmp[3*4+i]=d03-2*d12;
+    }
+    for (int i=0; i<4; ++i) {
+        int s03=dctTmp[i*4+0]+dctTmp[i*4+3];
+        int s12=dctTmp[i*4+1]+dctTmp[i*4+2];
+        int d03=dctTmp[i*4+0]-dctTmp[i*4+3];
+        int d12=dctTmp[i*4+1]-dctTmp[i*4+2];
+        d[i*4+0]=s03+s12;
+        d[i*4+1]=2*d03+d12;
+        d[i*4+2]=s03-s12;
+        d[i*4+3]=d03-2*d12;
+    }
+}
+
+void scanBlock(in int natural[16], out int scanned[16]) {
+    for (int i=0; i<16; ++i) scanned[i]=natural[scan4Table[i]];
+}
+
+bool quantBlock(inout int block[16], int qp) {
+    bool nonzero=false;
+    for (int i=0; i<16; ++i) {
+        block[i]=quantize(block[i],qp,i,0,false);
+        nonzero = nonzero || block[i] != 0;
+    }
+    return nonzero;
+}
+int dequantExact(int value, int qp, int index) {
+    int dmf=inverseScale[3*(qp%6)+category(index)]*16;
+    int qbits=qp/6-4;
+    int product=value*dmf;
+    if (qbits>=0) return product*(1<<qbits);
+    return ashift(product+(1<<(-qbits-1)),-qbits);
+}
+void dequantBlock(inout int block[16], int qp) {
+    for (int i=0; i<16; ++i) block[i]=dequantExact(block[i],qp,i);
+}
+
+int decimateScoreOffset(in int coefficients[16], int offset, int count) {
+    int index=offset+count-1;
+    while (index>=offset && coefficients[index]==0) --index;
+    int score=0;
+    while (index>=offset) {
+        uint level=uint(coefficients[index--]+1);
+        if (level>2u) return 9;
+        int run=0;
+        while (index>=offset && coefficients[index]==0) { --index; ++run; }
+        score += decimateTable4[run];
+    }
+    return score;
+}
+
+void makeLumaBlock(int index) {
+    int group=index>>2, local=index&3;
+    int gx=(group&1)*8, gy=(group>>1)*8;
+    int bx=gx+(local&1)*4, by=gy+(local>>1)*4;
+    for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+        workBlock[y*4+x]=srcY(bx+x,by+y)-reconY(bx+x,by+y);
+    dct4(workBlock);
+}
+
+void makeChromaBlocks(int channel) {
+    for (int i=0; i<4; ++i) {
+        int bx=(i&1)*4, by=(i>>1)*4;
+        for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+            workBlocks[i][y*4+x]=srcC(channel,bx+x,by+y)-reconC(channel,bx+x,by+y);
+        dct4(workBlocks[i]);
+    }
+    // dct2x2dc: retain the four DC values and remove them from AC blocks.
+    int d0=workBlocks[0][0]+workBlocks[1][0];
+    int d1=workBlocks[2][0]+workBlocks[3][0];
+    int d2=workBlocks[0][0]-workBlocks[1][0];
+    int d3=workBlocks[2][0]-workBlocks[3][0];
+    workDc[0]=d0+d1; workDc[1]=d0-d1;
+    workDc[2]=d2+d3; workDc[3]=d2-d3;
+    for (int i=0; i<4; ++i) workBlocks[i][0]=0;
+}
+
+void copyScannedBlock(int block) {
+    for (int i=0; i<16; ++i) setCoefficient(block,i,workScan[i]);
+}
+void copyScannedDc(int channel) {
+    for (int i=0; i<8; ++i) setChromaDc(channel,i,0);
+    setChromaDc(channel,0,workDc[0]);
+    setChromaDc(channel,1,workDc[2]);
+    setChromaDc(channel,2,workDc[1]);
+    setChromaDc(channel,3,workDc[3]);
+}
+
+bool quantWorkDc(int qp) {
+    bool nonzero=false;
+    for (int i=0; i<4; ++i) {
+        workDc[i]=quantize(workDc[i],qp,0,1,false);
+        nonzero = nonzero || workDc[i] != 0;
+    }
+    return nonzero;
+}
+
+int chromaDmf(int qp) {
+    return (inverseScale[3*(qp%6)+0]*16) << (qp/6);
+}
+void optimizeIdctDequant2x2(in int dc[4], int dmf, out int result[4]) {
+    int d0=dc[0]+dc[1], d1=dc[2]+dc[3];
+    int d2=dc[0]-dc[1], d3=dc[2]-dc[3];
+    result[0]=ashift((d0+d1)*dmf,5)+32;
+    result[1]=ashift((d0-d1)*dmf,5)+32;
+    result[2]=ashift((d2+d3)*dmf,5)+32;
+    result[3]=ashift((d2-d3)*dmf,5)+32;
+}
+bool optimizeChromaRound(in int reference[4], in int dc[4], int dmf) {
+    optimizeIdctDequant2x2(dc,dmf,workResult);
+    int sum=0;
+    for (int i=0; i<4; ++i) sum |= reference[i]^workResult[i];
+    return ashift(sum,6)!=0;
+}
+bool optimizeChromaDc(inout int dc[4], int qp) {
+    int dmf=chromaDmf(qp);
+    if (dmf>32*64) return true;
+    optimizeIdctDequant2x2(dc,dmf,workOriginal);
+    int sum=0;
+    for (int i=0; i<4; ++i) sum |= workOriginal[i];
+    if (ashift(sum,6)==0) return false;
+    bool changed=false;
+    for (int coefficient=3; coefficient>=0; --coefficient) {
+        int level=dc[coefficient];
+        int sign=level<0?-1:1;
+        while (level!=0) {
+            dc[coefficient]=level-sign;
+            if (optimizeChromaRound(workOriginal,dc,dmf)) {
+                changed=true;
+                dc[coefficient]=level;
+                break;
+            }
+            level-=sign;
+        }
+    }
+    return changed;
+}
+void idctDequant2x2Dconly(in int dc[4], int qp, out int result[4]) {
+    int dmf=chromaDmf(qp);
+    int d0=dc[0]+dc[1], d1=dc[2]+dc[3];
+    int d2=dc[0]-dc[1], d3=dc[2]-dc[3];
+    result[0]=ashift((d0+d1)*dmf,5);
+    result[1]=ashift((d0-d1)*dmf,5);
+    result[2]=ashift((d2+d3)*dmf,5);
+    result[3]=ashift((d2-d3)*dmf,5);
+}
+void idctDequant2x2DcToBlocks(in int dc[4], int qp) {
+    idctDequant2x2Dconly(dc,qp,workResult);
+    for (int i=0; i<4; ++i) workBlocks[i][0]=workResult[i];
+}
+
+// Direct port of rd_pixels.cpp's idct4x4_residual.  The first pass reads
+// columns and writes transposed rows; transform.glsl's inverseBlock has the
+// opposite layout and is therefore not interchangeable here.
+void inverseBlockCpu(in int block[16], out int residual[16]) {
+    for (int i=0; i<4; ++i) {
+        int s02=block[0*4+i]+block[2*4+i];
+        int d02=block[0*4+i]-block[2*4+i];
+        int s13=block[1*4+i]+ashift(block[3*4+i],1);
+        int d13=ashift(block[1*4+i],1)-block[3*4+i];
+        dctTmp[i*4+0]=s02+s13;
+        dctTmp[i*4+1]=d02+d13;
+        dctTmp[i*4+2]=d02-d13;
+        dctTmp[i*4+3]=s02-s13;
+    }
+    for (int i=0; i<4; ++i) {
+        int s02=dctTmp[0*4+i]+dctTmp[2*4+i];
+        int d02=dctTmp[0*4+i]-dctTmp[2*4+i];
+        int s13=dctTmp[1*4+i]+ashift(dctTmp[3*4+i],1);
+        int d13=ashift(dctTmp[1*4+i],1)-dctTmp[3*4+i];
+        residual[0*4+i]=ashift(s02+s13+32,6);
+        residual[1*4+i]=ashift(d02+d13+32,6);
+        residual[2*4+i]=ashift(d02-d13+32,6);
+        residual[3*4+i]=ashift(s02-s13+32,6);
+    }
+}
+
+// Add one natural-order dequantized 4x4 block to the reconstruction.
+void addBlock(int channel, int bx, int by, in int block[16]) {
+    inverseBlockCpu(block,inverseOut);
+    for (int y=0; y<4; ++y) for (int x=0; x<4; ++x) {
+        int old = channel<0 ? reconY(bx+x,by+y) : reconC(channel,bx+x,by+y);
+        int value=clip8(old+inverseOut[y*4+x]);
+        if (channel<0) {
+            outputWords[OUT_RECON_Y+(by+y)*16+bx+x]=uint(value);
+        } else setReconC(channel,bx+x,by+y,value);
+    }
+}
+void addChromaDc(int channel, in int dc[4]) {
+    for (int i=0; i<4; ++i) {
+        int value=ashift(dc[i]+32,6);
+        int bx=(i&1)*4, by=(i>>1)*4;
+        for (int y=0; y<4; ++y) for (int x=0; x<4; ++x)
+            setReconC(channel,bx+x,by+y,clip8(reconC(channel,bx+x,by+y)+value));
+    }
+}
+
+void encodeLuma(int qp) {
+    int decimateMb=0, planeCbp=0;
+    bool anyNonzero=false, anyGroupSuppressed=false;
+    for (int group=0; group<4; ++group) {
+        int groupScore=0, mask=0;
+        for (int local=0; local<4; ++local) {
+            int index=group*4+local;
+            makeLumaBlock(index);
+            if (!quantBlock(workBlock,qp)) {
+                clearCoefficient(index);
+                setNnzBlock(index,0);
+                continue;
+            }
+            mask |= 1<<local;
+            anyNonzero=true;
+            scanBlock(workBlock,workScan);
+            copyScannedBlock(index);
+            dequantBlock(workBlock,qp);
+            if (groupScore<6) groupScore += decimateScoreOffset(workScan,0,16);
+            setNnzBlock(index,1);
+        }
+        if (mask!=0) {
+            decimateMb += groupScore;
+            if (groupScore<4) {
+                for (int local=0; local<4; ++local) setNnzBlock(group*4+local,0);
+                anyGroupSuppressed=true;
+            } else planeCbp |= 1<<group;
+        }
+    }
+    if (decimateMb<6) {
+        planeCbp=0;
+        for (int i=0; i<16; ++i) setNnzBlock(i,0);
+        if (anyNonzero) anyGroupSuppressed=true;
+    } else {
+        gCbpLuma=planeCbp;
+        for (int group=0; group<4; ++group) {
+            if ((planeCbp&(1<<group))==0) continue;
+            for (int local=0; local<4; ++local) {
+                int index=group*4+local;
+                makeLumaBlock(index);
+                quantBlock(workBlock,qp);
+                dequantBlock(workBlock,qp);
+                int gx=(group&1)*8, gy=(group>>1)*8;
+                int bx=gx+(local&1)*4, by=gy+(local>>1)*4;
+                addBlock(-1,bx,by,workBlock);
+            }
+        }
+    }
+    gLumaDecimated=anyGroupSuppressed?1:0;
+}
+
+void chromaVariance(out int predictionSsd[2], out int variance) {
+    int sumU=0,sumV=0,squareU=0,squareV=0;
+    for (int y=0; y<8; ++y) for (int x=0; x<8; ++x) {
+        int du=srcU(x,y)-reconU(x,y), dv=srcV(x,y)-reconV(x,y);
+        sumU+=du; sumV+=dv;
+        squareU+=du*du; squareV+=dv*dv;
+    }
+    predictionSsd[0]=squareU; predictionSsd[1]=squareV;
+    variance=squareU-((sumU*sumU)>>6)+squareV-((sumV*sumV)>>6);
+}
+
+void encodeChromaChannel(int channel, int qp, inout bool anyAc, inout bool anyDc) {
+    makeChromaBlocks(channel);
+    int decimateValue=0, acMask=0;
+    for (int local=0; local<4; ++local) {
+        int index=16+channel*16+local;
+        if (!quantBlock(workBlocks[local],qp)) {
+            clearCoefficient(index);
+            setNnzBlock(index,0);
+            continue;
+        }
+        acMask|=1<<local;
+        scanBlock(workBlocks[local],workScan);
+        copyScannedBlock(index);
+        dequantBlock(workBlocks[local],qp);
+        if (decimateValue<7) decimateValue += decimateScoreOffset(workScan,1,15);
+        setNnzBlock(index,1);
+    }
+    bool nonzeroDc=quantWorkDc(qp);
+    setNnzBlock(49+channel,nonzeroDc?1:0);
+
+    if (decimateValue<7 || acMask==0) {
+        for (int local=0; local<4; ++local) setNnzBlock(16+channel*16+local,0);
+        if (!nonzeroDc) return;
+        if (!optimizeChromaDc(workDc,qp)) {
+            setNnzBlock(49+channel,0);
+            return;
+        }
+        copyScannedDc(channel);
+        idctDequant2x2Dconly(workDc,qp,workResult);
+        addChromaDc(channel,workResult);
+        anyDc=true;
+        return;
+    }
+
+    anyAc=true;
+    if (nonzeroDc) {
+        copyScannedDc(channel);
+        idctDequant2x2DcToBlocks(workDc,qp);
+        anyDc=true;
+    }
+    for (int i=0; i<4; ++i) {
+        int bx=(i&1)*4, by=(i>>1)*4;
+        addBlock(channel,bx,by,workBlocks[i]);
+    }
+}
+
+void encodeChromaEarly(int qp) {
+    int predictionSsd[2], variance;
+    chromaVariance(predictionSsd,variance);
+    int threshold=(lambda2Qp(qp)+32)>>6;
+    gChromaEarly=1;
+    setNnzBlock(49,0); setNnzBlock(50,0);
+    bool encodedDc=false;
+    if (qp>=18 && variance<threshold*4) {
+        for (int channel=0; channel<2; ++channel) {
+            if (predictionSsd[channel]<=threshold) continue;
+            makeChromaBlocks(channel);
+            if (!quantWorkDc(qp) || !optimizeChromaDc(workDc,qp)) continue;
+            setNnzBlock(49+channel,1);
+            copyScannedDc(channel);
+            idctDequant2x2Dconly(workDc,qp,workResult);
+            addChromaDc(channel,workResult);
+            encodedDc=true;
+        }
+    }
+    gCbpChroma=encodedDc?1:0;
+    gChromaDcOnly=encodedDc?1:0;
+}
+
+void encodeChroma(int lumaQp) {
+    int qp=chromaQp(lumaQp);
+    int predictionSsd[2], variance;
+    chromaVariance(predictionSsd,variance);
+    int threshold=(lambda2Qp(qp)+32)>>6;
+    if (qp>=18 && variance<threshold*4) {
+        encodeChromaEarly(qp);
+        return;
+    }
+    bool anyAc=false, anyDc=false;
+    encodeChromaChannel(0,qp,anyAc,anyDc);
+    encodeChromaChannel(1,qp,anyAc,anyDc);
+    int cbp=anyAc?1:0;
+    cbp += ((anyDc?1:0)|cbp);
+    gCbpChroma=cbp;
+    gChromaDcOnly=(cbp==1)?1:0;
+}
+
+int ssdLuma() {
+    int sum=0;
+    for (int y=0; y<16; ++y) for (int x=0; x<16; ++x) {
+        int d=srcY(x,y)-reconY(x,y); sum+=d*d;
+    }
+    return sum;
+}
+int ssdChroma(int channel) {
+    int sum=0;
+    for (int y=0; y<8; ++y) for (int x=0; x<8; ++x) {
+        int d=srcC(channel,x,y)-reconC(channel,x,y); sum+=d*d;
+    }
+    return sum;
+}
+void setHeader(int index, int value) { outputWords[index]=uint(value); }
+
+void main() {
+    if (gl_GlobalInvocationID.x!=0u) return;
+    int qp=int(pc.qp);
+    for (int i=0; i<OUT_NNZ_WORDS; ++i) outputWords[OUT_NNZ+i]=0u;
+    gCbpLuma=0; gCbpChroma=0;
+    gLumaDecimated=0; gChromaDcOnly=0; gChromaEarly=0;
+
+    mcLuma(pc.mv_x,pc.mv_y);
+    mcChroma(0,pc.mv_x,pc.mv_y);
+    mcChroma(1,pc.mv_x,pc.mv_y);
+    encodeLuma(qp);
+    encodeChroma(qp);
+
+    int sy=ssdLuma(), su=ssdChroma(0), sv=ssdChroma(1);
+    int total=sy+((su+sv)*256+128>>8);
+    int packed=(gCbpChroma<<4)|gCbpLuma;
+    packed |= getNnzBlock(48)<<8;
+    packed |= getNnzBlock(49)<<9;
+    packed |= getNnzBlock(50)<<10;
+
+    setHeader(0,0x50313644); // 'P16D'
+    setHeader(1,qp);
+    setHeader(2,pc.mv_x);
+    setHeader(3,pc.mv_y);
+    setHeader(4,gCbpLuma);
+    setHeader(5,gCbpChroma);
+    setHeader(6,packed);
+    setHeader(7,chromaQp(qp));
+    setHeader(8,lambda2Qp(qp));
+    setHeader(9,256);
+    setHeader(10,sy);
+    setHeader(11,su);
+    setHeader(12,sv);
+    setHeader(13,total);
+    setHeader(14,gLumaDecimated);
+    setHeader(15,gChromaDcOnly);
+    setHeader(16,gChromaEarly);
+}

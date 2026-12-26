@@ -1,0 +1,115 @@
+# rd-pixels-gpu — standalone Vulkan P16 pixel producer
+
+This is an isolated correctness milestone for the pinned x264-vulkan core-164
+profile. It compiles and dispatches a real Vulkan compute shader, then compares
+its output with `byteexact/rd-pixels` and the existing host entropy/RD adapter.
+It is **not** connected to the encoder and is not a full `fast`-preset parity
+claim.
+
+## Verified profile
+
+- 8-bit progressive 4:2:0, one whole `P_L0` / `D_16x16` candidate.
+- One selected reference; the host packs its explicit border. The current test
+  ABI uses a 32x32 visible luma reference and 16x16 visible chroma references,
+  each with an 8-pixel border.
+- Quarter-pel luma MV and 1/8-chroma-pel interpolation, including negative MVs.
+- Fixed luma QP 0..51 and the standard 4:2:0 chroma-QP mapping.
+- 4x4 DCT, flat-CQM quantization/dequantization, DCT decimation, chroma
+  DC-only/early-termination paths, reconstruction, CBP/NNZ, and measured SSD.
+- No psy, weighted prediction, deblock RDO, 8x8 transform, or trellis.
+- CAVLC and CABAC are evaluated on the host from the GPU-produced coefficients
+  and NNZ state; RD rounding is compared with the CPU producer.
+
+The shader is intentionally one invocation per candidate. It is a correctness
+base for later parallelization, not a performance optimization milestone.
+
+## Private ABI
+
+All buffers are `std430` arrays of `uint32`. One word holds one sample or one
+signed coefficient bit pattern. Push constants are 16 words: QP, MV x/y, MVP
+x/y, then reserved zero words.
+
+Input binding 0 (4752 words):
+
+| Offset | Contents |
+| --- | --- |
+| 16 | source Y, 16x16 |
+| 272 | source U, 8x8 |
+| 336 | source V, 8x8 |
+| 400 | reference Y, allocated 48x48 (32x32 visible plus 8 border) |
+| 2704 | reference U, allocated 32x32 (16x16 visible plus 8 border) |
+| 3728 | reference V, allocated 32x32 |
+
+The first 16 words are reserved header space. Reference rows are allocated
+row-major, including the border; the host uses `Plane::at` so no border pixels
+are invented by the shader.
+
+Output binding 1 (1840 words):
+
+| Offset | Contents |
+| --- | --- |
+| 0..31 | header: magic, QP/MV, CBP/packed CBP, chroma QP/lambda, SSD and flags |
+| 32 | prediction Y, 16x16 |
+| 288 | prediction U, 8x8 |
+| 352 | prediction V, 8x8 |
+| 416 | reconstruction Y, 16x16 |
+| 672 | reconstruction U, 8x8 |
+| 736 | reconstruction V, 8x8 |
+| 800 | 48 scanned coefficient blocks, 16 int32 words each |
+| 1568 | two chroma-DC blocks, 8 words each |
+| 1584 | 256-word NNZ cache in x264 scan8 positions |
+
+Binding 2 is reserved for the `codes` table referenced by `transform.glsl`;
+the pixel path does not execute that CAVLC helper. The host supplies storage
+for it. The shared parity harness supplies dummy descriptors for unused
+bindings.
+
+## Compatibility details that are easy to regress
+
+* Negative MV addressing uses positive-magnitude division and an explicit floor
+  adjustment. Signed GLSL `%`/division behavior must not be allowed to change
+  the x264 floor/modulo result.
+* Reconstruction uses a direct port of `rd_pixels.cpp`'s
+  `idct4x4_residual`, including its transposed first pass and arithmetic-floor
+  shifts. `transform.glsl`'s `inverseBlock` has a different layout and is not
+  interchangeable with this CPU oracle.
+* NNZ output uses the full 256-word cache: chroma AC scan8 positions extend to
+  119. The host merges only current-MB entries into `P16Input::initial_nnz`,
+  preserving unavailable-neighbour `0x80` markers and preceding-MB history.
+
+## Build and test
+
+From the repository root:
+
+```sh
+cmake -S byteexact/rd-pixels-gpu -B byteexact/rd-pixels-gpu/.build/cmake
+cmake --build byteexact/rd-pixels-gpu/.build/cmake --config Release --parallel
+ctest --test-dir byteexact/rd-pixels-gpu/.build/cmake -C Release --output-on-failure
+```
+
+Or run the driver directly:
+
+```sh
+byteexact/rd-pixels-gpu/.build/cmake/Release/rd_pixels_gpu_test.exe \
+  byteexact/rd-pixels-gpu/.build/cmake/rd_pixels_gpu.spv
+```
+
+Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
+Radeon RX 7600:
+
+```text
+rd_pixels_gpu: PASS checks=145 failures=0 cases=6 plus repeat
+100% tests passed, 0 tests failed out of 1
+```
+
+Coverage includes patterned two-reference input with first-MB unavailable NNZ
+markers, zero residual, QP51 decimation, negative quarter-pel motion, aligned
+full-pel motion, half-pel motion, exact planes/coefficients/NNZ/SSD, host
+CAVLC/CABAC/RD comparisons, and deterministic repeated dispatch.
+
+## Remaining boundaries
+
+This unit does not provide automatic frame-border expansion, complete
+preceding-MB history, partitions, skip/intra candidates, rate control, NAL
+construction, or encoder integration. Those are separate parity milestones.
+The vendored x264 source is GPL-licensed; see `x264-vulkan/COPYING`.
