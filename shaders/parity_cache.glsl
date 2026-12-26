@@ -120,6 +120,22 @@ void vfPredictFinal(uint mb, int index, int width, int partitionKind, out ivec2 
 
 void vfPredict16Final(uint mb, out ivec2 mvp) { vfPredictFinal(mb, 0, 4, 0, mvp); }
 
+// P_SKIP and the ref0 early probe always predict against reference zero,
+// even when the current MB's selected partition uses a later reference.
+void vfPredict16FinalRef0(uint mb, out ivec2 mvp) {
+    ivec2 a, b, c;
+    int ra, rb, rc;
+    vfFinalValue(mb, -1, 0, a, ra);
+    vfFinalValue(mb, 0, -1, b, rb);
+    vfFinalValue(mb, 4, -1, c, rc);
+    if (rc == -2) vfFinalValue(mb, -1, -1, c, rc);
+    int count = int(ra == 0) + int(rb == 0) + int(rc == 0);
+    if (count > 1) mvp = medianMv(a, b, c);
+    else if (count == 1) mvp = ra == 0 ? a : (rb == 0 ? b : c);
+    else if (rb == -2 && rc == -2 && ra != -2) mvp = a;
+    else mvp = medianMv(a, b, c);
+}
+
 void vfPredictSkipFinal(uint mb, out ivec2 mvp) {
     ivec2 a, b;
     int ra, rb;
@@ -130,7 +146,7 @@ void vfPredictSkipFinal(uint mb, out ivec2 mvp) {
         mvp = ivec2(0);
         return;
     }
-    vfPredict16Final(mb, mvp);
+    vfPredict16FinalRef0(mb, mvp);
 }
 
 #endif

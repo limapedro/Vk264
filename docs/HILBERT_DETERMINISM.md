@@ -152,7 +152,7 @@ CI reference regeneration remain separate gates.
 |ultrafast|pure `--preset ultrafast` (+`--cabac`)|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC, QP22/30/38)|88d6c86, 1469316, 7daf252|
 |superfast|preset + `--no-8x8dct --no-deblock --aq-mode 0 --scenecut 0 --bframes 0 --weightp 0 --psy-rd 0:0 --level 4.2 --aud --qp 30 --fps 24` (+`--cabac`)|same + `--intra46 1 --psubme 1 [--cabac 1]`|**full local golden match; broader verification pending** (CAVLC+CABAC)|e4ed1d9|
 |veryfast|preset + isolation overrides TBD|`--preset fast --ref 1 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 2 --partitions 1 [--cabac 0|1]`|partitioned CAVLC and CABAC byte-exact through 120 frames; low-level MV-range golden also passes; broader verification pending|`0536ff8`|
-|faster|constrained P16: refs=2, subme=4, HEX|`--preset fast --ref 2 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 4 [--cabac 0|1]`|**6 QP/entropy goldens match in serial and wave; full normal faster pending** (P8x8, trellis=1, defaults)|this branch|
+|faster|constrained P16: refs=2, subme=4, HEX|`--preset fast --ref 2 --deblock 0 --subpel 0 --parity 1 --intra46 1 --psubme 4 [--cabac 0|1]`|**6 QP/entropy goldens and 16/16 low494/social720 corpus streams match in serial and wave; full normal faster pending** (P8x8, trellis=1, defaults)|this branch|
 |fast|TBD|TBD|pending: subme=6, `i_mbrd=1` RD|—|
 |medium|TBD|TBD|pending: subme=7 default|—|
 |slow|TBD|TBD|pending: subme=8, trellis=2, ref=5|—|
@@ -172,6 +172,18 @@ faster P16 cases, and pure-default level 1.1/3.0 streams. A separate 18-case
 short QP matrix also passes. The
 same-name `--preset ultrafast` CLI alias and broader corpus/CI regeneration
 remain separate integration gates.
+
+### Faster P16 update
+
+The constrained faster P16 profile now preserves ref0's completed search MV
+through the subme=4 multi-reference early P_SKIP path, predicts P_SKIP and
+the early probe against ref0, and clips the subme>=3 predictor with x264's
+`mv_limit_fpel` range. The 14-frame QP38 CAVLC repro is byte-identical in
+both scheduler modes. Six pinned QP/entropy goldens and 16/16 low494/social720
+16-frame corpus streams pass in serial and wave, including deterministic
+repeats, clean decode, decoded-reference equality and reconstruction checks.
+The full 54-test CTest suite passes with the existing subgroup skip. Normal
+faster P8x8 analysis, trellis=1 and default features remain separate work.
 
 ### Superfast scope
 

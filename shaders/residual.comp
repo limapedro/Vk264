@@ -879,7 +879,7 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     uint seed = motionSeedIndexForRef(0u, mb);
                     ivec2 searchMv = matches[seed].mv;
                     ivec2 mvp;
-                    vfPredict16Final(mb, mvp);
+                    vfPredict16FinalRef0(mb, mvp);
                     int searchMvCost = costMv(qp, searchMv.x - mvp.x) +
                                        costMv(qp, searchMv.y - mvp.y);
                     pass = matches[seed].cost - searchMvCost < 300 * lambdaQp(qp) &&
@@ -1717,9 +1717,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
         if (skipMb) matches[matchBase].mv = skipMv;
         if (parityMode() && parityProbeSkip) {
-            // master: analyse.c:3026-3027 skip_analysis zeroes mvr for
-            // probe-skipped MBs (ME candidates of later MBs read mvr).
-            for (uint ref = 0u; ref < motionSeedCount(); ++ref)
+            // The subme=4 multi-reference probe returns from the ref0 search
+            // before x264's outer P_SKIP cleanup.  That cleanup preserves
+            // ref0's completed search MV and clears only later references
+            // (analyse.c:3040-3043); those MVs are temporal candidates for
+            // the next frame.  Other probe paths use skip_analysis and clear
+            // every reference instead.
+            uint firstRef = (paritySubme() == 4u && pc.references > 1u) ? 1u : 0u;
+            for (uint ref = firstRef; ref < motionSeedCount(); ++ref)
                 matches[motionSeedIndexForRef(ref, mb)] = MotionMatch(ivec2(0), 0u, 0u);
         }
         matches[matchBase].mode = skipMb ? (parityMode() ? 0x80000000u : 0u)

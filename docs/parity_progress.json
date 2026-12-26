@@ -37,7 +37,7 @@
       "name": "faster",
       "status": "in_progress",
       "verified": false,
-      "note": "6 constrained P16 cases per scheduler pass (QP 22/30/38, CAVLC/CABAC) match full x264 streams; full P8x8/trellis/default features and broader corpus remain pending"
+      "note": "Constrained P16 refs=2/subme=4: 6 pinned QP/entropy cases and 16/16 low494/social720 corpus streams pass in serial and wave, including repeat/decode/reconstruction gates; ref0 P_SKIP and predictor-clamp fixes verified. Full normal P8x8/trellis/default features and broader CI verification remain pending."
     },
     {
       "name": "fast",
@@ -95,7 +95,7 @@
       "name": "Early preset ladder",
       "status": "in_progress",
       "verified": false,
-      "note": "Ultrafast constrained/pure-default, superfast constrained, and faster constrained P16 serial/wave golden suites pass with expanded QP and corpus coverage; broader corpus/CI verification remains open"
+      "note": "Ultrafast/superfast and constrained faster P16 serial/wave golden suites pass; faster P16 also passes 16/16 low494/social720 corpus streams in both modes with repeat/decode/reconstruction gates. Normal faster P8x8/trellis/defaults and broader CI reference regeneration remain open."
     },
     {
       "id": "P3",
@@ -160,5 +160,5 @@
     "byte_identical"
   ],
   "evidence": "docs/parity-evidence.json",
-  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default, superfast constrained, and faster constrained P16 profiles have expanded byte-exact serial/wave evidence; pure superfast defaults, full normal faster features, and the default partitioned P wave/count scheduler remain open. Broader corpus diversity and CI reference regeneration are still required."
+  "note": "No preset is counted as fully verified yet. Ultrafast constrained/pure-default, superfast constrained, and constrained faster P16 profiles have expanded byte-exact serial/wave evidence; faster P16 additionally passes 16/16 low494/social720 corpus streams in both modes with repeat/decode/reconstruction gates. Pure superfast defaults, full normal faster features, and broader corpus diversity/CI reference regeneration remain open."
 }

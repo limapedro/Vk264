@@ -97,7 +97,8 @@ void fasterSearch16(ivec2 origin, ivec2 mvp, ivec2 candidates[8], int candidateC
                     out ivec2 preMv, out int preCost, out int preCostMv) {
     // subme>=3: evaluate the clipped predictor and all candidates at subpel
     // precision before rounding the best predictor for the full-pel HEX search.
-    ivec2 predictor = clamp(mvp, ivec2(mnx, mny), ivec2(mxx, mxy));
+    ivec2 predictor = clamp(mvp, ivec2(limX0 * 4, limY0 * 4),
+                            ivec2(limX1 * 4, limY1 * 4));
     int predictorCost = paritySad16At(origin, predictor, address) + fasterMvCost(qp, mvp, predictor);
     int originalPredictorCost = predictorCost;
     ivec2 valid[8];
