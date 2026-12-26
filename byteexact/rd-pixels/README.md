@@ -112,6 +112,26 @@ The result contains prediction and reconstructed planes, the canonical
 `MbState`, CBP/NNZ diagnostics, per-plane and total SSD, both entropy
 observations, and the selected `RdCostResult`.
 
+### Strict MB 1 intra replay
+
+`intra_mb1_replay_test.cpp` is a self-contained regression for frame 0/MB 1 of
+the 194x130 six-frame fixture.  Its embedded source, prediction, NNZ/history,
+and CABAC state come from instrumented core-164 runs whose streams matched the
+clean references (CAVLC SHA-256 `9513379c...`, CABAC SHA-256 `89ea4140...`).
+The replay checks both entropy modes and both intra candidates:
+
+| Mode | Candidate | SSD | CBP | RD bit cost | RD cost |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CAVLC | I16x16 | 177 | 15/2 | 3361 | 3538 |
+| CAVLC | I4x4 | 280 | 15/2 | 3288 | 3568 |
+| CABAC | I16x16 | 177 | 15/2 | 2441 | 2618 |
+| CABAC | I4x4 | 280 | 15/2 | 2218 | 2498 |
+
+The I4 chroma input is captured immediately before `x264_mb_encode_chroma`.
+The earlier pre-RD debug buffer can contain the preceding I16 reconstruction;
+using it would incorrectly zero the I4 chroma residual.  This is a component
+replay only, not production or full-medium parity.
+
 ### P-skip probe
 
 `probe_p16_skip(input, skip_mv)` is the standalone scalar counterpart of
@@ -153,6 +173,7 @@ inventing pixels.
 * `c_oracle_main.c` — standalone deterministic, self-checking C-oracle golden printer.
 * `rd_pixels_test.cpp` — deterministic primitive, golden, branch, profile, and
   boundary tests.
+* `intra_mb1_replay_test.cpp` — strict later-MB CAVLC/CABAC intra replay.
 * `CMakeLists.txt` — standalone C/C++ build; no Vulkan dependency.
 * `.gitignore` — keeps `.build/` and compiler artifacts out of version control.
 
