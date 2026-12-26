@@ -9,9 +9,10 @@ claim.
 ## Verified profile
 
 - 8-bit progressive 4:2:0, one whole `P_L0` / `D_16x16` candidate.
-- One selected reference; the host packs its explicit border. The current test
-  ABI uses a 32x32 visible luma reference and 16x16 visible chroma references,
-  each with an 8-pixel border.
+- One selected reference packed per invocation; the host can retain one or two
+  ordered references for entropy state. The current test ABI uses a 32x32
+  visible luma reference and 16x16 visible chroma references, each with an
+  8-pixel border.
 - Quarter-pel luma MV and 1/8-chroma-pel interpolation, including negative MVs.
 - Fixed luma QP 0..51 and the standard 4:2:0 chroma-QP mapping.
 - 4x4 DCT, flat-CQM quantization/dequantization, DCT decimation, chroma
@@ -74,8 +75,9 @@ bindings.
   shifts. `transform.glsl`'s `inverseBlock` has a different layout and is not
   interchangeable with this CPU oracle.
 * NNZ output uses the full 256-word cache: chroma AC scan8 positions extend to
-  119. The host merges only current-MB entries into `P16Input::initial_nnz`,
-  preserving unavailable-neighbour `0x80` markers and preceding-MB history.
+  119. The host merges only current-MB entries, preserving either the legacy
+  `P16Input::initial_nnz` neighbours or an explicit `initial_mb` history and
+  `initial_cabac` context supplied by the caller.
 
 ## Build and test
 
@@ -98,18 +100,20 @@ Verified with direct Clang and MSVC/CMake builds and Vulkan 1.1 on the AMD
 Radeon RX 7600:
 
 ```text
-rd_pixels_gpu: PASS checks=145 failures=0 cases=6 plus repeat
+rd_pixels_gpu: PASS checks=169 failures=0 cases=7 plus repeat
 100% tests passed, 0 tests failed out of 1
 ```
 
 Coverage includes patterned two-reference input with first-MB unavailable NNZ
-markers, zero residual, QP51 decimation, negative quarter-pel motion, aligned
-full-pel motion, half-pel motion, exact planes/coefficients/NNZ/SSD, host
-CAVLC/CABAC/RD comparisons, and deterministic repeated dispatch.
+markers, a two-reference captured neighbour/QP/CBP/MVD/CABAC-history case, zero
+residual, QP51 decimation, negative quarter-pel motion, aligned full-pel motion,
+half-pel motion, exact planes/coefficients/NNZ/SSD, host CAVLC/CABAC/RD
+comparisons, and deterministic repeated dispatch.
 
 ## Remaining boundaries
 
-This unit does not provide automatic frame-border expansion, complete
-preceding-MB history, partitions, skip/intra candidates, rate control, NAL
-construction, or encoder integration. Those are separate parity milestones.
+This unit does not provide automatic frame-border expansion or automatic
+preceding-MB history capture (callers supply `initial_mb`/`initial_cabac`
+explicitly), partitions, skip/intra candidates, rate control, NAL construction,
+or encoder integration. Those are separate parity milestones.
 The vendored x264 source is GPL-licensed; see `x264-vulkan/COPYING`.

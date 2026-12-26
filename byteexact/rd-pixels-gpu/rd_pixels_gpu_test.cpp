@@ -154,7 +154,7 @@ std::uint32_t hashPlane(const rd_pixels::Plane& plane) {
 
 x264_rd::MbState gpuMbState(const rd_pixels::P16Input& input,
                             const std::vector<std::uint32_t>& out) {
-    x264_rd::MbState mb;
+    x264_rd::MbState mb = input.initial_mb ? *input.initial_mb : x264_rd::MbState{};
     mb.slice_type = x264_rd::SLICE_TYPE_P;
     mb.mb_type = x264_rd::P_L0;
     mb.partition = x264_rd::D_16x16;
@@ -165,15 +165,17 @@ x264_rd::MbState gpuMbState(const rd_pixels::P16Input& input,
     mb.mvd[0][0][0] = input.mv.x-input.mvp.x;
     mb.mvd[0][0][1] = input.mv.y-input.mvp.y;
     mb.qp = input.qp;
-    mb.last_qp = input.qp;
-    mb.last_dqp = 0;
-    mb.cbp_left = -1;
-    mb.cbp_top = -1;
+    if (!input.initial_mb) {
+        mb.last_qp = input.qp;
+        mb.last_dqp = 0;
+        mb.cbp_left = -1;
+        mb.cbp_top = -1;
+    }
     mb.chroma_format = x264_rd::CHROMA_420;
     mb.profile_idc = x264_rd::PROFILE_HIGH;
     mb.transform_8x8 = false;
     mb.pps_transform_8x8_mode = false;
-    mb.nnz = input.initial_nnz;
+    if (!input.initial_mb) mb.nnz = input.initial_nnz;
     for (int i = 0; i < 51; ++i)
         mb.nnz[x264_rd::cache_index(x264_rd::scan8(i))] =
             static_cast<int>(out[OUT_NNZ+x264_rd::scan8(i)]);
@@ -294,7 +296,10 @@ void compareCase(const char* spv, const rd_pixels::P16Input& input, const char* 
     const auto gpuCavlc = x264_rd::macroblock_size_cavlc(gpuCavlcMb, false);
     expectEq(gpuCavlc.bits, cpuCavlc.cavlc.bits, name);
     x264_rd::CabacState initialCabac;
-    initialCabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+    if (input.initial_cabac)
+        initialCabac = *input.initial_cabac;
+    else
+        initialCabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
     auto gpuCabacMb = gpuMb;
     const auto gpuCabac = x264_rd::macroblock_size_cabac(gpuCabacMb, initialCabac);
     expectEq(gpuCabac.f8_bits_encoded, cpuCabac.cabac.f8_bits_encoded, name);
@@ -305,8 +310,7 @@ void compareCase(const char* spv, const rd_pixels::P16Input& input, const char* 
         static_cast<std::int64_t>(out[13]), false);
     expectEq(gpuRdCavlc.cost, cpuCavlc.rd.cost, name);
     auto gpuRdCabacMb = gpuMb;
-    x264_rd::CabacState rdCabac;
-    rdCabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+    x264_rd::CabacState rdCabac = initialCabac;
     const auto gpuRdCabac = x264_rd::rd_cost_mb_from_ssd(
         gpuRdCabacMb, rdCabac, cpuCabac.lambda2,
         static_cast<std::int64_t>(out[13]), true);
@@ -330,6 +334,28 @@ int main(int argc, char** argv) {
         rd_pixels::P16Input pattern = makeFixture();
         setFirstMbNeighbours(pattern);
         compareCase(argv[1], pattern, "pattern-first-mb");
+
+        rd_pixels::P16Input history = makeFixture();
+        setFirstMbNeighbours(history);
+        x264_rd::MbState initial;
+        initial.nnz = history.initial_nnz;
+        initial.cbp_left = 1573;
+        initial.cbp_top = -1;
+        initial.last_qp = history.qp - 1;
+        initial.last_dqp = 1;
+        initial.prev_mb_type = x264_rd::P_L0;
+        initial.prev_cbp = 1573;
+        const int left = x264_rd::scan8(0) - 1;
+        const int top = x264_rd::scan8(0) - 8;
+        initial.ref[0][x264_rd::cache_index(left)] = 0;
+        initial.ref[0][x264_rd::cache_index(top)] = 1;
+        initial.mvd_cache[0][2*x264_rd::cache_index(left)] = 12;
+        initial.mvd_cache[0][2*x264_rd::cache_index(left) + 1] = 4;
+        history.initial_mb = initial;
+        x264_rd::CabacState historyCabac;
+        historyCabac.init_context(x264_rd::SLICE_TYPE_P, history.qp + 1, 1, false);
+        history.initial_cabac = historyCabac;
+        compareCase(argv[1], history, "history-two-ref");
 
         rd_pixels::P16Input zero = makeFixture();
         const auto prediction = rd_pixels::motion_compensate_p16(zero);
@@ -375,6 +401,6 @@ int main(int argc, char** argv) {
         std::printf("rd_pixels_gpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=6 plus repeat\n", checks);
+    std::printf("rd_pixels_gpu: PASS checks=%d failures=0 cases=7 plus repeat\n", checks);
     return 0;
 }
