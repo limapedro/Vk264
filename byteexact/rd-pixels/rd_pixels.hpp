@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "rd_cost.hpp"
@@ -70,6 +71,17 @@ struct P16Input {
     // Supply x264's 0x80 unavailable-neighbour markers (and any preceding-MB
     // history) when reproducing entropy contexts from a real frame.
     std::array<int, x264_rd::CACHE_SIZE> initial_nnz{};
+
+    // Optional surrounding macroblock history for a non-first MB.  When
+    // present, its neighbour NNZ/ref/MVD caches and QP/CBP history are copied
+    // before the current P16 candidate fields are overwritten.  The scalar
+    // inputs above still select the current source, reference, MV and QP.
+    // If absent, the original initial_nnz/first-MB defaults are used.
+    std::optional<x264_rd::MbState> initial_mb;
+
+    // Optional CABAC context captured before this MB's RD size calculation.
+    // A fresh P-slice context is used when this is absent.
+    std::optional<x264_rd::CabacState> initial_cabac;
 };
 
 struct P16Prediction {

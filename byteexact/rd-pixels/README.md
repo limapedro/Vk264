@@ -78,6 +78,20 @@ For one input candidate, `produce_p16_rd` performs:
 7. Observe CAVLC and CABAC on independent `MbState` copies, then call
    `rd_cost_mb_from_ssd` for the requested mode with `lambda2_for_qp(QP)`.
 
+For a non-first macroblock, `P16Input::initial_mb` can supply the complete
+surrounding `MbState` (neighbour NNZ/ref/MVD caches, CBP and QP history), and
+`P16Input::initial_cabac` can supply the CABAC context captured before the RD
+size calculation.  Current source, reference, MV, and QP still come from the
+scalar candidate fields.  If these optionals are absent, the original
+first-MB defaults and `initial_nnz` behavior are unchanged.
+
+A canonical core-164 frame-1/MB-1 replay was checked with this interface using
+the CABAC-specific decoded reference and captured history.  It matched SSD
+`197/166/166/529`, CBP `0/2`, CABAC fixed-point bits `37649`, bit cost `1334`,
+and RD cost `1863`.  This is a single-MB oracle result, not full-stream or
+`fast`-preset parity; the replay artifacts remain under ignored
+`build/parity/rd-oracle-output/`.
+
 The result contains prediction and reconstructed planes, the canonical
 `MbState`, CBP/NNZ diagnostics, per-plane and total SSD, both entropy
 observations, and the selected `RdCostResult`.

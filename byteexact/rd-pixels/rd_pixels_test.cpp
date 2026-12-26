@@ -407,6 +407,60 @@ void test_initial_nnz_state() {
            "current DC NNZ is cleared", id);
 }
 
+void test_initial_mb_and_cabac_state() {
+    rd_pixels::P16Input input = make_fixture();
+    x264_rd::MbState initial;
+    initial.nnz = input.initial_nnz;
+    initial.cbp_left = 1573;
+    initial.cbp_top = -1;
+    initial.last_qp = input.qp - 1;
+    initial.last_dqp = 1;
+    initial.prev_mb_type = x264_rd::P_L0;
+    initial.prev_cbp = 1573;
+
+    const int left = x264_rd::scan8(0) - 1;
+    const int top = x264_rd::scan8(0) - 8;
+    initial.ref[0][x264_rd::cache_index(left)] = 0;
+    initial.ref[0][x264_rd::cache_index(top)] = 1;
+    initial.ref[1][x264_rd::cache_index(left)] = -2;
+    initial.ref[1][x264_rd::cache_index(top)] = -2;
+    initial.mvd_cache[0][2*x264_rd::cache_index(left) + 0] = 12;
+    initial.mvd_cache[0][2*x264_rd::cache_index(left) + 1] = 4;
+    initial.mvd_cache[0][2*x264_rd::cache_index(top) + 0] = 3;
+    initial.mvd_cache[0][2*x264_rd::cache_index(top) + 1] = 2;
+    input.initial_mb = initial;
+
+    // Use a different valid P context to prove that the optional state, not
+    // a fresh context initialized from input.qp, reaches the writer.
+    x264_rd::CabacState initial_cabac;
+    initial_cabac.init_context(x264_rd::SLICE_TYPE_P, input.qp + 1, 1, false);
+    input.initial_cabac = initial_cabac;
+
+    const auto result = rd_pixels::produce_p16_rd(input, rd_pixels::EntropyMode::Cabac);
+    x264_rd::MbState expected_mb = result.mb;
+    const auto expected = x264_rd::macroblock_size_cabac(expected_mb, initial_cabac);
+    const int id = 5600;
+    expect_eq(result.mb.cbp_left, initial.cbp_left, "initial CBP left preserved", id);
+    expect_eq(result.mb.cbp_top, initial.cbp_top, "initial CBP top preserved", id);
+    expect_eq(result.mb.last_qp, initial.last_qp, "initial last QP preserved", id);
+    expect_eq(result.mb.last_dqp, initial.last_dqp, "initial last DQP preserved", id);
+    expect_eq(result.mb.prev_mb_type, initial.prev_mb_type, "initial previous type preserved", id);
+    expect_eq(result.mb.prev_cbp, initial.prev_cbp, "initial previous CBP preserved", id);
+    expect_eq(result.mb.ref[0][x264_rd::cache_index(left)], 0, "initial left ref preserved", id);
+    expect_eq(result.mb.ref[0][x264_rd::cache_index(top)], 1, "initial top ref preserved", id);
+    expect_eq(result.mb.mvd_cache[0][2*x264_rd::cache_index(left)], 12,
+              "initial MVD cache preserved before writer", id);
+    expect_eq(result.mb.qp, input.qp, "current QP comes from candidate", id);
+    expect_eq(result.mb.mvd[0][0][0], input.mv.x - input.mvp.x,
+              "current MVD comes from candidate", id);
+    expect_eq(result.cabac.f8_bits_encoded, expected.f8_bits_encoded,
+              "initial CABAC state reaches writer", id);
+    expect_eq(hash_cabac(result.cabac), hash_cabac(expected),
+              "initial CABAC context bytes reach writer", id);
+    expect_eq(result.rd.f8_bits, expected.f8_bits_encoded,
+              "selected CABAC RD uses initial state", id);
+}
+
 void test_references_and_profile() {
     rd_pixels::P16Input input = make_fixture();
     const int id = 5000;
@@ -456,6 +510,7 @@ int main() {
         test_zero_and_early_chroma();
         test_qp_decimation_and_determinism();
         test_initial_nnz_state();
+        test_initial_mb_and_cabac_state();
         test_references_and_profile();
         // Invalid-input checks are kept separate so a fixture error cannot be
         // mistaken for a successful boundary test.
@@ -497,6 +552,6 @@ int main() {
         std::printf("rd_pixels_cpu: FAIL checks=%d failures=%d\n", checks, failures);
         return 1;
     }
-    std::printf("rd_pixels_cpu: PASS checks=%d failures=0 groups=8\n", checks);
+    std::printf("rd_pixels_cpu: PASS checks=%d failures=0 groups=9\n", checks);
     return 0;
 }

@@ -621,10 +621,11 @@ std::int64_t chroma_var2(const Plane& source_u, const Plane& prediction_u,
 }
 
 x264_rd::MbState make_mb_state(const P16Input& input) {
-    x264_rd::MbState mb;
-    mb.nnz = input.initial_nnz;
+    x264_rd::MbState mb = input.initial_mb ? *input.initial_mb : x264_rd::MbState{};
+    if (!input.initial_mb)
+        mb.nnz = input.initial_nnz;
     // x264 clears the current macroblock's NNZ entries before encoding;
-    // initial_nnz supplies only the surrounding cache/history state.
+    // initial_nnz/initial_mb supply only the surrounding cache/history state.
     for (int block = 0; block < 48; ++block)
         set_nnz(mb, block, 0);
     set_nnz(mb, x264_rd::LUMA_DC, 0);
@@ -640,10 +641,12 @@ x264_rd::MbState make_mb_state(const P16Input& input) {
     mb.mvd[0][0][0] = input.mv.x - input.mvp.x;
     mb.mvd[0][0][1] = input.mv.y - input.mvp.y;
     mb.qp = input.qp;
-    mb.last_qp = input.qp;
-    mb.last_dqp = 0;
-    mb.cbp_left = -1;
-    mb.cbp_top = -1;
+    if (!input.initial_mb) {
+        mb.last_qp = input.qp;
+        mb.last_dqp = 0;
+        mb.cbp_left = -1;
+        mb.cbp_top = -1;
+    }
     mb.chroma_format = x264_rd::CHROMA_420;
     mb.profile_idc = x264_rd::PROFILE_HIGH;
     mb.transform_8x8 = false;
@@ -914,13 +917,14 @@ P16RdResult produce_p16_rd(const P16Input& input, EntropyMode mode) {
 
     x264_rd::MbState cabac_mb = result.mb;
     x264_rd::CabacState initial_cabac;
-    initial_cabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+    if (input.initial_cabac)
+        initial_cabac = *input.initial_cabac;
+    else
+        initial_cabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
     result.cabac = x264_rd::macroblock_size_cabac(cabac_mb, initial_cabac);
 
     x264_rd::MbState selected_mb = result.mb;
-    x264_rd::CabacState selected_cabac;
-    if (mode == EntropyMode::Cabac)
-        selected_cabac.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+    x264_rd::CabacState selected_cabac = initial_cabac;
     result.rd = x264_rd::rd_cost_mb_from_ssd(
         selected_mb, selected_cabac, result.lambda2, result.ssd,
         mode == EntropyMode::Cabac);
