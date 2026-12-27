@@ -2031,7 +2031,11 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
 void main() {
     uint index = gl_WorkGroupID.x;
     int qp = frameQp();
+#ifdef VK264_CABAC_SERIAL
+    if (idr() && idrWholeFrame() && !(cabacMode() && paritySerialMode())) {
+#else
     if (idr() && idrWholeFrame()) {
+#endif
         // SHADER: skewed wavefront (w=2y+x) over the whole-frame IDR slice.
         // Left/top/topleft are in earlier waves and topright (x+1,y-1) is in
         // wave w-1 (plain x+y diagonals would race it), so reconstruction
@@ -2041,7 +2045,15 @@ void main() {
         uint y = yMin + index;
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, true, x != 0u, qp);
+#ifdef VK264_CABAC_SERIAL
+    } else if (idr() && cabacMode() && paritySerialMode()) {
+        uint mb = paritySerialIndex();
+        if (mb < pc.mbWidth * pc.mbHeight)
+            processMb(mb, true, mb % pc.mbWidth != 0u, qp);
     } else if (bWaveMode()) {
+#else
+    } else if (bWaveMode()) {
+#endif
         // B direct prediction and residual share the same skewed wavefront.
         // Each workgroup owns one MB; direct records from earlier waves are
         // visible to spatial prediction through the host barrier.
@@ -2068,9 +2080,22 @@ void main() {
         // macroblocks are strictly ordered with explicit memory visibility.
         uint first = firstMb(index), count = sliceLength(index);
         bool intra = idr();
+#ifdef VK264_CABAC_SERIAL
+        bool serialCabac = intra && cabacMode() && paritySerialMode();
+        if (serialCabac) {
+            first = paritySerialIndex();
+            count = first < pc.mbWidth * pc.mbHeight ? 1u : 0u;
+        }
+        for (uint i = 0; i < count; ++i) {
+            uint mb = first + i;
+            bool haveLeft = serialCabac ? mb % pc.mbWidth != 0u : i % pc.mbWidth != 0u;
+            processMb(mb, intra, haveLeft, qp);
+        }
+#else
         for (uint i = 0; i < count; ++i) {
             uint mb = first + i;
             processMb(mb, intra, i % pc.mbWidth != 0u, qp);
         }
+#endif
     }
 }

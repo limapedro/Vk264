@@ -555,14 +555,14 @@ static int runMain(int argc, char** argv) try {
         !twoPass && config.targetBits == 0u && !parityDefaultStream;
     const bool fasterPartitionParity = preservePartitionReferences &&
         !twoPass && config.targetBits == 0u && !parityDefaultStream;
-    // The constrained subme=7 CAVLC I/P profile has a separately verified
-    // x264 settings SEI.  Keep it behind exactly the same feature gates as
-    // the RD producer; other subme=7 configurations must not inherit this
-    // option dump merely because they use the parity flag.
+    // The constrained subme=7 I/P profile has separately verified x264
+    // settings SEI in both CAVLC and CABAC modes.  Keep it behind exactly the
+    // same feature gates as the RD producer; other subme=7 configurations must
+    // not inherit this option dump merely because they use the parity flag.
     const bool strictSubme7Parity = parityFlag && intra46Flag && paritySubme == 7u &&
         config.partitions == 0u && config.subpel == 0u && config.deblock == 0u &&
         config.references >= 1u && config.references <= 3u && trellis == 0 &&
-        !twoPass && config.targetBits == 0u && !bFrames && !parityCabac &&
+        !twoPass && config.targetBits == 0u && !bFrames &&
         !(config.aq & 1u) && !parityDefaultStream;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) &&

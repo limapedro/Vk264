@@ -8,7 +8,7 @@ set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
     "shaders/transform.glsl" "shaders/bitstream.glsl" "shaders/deblock_tables.glsl"
     "shaders/macroblock_syntax.glsl" "shaders/deblock_filter.glsl"
-    "shaders/cabac.glsl" "shaders/cabac_tables.glsl" "shaders/rdcost.glsl"
+    "shaders/cabac.glsl" "shaders/cabac_tables.glsl" "shaders/cabac_rd.glsl" "shaders/cabac_rd_entropy.glsl" "shaders/rdcost.glsl"
     "shaders/trellis.glsl" "shaders/veryfast.glsl" "shaders/faster.glsl" "shaders/parity_cache.glsl"
     "shaders/history.glsl" "shaders/reference_metadata.glsl" "shaders/direct_math.glsl"
     "shaders/b_prediction.glsl" "shaders/fast_search.glsl" "shaders/fast_production.glsl"
@@ -24,6 +24,35 @@ foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual
         VERBATIM)
     list(APPEND shaders "${output}")
 endforeach()
+
+# CABAC RD reuses the verified pixel candidate producer but replaces only the
+# CAVLC cost model with the size-only CABAC writer.
+set(output "${shader_dir}/p16_rd_cabac.spv")
+add_custom_command(OUTPUT "${output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O -DVK264_CABAC_RD=1
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/p16_rd.comp" -o "${output}"
+    DEPENDS "shaders/p16_rd.comp" "shaders/cabac_rd.glsl" ${shader_dependencies}
+    VERBATIM)
+list(APPEND shaders "${output}")
+
+set(output "${shader_dir}/p16_rd_cabac_p.spv")
+add_custom_command(OUTPUT "${output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O -DVK264_CABAC_RD=1 -DVK264_CABAC_P_RD=1
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/p16_rd.comp" -o "${output}"
+    DEPENDS "shaders/p16_rd.comp" "shaders/cabac_rd.glsl" ${shader_dependencies}
+    VERBATIM)
+list(APPEND shaders "${output}")
+
+set(output "${shader_dir}/residual_cabac.spv")
+add_custom_command(OUTPUT "${output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
+    COMMAND Vulkan::glslc --target-env=vulkan1.1 -O -DVK264_CABAC_SERIAL=1
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/residual.comp" -o "${output}"
+    DEPENDS "shaders/residual.comp" ${shader_dependencies}
+    VERBATIM)
+list(APPEND shaders "${output}")
 
 # parity_serial includes the motion and residual implementations as source
 # copies with their individual #version directives removed. GLSL permits only
@@ -143,6 +172,9 @@ if(BUILD_TESTING)
         set_tests_properties(parity_wave_golden PROPERTIES ENVIRONMENT "VK264_PARITY_SERIAL=")
         add_test(NAME p16_rd_checkpoint
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/p16_rd_checkpoint.py"
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
+        add_test(NAME cabac_rd_checkpoint
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/cabac_rd_checkpoint.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
     endif()
 endif()

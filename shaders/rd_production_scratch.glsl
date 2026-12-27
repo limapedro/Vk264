@@ -28,7 +28,13 @@ bool rdCaptureEnabled() {
     return parityMode() && intra46Mode() && paritySubme() == 7u &&
         !bFrame() && pc.partitions == 0u && pc.subpel == 0u &&
         pc.deblock == 0u && pc.references <= 3u && !trellisMode() &&
+#if defined(VK264_CABAC_P_RD) || defined(VK264_CABAC_SERIAL)
+        !pictureAq() && !bWaveMode();
+#elif defined(VK264_CABAC_RD)
+        (!cabacMode() || idr()) && !pictureAq() && !bWaveMode();
+#else
         !cabacMode() && !pictureAq() && !bWaveMode();
+#endif
 }
 
 uint rdBodyBase(uint mb) { return mb * mbBodyWords; }

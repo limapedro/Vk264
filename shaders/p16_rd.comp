@@ -197,6 +197,11 @@ ivec2 p16Predictor(uint mb, int ref, bool left, bool top) {
     return medianMv(a, b, c);
 }
 
+#ifdef VK264_CABAC_RD
+#include "cabac_rd.glsl"
+#define rdRunCandidate rdRunCandidateCabac
+#endif
+
 void fillIntraSource(uint mb) {
     for (int plane = 0; plane < 3; ++plane) {
         int width = plane == 0 ? 16 : 8;
@@ -303,13 +308,21 @@ void runCapturedRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     rdMvpY = predictor.y;
     rdMvdX = rdMvX - rdMvpX;
     rdMvdY = rdMvY - rdMvpY;
+#ifdef VK264_CABAC_P_RD
+    cabacRdLoad(mb, haveLeft, haveTop);
+#endif
 
     int interRd = infiniteCost;
     int i16Rd = infiniteCost;
     int i4Rd = infiniteCost;
     // mb_analyse_p_rd: early termination permits P16 RD only when the ME
     // cost is within 3/2 of the best SATD candidate.
+#ifdef VK264_CABAC_P_RD
+    if ((!cabacMode() || (savedMode & mbIntraMode) == 0u) &&
+        interSatd <= (satd * 3) / 2) {
+#else
     if (interSatd <= (satd * 3) / 2) {
+#endif
         rdRunCandidate(0, qp);
         interRd = rdCandidateCost;
     }
@@ -365,8 +378,12 @@ void runCapturedRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     // stage does for intra selections.  Neighbour motion prediction uses the
     // published MV/type, not this RD cost.
     matches[matchBase].cost = mbBody[body + RD_BODY_META + RD_META_COST];
+#ifdef VK264_CABAC_P_RD
+    cabacRdCommit();
+#endif
 }
 
+#ifndef VK264_CABAC_P_RD
 void runCapturedIntraRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     const int infiniteCost = 0x7fffffff;
     uint body = rdBodyBase(mb);
@@ -389,6 +406,9 @@ void runCapturedIntraRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     rdRefCount = 1;
     rdMvX = rdMvY = rdMvpX = rdMvpY = 0;
     rdMvdX = rdMvdY = 0;
+#ifdef VK264_CABAC_RD
+    cabacRdLoad(mb, haveLeft, haveTop);
+#endif
 
     int i16Rd = infiniteCost;
     int i4Rd = infiniteCost;
@@ -432,8 +452,28 @@ void runCapturedIntraRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     } else {
         matches[matchBase + 1u].mv = ivec2(0);
     }
+#ifdef VK264_CABAC_RD
+    cabacRdCommit();
+#endif
 }
+#endif
 
+#ifdef VK264_CABAC_P_RD
+void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
+    uint matchBase = MATCH_STRIDE * mb;
+    uint body = rdBodyBase(mb);
+    bool captured = rdCaptureEnabled() &&
+        mbBody[body + RD_BODY_META + RD_META_VALID] != 0u;
+    if (!captured || !cabacMode()) return;
+    uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
+    if ((matches[matchBase].mode & 0x80000000u) != 0u ||
+        (savedMode & 0x80000000u) != 0u) {
+        cabacRdCommitSkip(mb, haveLeft, haveTop);
+        return;
+    }
+    runCapturedRd(mb, haveLeft, haveTop, qp);
+}
+#else
 void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
     uint matchBase = MATCH_STRIDE * mb;
     uint body = rdBodyBase(mb);
@@ -443,6 +483,18 @@ void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
         runCapturedIntraRd(mb, haveLeft, haveTop, qp);
         return;
     }
+#ifdef VK264_CABAC_P_RD
+    if (captured && cabacMode()) {
+        uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
+        if ((matches[matchBase].mode & 0x80000000u) != 0u ||
+            (savedMode & 0x80000000u) != 0u) {
+            cabacRdCommitSkip(mb, haveLeft, haveTop);
+            return;
+        }
+        runCapturedRd(mb, haveLeft, haveTop, qp);
+        return;
+    }
+#endif
     if (!p16ExactPath()) return;
     if (captured) {
         uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
@@ -478,11 +530,24 @@ void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
     rdRunCandidate(0, qp);
     copyP16Result(mb);
 }
+#endif
 
 void main() {
+#ifdef VK264_CABAC_P_RD
+    uint mb = paritySerialIndex();
+    if (mb >= pc.mbWidth * pc.mbHeight) return;
+    bool haveLeft = mb % pc.mbWidth != 0u;
+    bool haveTop = parityWholeFrame() ? mb >= pc.mbWidth :
+        (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
+    runP16Rd(mb, haveLeft, haveTop, int(frameQp()));
+#else
     uint index = gl_WorkGroupID.x;
     uint mb;
+#ifdef VK264_CABAC_RD
+    if (idr() && !(paritySerialMode() && cabacMode())) {
+#else
     if (idr()) {
+#endif
         uint wave = pc.idrWave;
         uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1u;
         uint y = yMin + index;
@@ -496,4 +561,5 @@ void main() {
     bool haveTop = (bWaveMode() || idrWholeFrame() || parityWholeFrame())
         ? mb >= pc.mbWidth : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
     runP16Rd(mb, haveLeft, haveTop, int(frameQp()));
+#endif
 }

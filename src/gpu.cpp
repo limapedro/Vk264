@@ -105,6 +105,9 @@ struct EncoderGpu::Impl {
     VkPipeline frameDeblock{};
     VkPipeline bDirect{};
     VkPipeline p16RdPipeline{};
+    VkPipeline cabacRdPipeline{};
+    VkPipeline cabacRdPPipeline{};
+    VkPipeline residualCabacPipeline{};
     VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
@@ -145,6 +148,9 @@ struct EncoderGpu::Impl {
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
             if (bDirect) vkDestroyPipeline(device, bDirect, nullptr);
             if (p16RdPipeline) vkDestroyPipeline(device, p16RdPipeline, nullptr);
+            if (cabacRdPipeline) vkDestroyPipeline(device, cabacRdPipeline, nullptr);
+            if (cabacRdPPipeline) vkDestroyPipeline(device, cabacRdPPipeline, nullptr);
+            if (residualCabacPipeline) vkDestroyPipeline(device, residualCabacPipeline, nullptr);
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
             if (repack) vkDestroyPipeline(device, repack, nullptr);
             if (parityCounts) vkDestroyPipeline(device, parityCounts, nullptr);
@@ -453,15 +459,21 @@ struct EncoderGpu::Impl {
         for (std::uint32_t i = 0; i < setTotal; ++i) updateDescriptors(i);
         RT("init: descriptors done");
         const std::uint32_t p16Subme = (c.aq >> 26) & 15u;
-        const bool p16RdConfig = (c.aq & (1u << 22)) && (c.aq & (1u << 25)) &&
+        const bool rdConfig = (c.aq & (1u << 22)) && (c.aq & (1u << 25)) &&
             (p16Subme == 6u || p16Subme == 7u) && c.partitions == 0u &&
             c.subpel == 0u && c.deblock == 0u && c.references <= 3u &&
-            !(c.aq & (1u << 20)) && !(c.aq & 1u) && !(c.aq & (1u << 21));
+            !(c.aq & 1u) && !(c.aq & (1u << 21));
+        const bool p16RdConfig = rdConfig && !(c.aq & (1u << 20));
+        const bool cabacRdConfig = rdConfig && (c.aq & (1u << 20));
         for (int i = 0; i < StageCount; ++i) {
             if ((i == FlatIntra && !c.flatIntra) || (i == Deblock && c.deblock != 1)) continue;
             pipelines[i] = makePipeline(shaderNames[i]);
         }
         if (p16RdConfig) p16RdPipeline = makePipeline("p16_rd");
+        if (cabacRdConfig) {
+            cabacRdPipeline = makePipeline("p16_rd_cabac");
+            residualCabacPipeline = makePipeline("residual_cabac");
+        }
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
         if ((c.aq & (1u << 19)) != 0u || envFlag("VK264_B_DIRECT_PIPELINE"))
             bDirect = makePipeline("b_direct");
@@ -868,6 +880,13 @@ struct EncoderGpu::Impl {
         dispatch(HalfPel, filter ? c.mbWidth + 1 : 0, 2 * c.mbHeight + 1);
         if (filter || pyramid) barrier(compute, write, compute, read);
         bool parityP = parity && !intra && !isB;
+        if (parityP && cabacRdPipeline != VK_NULL_HANDLE &&
+            (c.aq & (1u << 20)) != 0u && cabacRdPPipeline == VK_NULL_HANDLE)
+            cabacRdPPipeline = makePipeline("p16_rd_cabac_p");
+        bool cabacRdSerial =
+            (intra && cabacRdPipeline != VK_NULL_HANDLE ||
+             parityP && cabacRdPPipeline != VK_NULL_HANDLE) &&
+            (c.aq & (1u << 20)) != 0u;
         if (bWave) {
             // Spatial direct prediction reads final motion history from
             // left/top/topright neighbours.  The skewed wavefront w=2*y+x
@@ -887,7 +906,7 @@ struct EncoderGpu::Impl {
                 vkCmdDispatch(commands, count, 1, 1);
                 barrier(compute, write, compute, read | write);
             }
-        } else if (parityP) {
+        } else if (parityP && !cabacRdSerial) {
             if (envFlag("VK264_PARITY_SERIAL")) {
                 // Exact raster order without the combined shader.  Each
                 // standalone dispatch handles one MB; the host barrier makes
@@ -923,21 +942,48 @@ struct EncoderGpu::Impl {
             }
         }
         else {
-        dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 9 : 1);
+        // The CABAC serial parity scheduler below dispatches Motion once per
+        // MB in raster order.  A preliminary whole-frame Motion dispatch is
+        // invalid here: its non-serial wave mapping can address out-of-range
+        // MBs and alias the temporal mirror/seed regions.
+        const bool skipInitialMotion = parityP && cabacRdSerial;
+        dispatch(Motion, skipInitialMotion ? 0 : (intra || isB ? 0 : mbCount), c.partitions && c.motionRadius ? 9 : 1);
         barrier(compute, write, compute, read | write);
         bool spatial = pyramid && c.partitions == 0 && c.subpel;
         dispatch(Spatial, spatial ? mbCount : 0);
         if (spatial) barrier(compute, write, compute, read | write);
         bool olderReferences = paired && !isB && c.references > 1 && c.frameIndex % c.gop > 1;
-        dispatch(OlderReferences, olderReferences ? mbCount : 0);
+        dispatch(OlderReferences, (skipInitialMotion || !olderReferences) ? 0 : mbCount);
         if (olderReferences) barrier(compute, write, compute, read | write);
         // Residual walks each slice serially inside one workgroup when
         // neighbouring macroblocks can affect each other (intra prediction,
         // CAVLC nC context, and the motion predictor).  One workgroup per
         // slice keeps slices parallel while removing cross-workgroup races;
         // the shader emits a buffer memory barrier between consecutive MBs.
-        if (intra && (c.gop > 1u || parity) && !cabacSlices) dispatchIdrWaves(c);
-        else dispatch(Residual, c.sliceCount);
+        if (cabacRdSerial) {
+            // CABAC contexts and intra predictions are both raster-causal.
+            // Capture and select one MB at a time, with a host barrier between
+            // residual and RD and before the next MB.
+            for (std::uint32_t mb = 0; mb < mbCount; ++mb) {
+                FrameConfig serial = c;
+                serial.aq |= (1u << 30);
+                serial.idrWave = mb;
+                vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(serial), &serial);
+                if (parityP) {
+                    dispatchPipeline(pipelines[Motion], 1);
+                    barrier(compute, write, compute, read | write);
+                }
+                dispatchPipeline(residualCabacPipeline, 1);
+                barrier(compute, write, compute, read | write);
+                dispatchPipeline(intra ? cabacRdPipeline : cabacRdPPipeline, 1);
+                barrier(compute, write, compute, read | write);
+            }
+        } else if (intra && (c.gop > 1u || parity) && !cabacSlices) {
+            dispatchIdrWaves(c);
+        } else {
+            dispatch(Residual, c.sliceCount);
+        }
         }
         // The parity wave/serial loops push per-wave and second-pass configs.
         // Restore the effective frame config before any downstream stage.
