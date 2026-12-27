@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check import check_reconstruction, make_source, verify_stream  # noqa: E402
 
 WIDTH, HEIGHT, FRAMES = 194, 130, 6
-EXPECTED_BYTES = 36231
-EXPECTED_SHA256 = "ad4ee62f7a85b083f4adb613c40d56751c31fbf30ddc1866cacd2b0eb58a046b"
+EXPECTED_BYTES = 35958
+EXPECTED_SHA256 = "861ad8822199896273f40fb2e89b62a10f35950dc84a14a64348dfb5d03aba5d"
 
 
 def encode(encoder: Path, source: Path, stream: Path, recon: Path | None,

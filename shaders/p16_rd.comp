@@ -6,6 +6,7 @@
 #include "transform.glsl"
 #include "rdcost.glsl"
 #include "intra_rd_scratch.glsl"
+#include "rd_production_scratch.glsl"
 
 layout(local_size_x = 1) in;
 
@@ -95,24 +96,54 @@ void loadP16InitialNnz(uint mb, bool haveLeft, bool haveTop) {
 
 // Copy the scratch scan-order coefficients into production's transposed
 // natural-order storage.  coeffScan4 is exactly transpose(scan4Table).
-void copyP16Result(uint mb) {
+void copyRdResult(uint mb, int type) {
     uint mbBase = mb * mbCoefficients;
     for (int i = 0; i < 432; ++i) coefficients[mbBase + uint(i)] = 0;
-    for (int block = 0; block < 36; ++block) {
-        int productionBlock = block < 16 ? lumaOrder[block] : (block < 32 ? block : block - 12);
+
+    // P16 and I16 use 8x8-group-major scratch blocks.  I4 uses the
+    // sequential scan8 order in which x264 analyses and encodes the blocks.
+    for (int block = 0; block < 16; ++block) {
+        int productionBlock = type == 2
+            ? intraBlockY[block] * 4 + intraBlockX[block]
+            : lumaOrder[block];
         if (getNnzBlock(block) == 0) continue;
         for (int i = 0; i < 16; ++i)
             coefficients[mbBase + uint(productionBlock * 16 + coeffScan4[i])] = coefficient(block, i);
     }
     for (int channel = 0; channel < 2; ++channel) {
+        for (int local = 0; local < 4; ++local) {
+            int scratchBlock = 16 + channel * 16 + local;
+            int productionBlock = 16 + channel * 4 + local;
+            if (getNnzBlock(scratchBlock) == 0) continue;
+            for (int i = 0; i < 16; ++i)
+                coefficients[mbBase + uint(productionBlock * 16 + coeffScan4[i])] =
+                    coefficient(scratchBlock, i);
+        }
         if (getNnzBlock(49 + channel) != 0)
             for (int i = 0; i < 4; ++i)
                 coefficients[mbBase + 400u + uint(channel * 4 + i)] = rdChromaDc(channel, i);
     }
-    for (int productionBlock = 0; productionBlock < 24; ++productionBlock) {
-        int scratchBlock = productionBlock < 16 ? lumaOrder[productionBlock]
-            : (productionBlock < 20 ? productionBlock : productionBlock + 12);
-        coefficients[mbBase + 408u + uint(productionBlock)] = getNnzBlock(scratchBlock);
+    if (type == 1) {
+        // I16 has a separate scanned luma-DC array in the scratch producer.
+        for (int i = 0; i < 16; ++i)
+            coefficients[mbBase + 384u + uint(coeffScan4[i])] =
+                int(rdOutputWords[OUT_LUMA16_DC + i]);
+    }
+
+    // Production keeps NNZ for the 24 ordinary luma/chroma blocks.  DC NNZ
+    // is derived from the coefficient arrays by the entropy writer.
+    for (int block = 0; block < 16; ++block) {
+        int productionBlock = type == 2
+            ? intraBlockY[block] * 4 + intraBlockX[block]
+            : lumaOrder[block];
+        coefficients[mbBase + 408u + uint(productionBlock)] = getNnzBlock(block);
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+        for (int local = 0; local < 4; ++local) {
+            int scratchBlock = 16 + channel * 16 + local;
+            int productionBlock = 16 + channel * 4 + local;
+            coefficients[mbBase + 408u + uint(productionBlock)] = getNnzBlock(scratchBlock);
+        }
     }
 
     // Reconstruction is packed four 8-bit pixels per uint, just like the
@@ -135,6 +166,8 @@ void copyP16Result(uint mb) {
         }
     }
 }
+
+void copyP16Result(uint mb) { copyRdResult(mb, 0); }
 
 
 ivec2 p16NeighbourMv(uint nmb) {
@@ -164,10 +197,7 @@ ivec2 p16Predictor(uint mb, int ref, bool left, bool top) {
     return medianMv(a, b, c);
 }
 
-void fillP16Input(uint mb) {
-    uint matchBase = MATCH_STRIDE * mb;
-    int ref = int(referenceIndex(mb));
-    ivec2 mv = matches[matchBase].mv;
+void fillP16Input(uint mb, ivec2 mv, int ref) {
     uint address = ref == 0 ? pc.previousWords : referenceOffset(uint(ref));
     for (int plane = 0; plane < 3; ++plane) {
         int width = plane == 0 ? 16 : 8;
@@ -185,11 +215,163 @@ void fillP16Input(uint mb) {
     }
 }
 
+int capturedMeta(uint body, int offset) {
+    return int(mbBody[body + RD_BODY_META + offset]);
+}
+
+void loadCapturedSyntax(uint body) {
+    rdI16Mode = capturedMeta(body, RD_META_I16_MODE);
+    rdChromaMode = capturedMeta(body, RD_META_CHROMA_MODE);
+    for (int i = 0; i < 16; ++i) {
+        rdI4Predicted[i] = capturedMeta(body, RD_META_I4_PRED + i);
+        rdI4Actual[i] = capturedMeta(body, RD_META_I4_ACTUAL + i);
+    }
+    for (int i = 0; i < 256; ++i)
+        rdI4PredictionY[i] = int(mbBody[body + RD_BODY_I4_Y + i]);
+}
+
+void loadCapturedPrediction(uint body, int type) {
+    // The source planes and initial NNZ are shared by all candidates.  Only
+    // the prediction planes change: I16 uses the chosen 16x16 mode, while I4
+    // uses the sequentially captured prediction of each individual block.
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            int value = type == 1
+                ? int(mbBody[body + RD_BODY_I16_Y + y * 16 + x])
+                : int(mbBody[body + RD_BODY_I4_Y + y * 16 + x]);
+            rdInputWords[IN_REF_Y + y * 16 + x] = uint(value);
+        }
+    }
+    for (int plane = 0; plane < 2; ++plane) {
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                int value = int(mbBody[body + RD_BODY_CHROMA + plane * 64 + y * 8 + x]);
+                int base = plane == 0 ? IN_REF_U : IN_REF_V;
+                rdInputWords[base + y * 8 + x] = uint(value);
+            }
+        }
+    }
+}
+
+void runCapturedRd(uint mb, bool haveLeft, bool haveTop, int qp) {
+    const int infiniteCost = 0x7fffffff;
+    uint body = rdBodyBase(mb);
+    uint matchBase = MATCH_STRIDE * mb;
+    uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
+    ivec2 savedMv = ivec2(capturedMeta(body, RD_META_MV_X),
+                          capturedMeta(body, RD_META_MV_Y));
+    int savedRef = int((savedMode >> 1u) & 15u);
+    int savedCost = capturedMeta(body, RD_META_COST);
+    int refCount = int(max(availableReferences(), 1u));
+    int i16Valid = capturedMeta(body, RD_META_I16_VALID);
+    int i4Valid = capturedMeta(body, RD_META_I4_VALID);
+    int i16Satd = i16Valid != 0 ? capturedMeta(body, RD_META_INTRA_SATD) : infiniteCost;
+    int i4Satd = i4Valid != 0 ? capturedMeta(body, RD_META_I4_SATD) : infiniteCost;
+    int interSatd = savedCost + costRef(qp, refCount - 1, savedRef);
+    int intraSatd = min(i16Satd, i4Satd);
+    int satd = min(interSatd, intraSatd);
+    int intraThreshold = interSatd * 5 / 4 + 1;
+
+    fillP16Input(mb, savedMv, savedRef);
+    loadP16InitialNnz(mb, haveLeft, haveTop);
+    loadCapturedSyntax(body);
+    rdQp = qp;
+    rdLastQp = qp; // fixed-QP parity: no QP delta between candidates
+    rdCbpLeft = -1;
+    rdCbpTop = -1;
+    rdIntraMbTypeOffset = 5; // P-slice intra mb_type prefix
+    rdMb = 1u;
+    rdReference = savedRef;
+    rdRefCount = refCount;
+    ivec2 predictor = p16Predictor(mb, savedRef, haveLeft, haveTop);
+    rdMvX = savedMv.x;
+    rdMvY = savedMv.y;
+    rdMvpX = predictor.x;
+    rdMvpY = predictor.y;
+    rdMvdX = rdMvX - rdMvpX;
+    rdMvdY = rdMvY - rdMvpY;
+
+    int interRd = infiniteCost;
+    int i16Rd = infiniteCost;
+    int i4Rd = infiniteCost;
+    // mb_analyse_p_rd: early termination permits P16 RD only when the ME
+    // cost is within 3/2 of the best SATD candidate.
+    if (interSatd <= (satd * 3) / 2) {
+        rdRunCandidate(0, qp);
+        interRd = rdCandidateCost;
+    }
+    // intra_rd uses the inter SATD threshold, not the already-minimized
+    // inter/intra threshold used by mb_analyse_p_rd.
+    if (i16Valid != 0 && i16Satd < intraThreshold) {
+        loadCapturedPrediction(body, 1);
+        rdRunCandidate(1, qp);
+        i16Rd = rdCandidateCost;
+    }
+    if (i4Valid != 0 && i4Satd < intraThreshold) {
+        loadCapturedPrediction(body, 2);
+        rdRunCandidate(2, qp);
+        i4Rd = rdCandidateCost;
+    }
+
+    // Final x264 order is inter, I16, I8, I4, PCM with strict '<'.  This
+    // constrained producer has no I8 or PCM candidate, so those entries stay
+    // at infinity rather than being approximated.
+    int best = interRd;
+    int winner = 0;
+    if (i16Rd < best) { best = i16Rd; winner = 1; }
+    if (i4Rd < best) { best = i4Rd; winner = 2; }
+    if (best == infiniteCost) return;
+
+    if (winner == 0) {
+        // Restore the inter prediction inputs after the intra evaluations.
+        fillP16Input(mb, savedMv, savedRef);
+        rdRunCandidate(0, qp);
+        copyRdResult(mb, 0);
+        matches[matchBase].mode = savedMode;
+        matches[matchBase].mv = savedMv;
+    } else {
+        int i16Mode = capturedMeta(body, RD_META_I16_MODE);
+        int chromaMode = capturedMeta(body, RD_META_CHROMA_MODE);
+        loadCapturedPrediction(body, winner);
+        rdRunCandidate(winner, qp);
+        copyRdResult(mb, winner);
+        matches[matchBase].mode = intraModeBits(uint(i16Mode)) |
+            (uint(chromaMode) << 10u) | (winner == 2 ? mbI4x4Flag : 0u);
+        matches[matchBase].mv = ivec2(0);
+        if (winner == 2) {
+            uint p0 = 0u, p1 = 0u;
+            for (int s = 0; s < 16; ++s) {
+                uint mode = mbBody[body + RD_BODY_META + RD_META_I4_ACTUAL + s];
+                if (s < 8) p0 |= mode << (4 * s);
+                else p1 |= mode << (4 * (s - 8));
+            }
+            matches[matchBase + 1u].mv = ivec2(int(p0), int(p1));
+        }
+    }
+    // Keep the pre-RD analysis cost in the match record, as the residual
+    // stage does for intra selections.  Neighbour motion prediction uses the
+    // published MV/type, not this RD cost.
+    matches[matchBase].cost = mbBody[body + RD_BODY_META + RD_META_COST];
+}
+
 void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
     uint matchBase = MATCH_STRIDE * mb;
-    if (!p16ExactPath() || isIntraMb(mb) ||
-        (matches[matchBase].mode & 0x80000000u) != 0u || partitionShape(mb) != 0u) return;
-    fillP16Input(mb);
+    if (!p16ExactPath()) return;
+    uint body = rdBodyBase(mb);
+    bool captured = rdCaptureEnabled() &&
+        mbBody[body + RD_BODY_META + RD_META_VALID] != 0u;
+    if (captured) {
+        uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
+        // Probe skips and already-forced intra decisions retain their existing
+        // residual result until their own RD rules are implemented.
+        if ((matches[matchBase].mode & 0x80000000u) != 0u ||
+            (savedMode & (mbIntraMode | 0x80000000u)) != 0u) return;
+        runCapturedRd(mb, haveLeft, haveTop, qp);
+        return;
+    }
+    if (isIntraMb(mb) || (matches[matchBase].mode & 0x80000000u) != 0u ||
+        partitionShape(mb) != 0u) return;
+    fillP16Input(mb, matches[matchBase].mv, int(referenceIndex(mb)));
     loadP16InitialNnz(mb, haveLeft, haveTop);
     int ref = int(referenceIndex(mb));
     ivec2 predictor = p16Predictor(mb, ref, haveLeft, haveTop);
