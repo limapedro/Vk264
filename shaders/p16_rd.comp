@@ -207,6 +207,7 @@ void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
     rdMvdY = rdMvY - rdMvpY;
     rdI16Mode = 0;
     rdChromaMode = 0;
+    rdIntraMbTypeOffset = 5; // P-slice intra mb_type prefix (cavlc.c)
     rdMb = 1u;
     rdRunCandidate(0, qp);
     copyP16Result(mb);

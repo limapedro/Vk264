@@ -50,8 +50,31 @@ static void run_case(const char* name, const Capture& capture, EntropyMode mode,
     }
 }
 
+static void run_p_cavlc_case(const Capture& capture) {
+    for (int type = 0; type < 2; ++type) {
+        const IntraType intra_type = type == 0 ? IntraType::I16x16 : IntraType::I4x4;
+        const auto input = make_input(capture, intra_type);
+        const auto result = produce_intra_rd(input, EntropyMode::Cavlc);
+        auto mb = result.mb;
+        mb.slice_type = x264_rd::SLICE_TYPE_P;
+        x264_rd::CabacState initial;
+        initial.init_context(x264_rd::SLICE_TYPE_P, input.qp, 0, false);
+        const auto rd = x264_rd::rd_cost_mb_from_ssd(
+            mb, initial, result.lambda2, result.ssd, false);
+        const int expected_bits = type == 0 ? 741 : 729;
+        const int expected_bit_cost = type == 0 ? 3361 : 3306;
+        const int expected_cost = type == 0 ? 3538 : 3586;
+        std::printf("p-cavlc type=%d bits=%d bit_cost=%lld cost=%d\n",
+                    type, rd.bits, static_cast<long long>(rd.bit_cost), rd.cost);
+        check(rd.bits == expected_bits, "P-slice CAVLC bits", "p-cavlc", type);
+        check(rd.bit_cost == expected_bit_cost, "P-slice RD bit cost", "p-cavlc", type);
+        check(rd.cost == expected_cost, "P-slice RD cost", "p-cavlc", type);
+    }
+}
+
 int main() {
     run_case("cavlc", make_cavlc(), EntropyMode::Cavlc, 3538, 3568, 3361, 3288);
+    run_p_cavlc_case(make_cavlc());
     run_case("cabac", make_cabac(), EntropyMode::Cabac, 2618, 2498, 2441, 2218);
     if (failures) {
         std::fprintf(stderr, "FAILURES=%d\n", failures);

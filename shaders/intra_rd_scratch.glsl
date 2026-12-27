@@ -28,6 +28,10 @@ shared uint rdOutputWords[1856];
 shared int rdInitialNnz[120];
 shared uint rdMb;
 shared int rdIntraType;
+// x264 uses mb_type offsets I=0, P=5 and B=23 for intra candidates.
+// Keep this explicit: a P-slice candidate must not be priced or emitted with
+// the I-slice prefix (and a future B candidate must not use the P prefix).
+shared int rdIntraMbTypeOffset;
 shared int rdI4PredictionY[256];
 shared int rdI4Predicted[16], rdI4Actual[16];
 shared int rdI16Mode, rdChromaMode;
@@ -817,10 +821,10 @@ int rdHeaderBits() {
         return bits;
     }
     if (rdIntraType == 1) {
-        int mbType = 1 + rdI16Mode + gCbpChroma * 4 + (gCbpLuma == 0 ? 0 : 12);
+        int mbType = rdIntraMbTypeOffset + 1 + rdI16Mode + gCbpChroma * 4 + (gCbpLuma == 0 ? 0 : 12);
         bits += bsSizeUe(mbType);
     } else {
-        bits += bsSizeUe(0);
+        bits += bsSizeUe(rdIntraMbTypeOffset);
         for (int i=0; i<16; ++i) {
             int predicted = rdI4Predicted[i], mode = rdI4Actual[i];
             bits += predicted == mode ? 1 : 4;
