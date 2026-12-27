@@ -12,8 +12,8 @@ set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
     "shaders/trellis.glsl" "shaders/veryfast.glsl" "shaders/faster.glsl" "shaders/parity_cache.glsl"
     "shaders/history.glsl" "shaders/reference_metadata.glsl" "shaders/direct_math.glsl"
     "shaders/b_prediction.glsl" "shaders/fast_search.glsl" "shaders/fast_production.glsl"
-    "x264-vulkan/vulkan/cavlc_residual.glsl")
-foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual flat_intra deblock deblock_frame mb_flags mb_entropy entropy cabac slice_offsets slice_bodies scan assemble repack parity_counts b_direct)
+    "shaders/intra_rd_scratch.glsl" "x264-vulkan/vulkan/cavlc_residual.glsl")
+foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual flat_intra deblock deblock_frame mb_flags mb_entropy entropy cabac slice_offsets slice_bodies scan assemble repack parity_counts b_direct p16_rd)
     set(output "${shader_dir}/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
@@ -140,6 +140,9 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/parity_serial_golden.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
         set_tests_properties(parity_wave_golden PROPERTIES ENVIRONMENT "VK264_PARITY_SERIAL=")
+        add_test(NAME p16_rd_checkpoint
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/p16_rd_checkpoint.py"
+                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
     endif()
 endif()
 

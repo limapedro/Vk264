@@ -104,6 +104,7 @@ struct EncoderGpu::Impl {
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
     VkPipeline bDirect{};
+    VkPipeline p16RdPipeline{};
     VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
     bool parallelCapable{};
     VkCommandPool commandPool{};
@@ -143,6 +144,7 @@ struct EncoderGpu::Impl {
             for (auto pipeline : sliceEpb) if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
             if (bDirect) vkDestroyPipeline(device, bDirect, nullptr);
+            if (p16RdPipeline) vkDestroyPipeline(device, p16RdPipeline, nullptr);
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
             if (repack) vkDestroyPipeline(device, repack, nullptr);
             if (parityCounts) vkDestroyPipeline(device, parityCounts, nullptr);
@@ -450,10 +452,16 @@ struct EncoderGpu::Impl {
         RT("init: descriptors begin");
         for (std::uint32_t i = 0; i < setTotal; ++i) updateDescriptors(i);
         RT("init: descriptors done");
+        const std::uint32_t p16Subme = (c.aq >> 26) & 15u;
+        const bool p16RdConfig = (c.aq & (1u << 22)) && (c.aq & (1u << 25)) &&
+            (p16Subme == 6u || p16Subme == 7u) && c.partitions == 0u &&
+            c.subpel == 0u && c.deblock == 0u && c.references <= 3u &&
+            !(c.aq & (1u << 20)) && !(c.aq & 1u) && !(c.aq & (1u << 21));
         for (int i = 0; i < StageCount; ++i) {
             if ((i == FlatIntra && !c.flatIntra) || (i == Deblock && c.deblock != 1)) continue;
             pipelines[i] = makePipeline(shaderNames[i]);
         }
+        if (p16RdConfig) p16RdPipeline = makePipeline("p16_rd");
         if (c.deblock == 2) frameDeblock = makePipeline("deblock_frame");
         if ((c.aq & (1u << 19)) != 0u || envFlag("VK264_B_DIRECT_PIPELINE"))
             bDirect = makePipeline("b_direct");
@@ -703,6 +711,10 @@ struct EncoderGpu::Impl {
                                offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
             vkCmdDispatch(commands, count, 1, 1);
             barrier(compute, write, compute, read | write);
+            if (p16RdPipeline != VK_NULL_HANDLE) {
+                dispatchPipeline(p16RdPipeline, count);
+                barrier(compute, write, compute, read | write);
+            }
         }
     }
 
@@ -882,6 +894,10 @@ struct EncoderGpu::Impl {
                     barrier(compute, write, compute, read | write);
                     dispatchPipeline(pipelines[Residual], 1);
                     barrier(compute, write, compute, read | write);
+                    if (p16RdPipeline != VK_NULL_HANDLE) {
+                        dispatchPipeline(p16RdPipeline, 1);
+                        barrier(compute, write, compute, read | write);
+                    }
                 }
             } else {
                 // Legacy wave scheduler fallback. Unlike the combined shader,

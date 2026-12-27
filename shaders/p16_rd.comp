@@ -1,0 +1,222 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Standalone, guarded P16 CAVLC RD refinement.  This is a separate pipeline:
+// it does not include or modify the hot residual shader.
+#include "layout.glsl"
+#include "transform.glsl"
+#include "rdcost.glsl"
+#include "intra_rd_scratch.glsl"
+
+layout(local_size_x = 1) in;
+
+const int coeffScan4[16] = int[16](0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15);
+// x264 stream order -> production raster 4x4 block order.
+const int lumaOrder[16] = int[16](0,1,4,5,2,3,6,7,8,9,12,13,10,11,14,15);
+
+bool p16ExactPath() {
+    return parityMode() && intra46Mode() &&
+        (paritySubme() == 6u || paritySubme() == 7u) &&
+        pc.partitions == 0u && pc.subpel == 0u && pc.deblock == 0u &&
+        pc.references <= 3u && !trellisMode() && !cabacMode() &&
+        !pictureAq() && !bFrame() && !idr() && !bWaveMode();
+}
+
+int productionChromaDcNz(uint base, int channel) {
+    int count = 0;
+    for (int i = 0; i < 4; ++i)
+        count += int(coefficients[base + 400u + uint(channel * 4 + i)] != 0);
+    return count;
+}
+
+// Build the cache entries used by the CAVLC residual writer from the
+// production coefficient buffer.  Current-MB entries are cleared by
+// rdClearCandidate; external left/top entries retain the neighbouring MB's
+// final NNZ state.  Unavailable neighbours use x264's 0x80 marker.
+void loadP16InitialNnz(uint mb, bool haveLeft, bool haveTop) {
+    uint mbBase = mb * mbCoefficients;
+    for (int i = 0; i < 120; ++i) rdInitialNnz[i] = 0x80;
+
+    // Luma stream blocks are 8x8-group-major.  Convert their coordinates to
+    // production's raster blocks when reading neighbour NNZ.
+    for (int block = 0; block < 16; ++block) {
+        int x = (block & 1) + ((block & 4) >> 1);
+        int y = ((block >> 1) & 1) + ((block & 8) >> 2);
+        int scan = scan8Table[block];
+        int left = 0, top = 0;
+        if (x == 0) {
+            if (haveLeft)
+                left = coefficients[mbBase - mbCoefficients + 408u + uint(y * 4 + 3)];
+            else left = 0x80;
+        }
+        if (y == 0) {
+            if (haveTop)
+                top = coefficients[mbBase - pc.mbWidth * mbCoefficients + 408u + uint(12 + x)];
+            else top = 0x80;
+        }
+        rdInitialNnz[scan - 1] = left;
+        rdInitialNnz[scan - 8] = top;
+    }
+
+    // Chroma has two 2x2 block grids.  V uses scratch blocks 32..35, while
+    // production keeps U at 16..19 and V at 20..23.
+    for (int block = 16; block < 24; ++block) {
+        int local = block < 20 ? block - 16 : block - 20;
+        int scratchBlock = block < 20 ? block : 32 + local;
+        int planeBase = block < 20 ? 16 : 20;
+        int x = local & 1, y = local >> 1;
+        int scan = scan8Table[scratchBlock];
+        int left = 0, top = 0;
+        if (x == 0) {
+            if (haveLeft)
+                left = coefficients[mbBase - mbCoefficients + 408u + uint(planeBase + y * 2 + 1)];
+            else left = 0x80;
+        }
+        if (y == 0) {
+            if (haveTop)
+                top = coefficients[mbBase - pc.mbWidth * mbCoefficients + 408u + uint(planeBase + 2 + x)];
+            else top = 0x80;
+        }
+        rdInitialNnz[scan - 1] = left;
+        rdInitialNnz[scan - 8] = top;
+    }
+
+    // Chroma DC has its own two cache entries.  Production stores the DC
+    // coefficients, not their final NNZ counts, so derive the neighbour count.
+    for (int channel = 0; channel < 2; ++channel) {
+        int scan = scan8Table[49 + channel];
+        if (haveLeft)
+            rdInitialNnz[scan - 1] = productionChromaDcNz(mbBase - mbCoefficients, channel);
+        else rdInitialNnz[scan - 1] = 0x80;
+        if (haveTop)
+            rdInitialNnz[scan - 8] = productionChromaDcNz(mbBase - pc.mbWidth * mbCoefficients, channel);
+        else rdInitialNnz[scan - 8] = 0x80;
+    }
+}
+
+// Copy the scratch scan-order coefficients into production's transposed
+// natural-order storage.  coeffScan4 is exactly transpose(scan4Table).
+void copyP16Result(uint mb) {
+    uint mbBase = mb * mbCoefficients;
+    for (int i = 0; i < 432; ++i) coefficients[mbBase + uint(i)] = 0;
+    for (int block = 0; block < 36; ++block) {
+        int productionBlock = block < 16 ? lumaOrder[block] : (block < 32 ? block : block - 12);
+        if (getNnzBlock(block) == 0) continue;
+        for (int i = 0; i < 16; ++i)
+            coefficients[mbBase + uint(productionBlock * 16 + coeffScan4[i])] = coefficient(block, i);
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+        if (getNnzBlock(49 + channel) != 0)
+            for (int i = 0; i < 4; ++i)
+                coefficients[mbBase + 400u + uint(channel * 4 + i)] = rdChromaDc(channel, i);
+    }
+    for (int productionBlock = 0; productionBlock < 24; ++productionBlock) {
+        int scratchBlock = productionBlock < 16 ? lumaOrder[productionBlock]
+            : (productionBlock < 20 ? productionBlock : productionBlock + 12);
+        coefficients[mbBase + 408u + uint(productionBlock)] = getNnzBlock(scratchBlock);
+    }
+
+    // Reconstruction is packed four 8-bit pixels per uint, just like the
+    // existing residual writer.  The scratch planes are MB-local bytes.
+    for (int plane = 0; plane < 3; ++plane) {
+        int width = plane == 0 ? 16 : 8;
+        int height = plane == 0 ? 16 : 8;
+        int base = plane == 0 ? OUT_RECON_Y : (plane == 1 ? OUT_RECON_U : OUT_RECON_V);
+        ivec2 size = ivec2(pc.mbWidth, pc.mbHeight) << (plane == 0 ? 4 : 3);
+        ivec2 origin = mbOrigin(mb, plane);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; x += 4) {
+                uint packed = rdOutputWords[base + y * width + x] |
+                    (rdOutputWords[base + y * width + x + 1] << 8) |
+                    (rdOutputWords[base + y * width + x + 2] << 16) |
+                    (rdOutputWords[base + y * width + x + 3] << 24);
+                int offset = planeOffset(plane, size) + (origin.y + y) * size.x + origin.x + x;
+                reconstructed[offset >> 2] = packed;
+            }
+        }
+    }
+}
+
+
+ivec2 p16NeighbourMv(uint nmb) {
+    return isIntraMb(nmb) ? ivec2(0) : matches[nmb * MATCH_STRIDE].mv;
+}
+int p16NeighbourRef(uint nmb) {
+    return isIntraMb(nmb) ? -1 : int(referenceIndex(nmb));
+}
+
+// Same ref-aware median used by residual's P16 predictor.  The guarded path
+// has no partitions, so the partitioned vfPredict16Final branch is irrelevant.
+ivec2 p16Predictor(uint mb, int ref, bool left, bool top) {
+    if (!top) return left ? p16NeighbourMv(mb - 1u) : ivec2(0);
+    uint above = mb - pc.mbWidth;
+    ivec2 a = left ? p16NeighbourMv(mb - 1u) : ivec2(0);
+    int aRef = left ? p16NeighbourRef(mb - 1u) : -1;
+    ivec2 b = p16NeighbourMv(above);
+    int bRef = p16NeighbourRef(above);
+    bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
+    ivec2 c;
+    int cRef;
+    if (topRight) { c = p16NeighbourMv(above + 1u); cRef = p16NeighbourRef(above + 1u); }
+    else if (left) { c = p16NeighbourMv(above - 1u); cRef = p16NeighbourRef(above - 1u); }
+    else { c = ivec2(0); cRef = -1; }
+    if (int(aRef == ref) + int(bRef == ref) + int(cRef == ref) == 1)
+        return aRef == ref ? a : (bRef == ref ? b : c);
+    return medianMv(a, b, c);
+}
+
+void fillP16Input(uint mb) {
+    uint matchBase = MATCH_STRIDE * mb;
+    int ref = int(referenceIndex(mb));
+    ivec2 mv = matches[matchBase].mv;
+    uint address = ref == 0 ? pc.previousWords : referenceOffset(uint(ref));
+    for (int plane = 0; plane < 3; ++plane) {
+        int width = plane == 0 ? 16 : 8;
+        int height = plane == 0 ? 16 : 8;
+        int sourceBase = plane == 0 ? IN_SRC_Y : (plane == 1 ? IN_SRC_U : IN_SRC_V);
+        int predictionBase = plane == 0 ? IN_REF_Y : (plane == 1 ? IN_REF_U : IN_REF_V);
+        ivec2 origin = mbOrigin(mb, plane);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                ivec2 xy = origin + ivec2(x, y);
+                rdInputWords[sourceBase + y * width + x] = uint(srcPixel(plane, xy));
+                rdInputWords[predictionBase + y * width + x] = uint(prediction(plane, xy, mv, address));
+            }
+        }
+    }
+}
+
+void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
+    uint matchBase = MATCH_STRIDE * mb;
+    if (!p16ExactPath() || isIntraMb(mb) ||
+        (matches[matchBase].mode & 0x80000000u) != 0u || partitionShape(mb) != 0u) return;
+    fillP16Input(mb);
+    loadP16InitialNnz(mb, haveLeft, haveTop);
+    int ref = int(referenceIndex(mb));
+    ivec2 predictor = p16Predictor(mb, ref, haveLeft, haveTop);
+    rdQp = qp;
+    rdLastQp = qp; // fixed-QP parity: mb_entropy signals qpDelta=0
+    rdCbpLeft = -1;
+    rdCbpTop = -1;
+    rdMvX = matches[matchBase].mv.x;
+    rdMvY = matches[matchBase].mv.y;
+    rdMvpX = predictor.x;
+    rdMvpY = predictor.y;
+    rdReference = ref;
+    rdRefCount = int(max(availableReferences(), 1u));
+    rdMvdX = rdMvX - rdMvpX;
+    rdMvdY = rdMvY - rdMvpY;
+    rdI16Mode = 0;
+    rdChromaMode = 0;
+    rdMb = 1u;
+    rdRunCandidate(0, qp);
+    copyP16Result(mb);
+}
+
+void main() {
+    uint index = gl_WorkGroupID.x;
+    uint mb = paritySerialMode() ? paritySerialIndex() : bWaveMb(index);
+    if (mb >= pc.mbWidth * pc.mbHeight) return;
+    bool haveLeft = mb % pc.mbWidth != 0u;
+    bool haveTop = pairedRows() && offsetInPair(mb) >= pc.mbWidth;
+    runP16Rd(mb, haveLeft, haveTop, int(frameQp()));
+}
