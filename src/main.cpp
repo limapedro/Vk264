@@ -555,15 +555,24 @@ static int runMain(int argc, char** argv) try {
         !twoPass && config.targetBits == 0u && !parityDefaultStream;
     const bool fasterPartitionParity = preservePartitionReferences &&
         !twoPass && config.targetBits == 0u && !parityDefaultStream;
+    // The constrained subme=7 CAVLC I/P profile has a separately verified
+    // x264 settings SEI.  Keep it behind exactly the same feature gates as
+    // the RD producer; other subme=7 configurations must not inherit this
+    // option dump merely because they use the parity flag.
+    const bool strictSubme7Parity = parityFlag && intra46Flag && paritySubme == 7u &&
+        config.partitions == 0u && config.subpel == 0u && config.deblock == 0u &&
+        config.references >= 1u && config.references <= 3u && trellis == 0 &&
+        !twoPass && config.targetBits == 0u && !bFrames && !parityCabac &&
+        !(config.aq & 1u) && !parityDefaultStream;
     const bool earlyParitySei = parityFlag && !twoPass && !bFrames && !trellis &&
         config.targetBits == 0u && !(config.aq & 1u) &&
-        (config.references == 1u || fasterP16Parity || fasterPartitionParity) &&
+        (config.references == 1u || fasterP16Parity || fasterPartitionParity || strictSubme7Parity) &&
         config.subpel == 0u && config.deblock == 0u &&
         (config.partitions == 0u || (intra46Flag &&
          (paritySubme == 2u || (paritySubme == 4u && fasterPartitionParity)))) &&
         ((!intra46Flag && paritySubme == 0u) ||
          (intra46Flag && (paritySubme == 1u || paritySubme == 2u)) ||
-         fasterP16Parity || fasterPartitionParity);
+         fasterP16Parity || fasterPartitionParity || strictSubme7Parity);
     if (earlyParitySei) {
         ParitySeiOptions options;
         options.cabac = cabac;
@@ -585,6 +594,18 @@ static int runMain(int argc, char** argv) try {
             options.analyse = "0x1:0x11";
             options.me = "hex";
             options.trellis = 0;
+        }
+        if (strictSubme7Parity) {
+            options.analyse = "0x1:0x1";
+            options.me = "hex";
+            options.trellis = 0;
+            options.psy = false;
+            options.chromaMe = false;
+            options.fastPskip = false;
+            options.mixedRef = 0;
+            options.meRange = 16;
+            options.decimate = true;
+            options.weightp = 0;
         }
         options.gop = config.gop;
         options.fpsNumerator = config.fpsNumerator;

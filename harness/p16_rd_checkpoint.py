@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Constrained P16 CAVLC RD-stage reconstruction and determinism checkpoint.
+"""Constrained six-frame CAVLC RD and determinism checkpoint.
 
-This is not a full-preset parity claim.  It pins the current subme=7,
-fixed-QP, three-reference CAVLC stream while checking both schedulers.
+This is not a full-preset parity claim.  It pins the verified subme=7,
+fixed-QP, three-reference CAVLC stream (including its x264 settings SEI)
+while checking both schedulers, decoding, and reconstruction.
 """
 from __future__ import annotations
 
@@ -18,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check import check_reconstruction, make_source, verify_stream  # noqa: E402
 
 WIDTH, HEIGHT, FRAMES = 194, 130, 6
-EXPECTED_BYTES = 35958
-EXPECTED_SHA256 = "861ad8822199896273f40fb2e89b62a10f35950dc84a14a64348dfb5d03aba5d"
+EXPECTED_BYTES = 36174
+EXPECTED_SHA256 = "9513379c2c9c7b4cafabd782f61bff2c8f84742b707ce8561e1b24b430ac0c9a"
 
 
 def encode(encoder: Path, source: Path, stream: Path, recon: Path | None,

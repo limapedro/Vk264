@@ -672,10 +672,19 @@ struct EncoderGpu::Impl {
         for (std::uint32_t wave = 0u; wave < waves; ++wave) {
             std::uint32_t yMin = wave < c.mbWidth ? 0u : (wave - c.mbWidth + 2u) / 2u;
             std::uint32_t yMax = std::min(c.mbHeight - 1u, wave / 2u);
+            FrameConfig waveConfig = c;
+            waveConfig.idrWave = wave;
             vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                               offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
+                               0, sizeof(waveConfig), &waveConfig);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
             vkCmdDispatch(commands, yMax - yMin + 1u, 1, 1);
-            if (wave + 1u < waves) barrier(compute, write, compute, read | write);
+            barrier(compute, write, compute, read | write);
+            if (p16RdPipeline != VK_NULL_HANDLE) {
+                vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(waveConfig), &waveConfig);
+                dispatchPipeline(p16RdPipeline, yMax - yMin + 1u);
+            }
+            barrier(compute, write, compute, read | write);
         }
         if (timestamps) vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, Residual + 1);
     }

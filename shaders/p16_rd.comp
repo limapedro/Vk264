@@ -197,6 +197,19 @@ ivec2 p16Predictor(uint mb, int ref, bool left, bool top) {
     return medianMv(a, b, c);
 }
 
+void fillIntraSource(uint mb) {
+    for (int plane = 0; plane < 3; ++plane) {
+        int width = plane == 0 ? 16 : 8;
+        int height = plane == 0 ? 16 : 8;
+        int sourceBase = plane == 0 ? IN_SRC_Y : (plane == 1 ? IN_SRC_U : IN_SRC_V);
+        ivec2 origin = mbOrigin(mb, plane);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x)
+                rdInputWords[sourceBase + y * width + x] = uint(srcPixel(plane, origin + ivec2(x, y)));
+        }
+    }
+}
+
 void fillP16Input(uint mb, ivec2 mv, int ref) {
     uint address = ref == 0 ? pc.previousWords : referenceOffset(uint(ref));
     for (int plane = 0; plane < 3; ++plane) {
@@ -354,12 +367,83 @@ void runCapturedRd(uint mb, bool haveLeft, bool haveTop, int qp) {
     matches[matchBase].cost = mbBody[body + RD_BODY_META + RD_META_COST];
 }
 
+void runCapturedIntraRd(uint mb, bool haveLeft, bool haveTop, int qp) {
+    const int infiniteCost = 0x7fffffff;
+    uint body = rdBodyBase(mb);
+    uint matchBase = MATCH_STRIDE * mb;
+    int i16Valid = capturedMeta(body, RD_META_I16_VALID);
+    int i4Valid = capturedMeta(body, RD_META_I4_VALID);
+    int i16Satd = i16Valid != 0 ? capturedMeta(body, RD_META_INTRA_SATD) : infiniteCost;
+    int i4Satd = i4Valid != 0 ? capturedMeta(body, RD_META_I4_SATD) : infiniteCost;
+
+    fillIntraSource(mb);
+    loadP16InitialNnz(mb, haveLeft, haveTop);
+    loadCapturedSyntax(body);
+    rdQp = qp;
+    rdLastQp = qp;
+    rdCbpLeft = -1;
+    rdCbpTop = -1;
+    rdIntraMbTypeOffset = 0; // I-slice intra mb_type prefix
+    rdMb = 1u;
+    rdReference = 0;
+    rdRefCount = 1;
+    rdMvX = rdMvY = rdMvpX = rdMvpY = 0;
+    rdMvdX = rdMvdY = 0;
+
+    int i16Rd = infiniteCost;
+    int i4Rd = infiniteCost;
+    // I-slice intra_rd(COST_MAX) evaluates every completed candidate at
+    // subme=7.  Early analysis termination is represented by the valid flags.
+    if (i16Valid != 0 && i16Satd < infiniteCost) {
+        loadCapturedPrediction(body, 1);
+        rdRunCandidate(1, qp);
+        i16Rd = rdCandidateCost;
+    }
+    if (i4Valid != 0 && i4Satd < infiniteCost) {
+        loadCapturedPrediction(body, 2);
+        rdRunCandidate(2, qp);
+        i4Rd = rdCandidateCost;
+    }
+
+    // x264's I-slice order is I16, then I4, then I8/PCM.  This constrained
+    // producer has no I8 or PCM candidate; do not invent one here.
+    int best = i16Rd;
+    int winner = 1;
+    if (i4Rd < best) { best = i4Rd; winner = 2; }
+    if (best == infiniteCost) return;
+
+    int i16Mode = capturedMeta(body, RD_META_I16_MODE);
+    int chromaMode = capturedMeta(body, RD_META_CHROMA_MODE);
+    loadCapturedPrediction(body, winner);
+    rdRunCandidate(winner, qp);
+    copyRdResult(mb, winner);
+    matches[matchBase].mode = intraModeBits(uint(i16Mode)) |
+        (uint(chromaMode) << 10u) | (winner == 2 ? mbI4x4Flag : 0u);
+    matches[matchBase].mv = ivec2(0);
+    matches[matchBase].cost = 0u;
+    if (winner == 2) {
+        uint p0 = 0u, p1 = 0u;
+        for (int s = 0; s < 16; ++s) {
+            uint mode = mbBody[body + RD_BODY_META + RD_META_I4_ACTUAL + s];
+            if (s < 8) p0 |= mode << (4 * s);
+            else p1 |= mode << (4 * (s - 8));
+        }
+        matches[matchBase + 1u].mv = ivec2(int(p0), int(p1));
+    } else {
+        matches[matchBase + 1u].mv = ivec2(0);
+    }
+}
+
 void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
     uint matchBase = MATCH_STRIDE * mb;
-    if (!p16ExactPath()) return;
     uint body = rdBodyBase(mb);
     bool captured = rdCaptureEnabled() &&
         mbBody[body + RD_BODY_META + RD_META_VALID] != 0u;
+    if (captured && idr()) {
+        runCapturedIntraRd(mb, haveLeft, haveTop, qp);
+        return;
+    }
+    if (!p16ExactPath()) return;
     if (captured) {
         uint savedMode = mbBody[body + RD_BODY_META + RD_META_REF];
         // Probe skips and already-forced intra decisions retain their existing
@@ -397,9 +481,19 @@ void runP16Rd(uint mb, bool haveLeft, bool haveTop, int qp) {
 
 void main() {
     uint index = gl_WorkGroupID.x;
-    uint mb = paritySerialMode() ? paritySerialIndex() : bWaveMb(index);
+    uint mb;
+    if (idr()) {
+        uint wave = pc.idrWave;
+        uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1u;
+        uint y = yMin + index;
+        uint x = wave - 2u * y;
+        mb = (y < pc.mbHeight && x < pc.mbWidth) ? y * pc.mbWidth + x : pc.mbWidth * pc.mbHeight;
+    } else {
+        mb = paritySerialMode() ? paritySerialIndex() : bWaveMb(index);
+    }
     if (mb >= pc.mbWidth * pc.mbHeight) return;
     bool haveLeft = mb % pc.mbWidth != 0u;
-    bool haveTop = pairedRows() && offsetInPair(mb) >= pc.mbWidth;
+    bool haveTop = (bWaveMode() || idrWholeFrame() || parityWholeFrame())
+        ? mb >= pc.mbWidth : (pairedRows() && offsetInPair(mb) >= pc.mbWidth);
     runP16Rd(mb, haveLeft, haveTop, int(frameQp()));
 }

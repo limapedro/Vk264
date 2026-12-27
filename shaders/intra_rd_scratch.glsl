@@ -630,7 +630,10 @@ void encodeIntraI16(int qp) {
         if (decimateValue<6) decimateValue+=decimateScoreOffset(workScan,1,15);
         setNnzBlock(index,1);
     }
-    if (decimateValue<6) {
+    // x264_macroblock_thread_init(): b_dct_decimate is disabled for I
+    // slices, even when --dct-decimate is enabled for P/B slices.  Applying
+    // decimation to an IDR I16 candidate changes both CBP and reconstruction.
+    if (!idr() && decimateValue<6) {
         for (int index=0; index<16; ++index) setNnzBlock(index,0);
         blockCbp=0;
         gLumaDecimated=anyAc?1:0;

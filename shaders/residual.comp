@@ -1235,6 +1235,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         int lam = lambdaQp(qp);
         int thresh = intra ? min(intraBestCost, i8CostFinal)
                            : min(min(int(matches[matchBase].cost), intraBestCost), i8CostFinal);
+        // analyse.c:868-873: with early termination and MB RD, the I4
+        // analysis budget is scaled by (10 - b_fast_intra)/8.  At subme>=11
+        // early termination is disabled and the budget is COST_MAX.
+        if (paritySubme() >= 11u) {
+            thresh = 0x7fffffff;
+        } else if (paritySubme() >= 6u && thresh < 0x7fffffff) {
+            thresh = (thresh * (10 - (parityFastIntra ? 1 : 0))) / 8;
+        }
         if (lane == 0) i4Abort = false;
         barrier();
         for (int sidx = 0; sidx < 16 && !i4Abort; ++sidx) {
