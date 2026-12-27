@@ -7,6 +7,7 @@
 #include "rdcost.glsl"
 #include "cabac_tables.glsl"
 #include "trellis.glsl"
+#include "rd_production_scratch.glsl"
 
 #ifndef VK264_PARITY_SERIAL_INCLUDE
 layout(local_size_x=32) in;
@@ -511,6 +512,24 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         }
     }
     barrier();
+    if (rdCaptureEnabled() && lane == 0) {
+        // Preserve the motion candidate before residual analysis replaces the
+        // matches entry with an intra candidate.  The separate RD pipeline
+        // uses this record for the final inter-vs-intra comparison.
+        uint body = rdBodyBase(uint(mb));
+        mbBody[body + RD_BODY_META + RD_META_VALID] = 1u;
+        mbBody[body + RD_BODY_META + RD_META_I16_VALID] = 0u;
+        mbBody[body + RD_BODY_META + RD_META_I4_VALID] = 0u;
+        mbBody[body + RD_BODY_META + RD_META_MV_X] = uint(matches[matchBase].mv.x);
+        mbBody[body + RD_BODY_META + RD_META_MV_Y] = uint(matches[matchBase].mv.y);
+        mbBody[body + RD_BODY_META + RD_META_REF] = matches[matchBase].mode;
+        mbBody[body + RD_BODY_META + RD_META_COST] = matches[matchBase].cost;
+        for (int i = 0; i < 16; ++i) {
+            mbBody[body + RD_BODY_META + RD_META_I4_ACTUAL + i] = 2u;
+            mbBody[body + RD_BODY_META + RD_META_I4_PRED + i] = 2u;
+        }
+    }
+    barrier();
     // DETERMINISM/ABI: neighbour availability follows the emitted slice
     // layout.  Whole-frame IDR has the full frame as one slice; paired slices
     // only have a top neighbour on rows after the first row of the slice; the
@@ -869,6 +888,24 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                 if (cost < bestChromaCost) { bestChromaCost = cost; bestChroma = mode; }
             }
             chosenChromaMode = bestChroma;
+            if (rdCaptureEnabled() && lane == 0) {
+                uint body = rdBodyBase(uint(mb));
+                for (int y = 0; y < 16; ++y) {
+                    for (int x = 0; x < 16; ++x)
+                        mbBody[body + RD_BODY_I16_Y + y * 16 + x] = uint(predictI16(best, x, y));
+                }
+                for (int plane = 0; plane < 2; ++plane) {
+                    for (int y = 0; y < 8; ++y) {
+                        for (int x = 0; x < 8; ++x)
+                            mbBody[body + RD_BODY_CHROMA + plane * 64 + y * 8 + x] =
+                                uint(predictChroma(bestChroma, plane, x, y));
+                    }
+                }
+                mbBody[body + RD_BODY_META + RD_META_I16_MODE] = uint(best);
+                mbBody[body + RD_BODY_META + RD_META_CHROMA_MODE] = uint(bestChroma);
+                mbBody[body + RD_BODY_META + RD_META_INTRA_SATD] = uint(intraBestCost);
+                mbBody[body + RD_BODY_META + RD_META_I16_VALID] = 1u;
+            }
             // For a forced intra (IDR) MB the mode is final now.  A P MB's
             // intra syntax is written only if the RD decision below selects it.
             if (intra) matches[matchBase].mode = intraModeBits(uint(best)) | (uint(bestChroma) << 10u);
@@ -1322,6 +1359,14 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                     predv[py][px] = predict4x4(i4Winner, px, py);
                     rows2[py][px] = srcPixel(0, org0 + ivec2(px, py)) - predv[py][px];
                 }
+                if (rdCaptureEnabled()) {
+                    uint body = rdBodyBase(uint(mb));
+                    for (int py = 0; py < 4; ++py) {
+                        for (int px = 0; px < 4; ++px)
+                            mbBody[body + RD_BODY_I4_Y + (by * 4 + py) * 16 + bx * 4 + px] =
+                                uint(predv[py][px]);
+                    }
+                }
                 for (int py = 0; py < 4; ++py) {
                     ivec4 r = forward4(ivec4(rows2[py][0], rows2[py][1], rows2[py][2], rows2[py][3]));
                     rows2[py][0] = r.x; rows2[py][1] = r.y; rows2[py][2] = r.z; rows2[py][3] = r.w;
@@ -1362,6 +1407,23 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
         if (lane == 0) {
             i4Done = !i4Abort;
             i4CostFinal = i4CostAcc;
+            if (rdCaptureEnabled()) {
+                uint body = rdBodyBase(uint(mb));
+                mbBody[body + RD_BODY_META + RD_META_I4_VALID] = i4Done ? 1u : 0u;
+                mbBody[body + RD_BODY_META + RD_META_I4_SATD] = uint(i4CostFinal);
+                const int SCAN8X[16] = int[16](0,1,0,1,2,3,2,3,0,1,0,1,2,3,2,3);
+                const int SCAN8Y[16] = int[16](0,0,1,1,0,0,1,1,2,2,3,3,2,2,3,3);
+                for (int s = 0; s < 16; ++s) {
+                    int bx = SCAN8X[s], by = SCAN8Y[s];
+                    int ridx = by * 4 + bx;
+                    int ma = bx > 0 ? i4Modes[by * 4 + bx - 1] : i4West[by];
+                    int mbv = by > 0 ? i4Modes[(by - 1) * 4 + bx] : i4North[bx];
+                    int pred = min(ma < 0 ? -1 : ma, mbv < 0 ? -1 : mbv);
+                    if (pred < 0) pred = 2;
+                    mbBody[body + RD_BODY_META + RD_META_I4_ACTUAL + s] = uint(i4Modes[ridx]);
+                    mbBody[body + RD_BODY_META + RD_META_I4_PRED + s] = uint(pred);
+                }
+            }
             int meCost = intra ? 0x7fffffff : int(matches[matchBase].cost);
             if (i4Done && i4CostFinal < intraBestCost && i4CostFinal < meCost) {
                 i4Chosen = true;

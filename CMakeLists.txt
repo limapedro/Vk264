@@ -12,7 +12,8 @@ set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
     "shaders/trellis.glsl" "shaders/veryfast.glsl" "shaders/faster.glsl" "shaders/parity_cache.glsl"
     "shaders/history.glsl" "shaders/reference_metadata.glsl" "shaders/direct_math.glsl"
     "shaders/b_prediction.glsl" "shaders/fast_search.glsl" "shaders/fast_production.glsl"
-    "shaders/intra_rd_scratch.glsl" "x264-vulkan/vulkan/cavlc_residual.glsl")
+    "shaders/intra_rd_scratch.glsl" "shaders/rd_production_scratch.glsl"
+    "x264-vulkan/vulkan/cavlc_residual.glsl")
 foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual flat_intra deblock deblock_frame mb_flags mb_entropy entropy cabac slice_offsets slice_bodies scan assemble repack parity_counts b_direct p16_rd)
     set(output "${shader_dir}/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
