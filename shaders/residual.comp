@@ -5,7 +5,6 @@
 #include "b_prediction.glsl"
 #include "transform.glsl"
 #include "rdcost.glsl"
-#include "intra_rd_scratch.glsl"
 #include "cabac_tables.glsl"
 #include "trellis.glsl"
 
