@@ -9,8 +9,7 @@ set(shader_dependencies "shaders/layout.glsl" "shaders/parallel_entropy.glsl"
     "shaders/transform.glsl" "shaders/bitstream.glsl" "shaders/deblock_tables.glsl"
     "shaders/macroblock_syntax.glsl" "shaders/deblock_filter.glsl"
     "shaders/cabac.glsl" "shaders/cabac_tables.glsl" "shaders/rdcost.glsl"
-    "shaders/trellis.glsl"
-    "x264-vulkan/vulkan/cavlc_residual.glsl")
+    "shaders/trellis.glsl")
 foreach(shader IN ITEMS pyramid halfpel motion spatial older_references residual flat_intra deblock deblock_frame mb_flags mb_entropy entropy cabac slice_offsets slice_bodies scan assemble repack parity_counts)
     set(output "${shader_dir}/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
@@ -48,12 +47,12 @@ else()
 endif()
 
 include(CTest)
-add_subdirectory(x264-vulkan/vulkan)
-target_link_libraries(vk264 PRIVATE x264_vulkan_backend)
 
 option(WX_REQUIRE_TESTS "Fail configuration when test prerequisites are missing instead of silently registering no reconstruction tests" OFF)
 
 if(BUILD_TESTING)
+    add_subdirectory(byteexact)
+
     # CLI smoke tests need no GPU, Python, or FFmpeg: they guard argument
     # handling and preset reporting on machines that cannot run the full
     # reconstruction suite (e.g. headless CI). They exit before Vulkan init.
@@ -82,12 +81,6 @@ if(BUILD_TESTING)
         add_test(NAME shader_reconstruction
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")
-        add_test(NAME vulkan_encoder_reconstruction
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
-                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan)
-        add_test(NAME vulkan_cavlc_reconstruction
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/check.py"
-                    --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}" --vulkan --entropy cavlc)
         add_test(NAME color_signalling
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/harness/color_check.py"
                     --encoder $<TARGET_FILE:vk264> --ffmpeg "${FFMPEG}" --ffprobe "${FFPROBE}")

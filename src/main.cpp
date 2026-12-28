@@ -1,6 +1,4 @@
 #include "presets.hpp"
-#include "encoder_backend.hpp"
-#include "cavlc_codes.hpp"
 #include "encode_loop.hpp"
 #include "frame_source.hpp"
 #include "profile.hpp"
@@ -275,9 +273,7 @@ void usage() {
               << "             [--twopass-slope X] [--twopass-smooth N] [--twopass-idr-boost X] [--twopass-dither 0|1]\n"
               << "             [--p-slice-rows 1|2] [--flat-intra 0|1] [--aq 0|1] [--trellis 0|1|2] [--bframes 0|1] [--recon padded.yuv]\n"
               << "             [--colorimetry bt709|smpte170m|bt470bg|bt2020-sdr] [--range limited|full]\n"
-              << "             [--backend cavlc|vulkan] (vulkan uses CABAC and its own search configuration)\n"
-              << "             [--entropy cabac|cavlc] (Vulkan backend only)\n"
-              << "             [--cabac 0|1] (native backend CABAC entropy; default on medium/slow/veryslow, I/P, 16x16 only)\n"
+              << "             [--cabac 0|1] (CABAC entropy; default on medium/slow/veryslow, I/P, 16x16 only)\n"
               << "             [--parity 0|1] (x264 byte-parity stream construction: SPS/PPS headers, IDR QP offset; aq bit 22)\n"
               << "             [--timestamps] (enable GPU timestamp queries; off by default)\n"
               << "       vk264 --list-presets\n";
@@ -322,8 +318,6 @@ static int runMain(int argc, char** argv) try {
     std::uint32_t paritySubme = 0; // parity x264 i_subpel_refine (aq bits 26-29)
     std::uint32_t parityMe = 0; // parity x264 i_me_method (aq bits 30-31)
     bool cabacExplicit = false, sliceRowsExplicit = false;
-    bool useVulkanPort = false;
-    bool useCavlc = false;
     bool smoothAbr = false;
     bool twoPass = false;
     // alpha=1.0 makes the plan a constant-QP allocation at the target rate.
@@ -338,11 +332,6 @@ static int runMain(int argc, char** argv) try {
         std::string_view option = argv[i];
         if (option == "--timestamps") continue;
         if (option == "--preset") preset = findPreset(argv[i + 1]);
-        if (option == "--backend") {
-            std::string_view backend = argv[i + 1];
-            if (backend != "cavlc" && backend != "vulkan") throw std::runtime_error("Unknown encoder backend");
-            useVulkanPort = backend == "vulkan";
-        }
     }
     // Container input: probe first; positional 0 means auto-detect.
     // Copy to an ASCII temp name first: std::system/_popen go through the
@@ -397,22 +386,9 @@ static int runMain(int argc, char** argv) try {
     fs::path reconPath;
     for (int i = 7; i < argc; i += 2) {
         std::string_view option = argv[i];
-        if (useVulkanPort && (option == "--preset" || option == "--search" || option == "--satd-candidates" ||
-            option == "--ref" || option == "--subpel" || option == "--partitions" || option == "--deblock" ||
-            option == "--flat-intra" || option == "--aq" || option == "--p-slice-rows" ||
-            option == "--bframes" || option == "--smooth-abr" || option == "--twopass" || option == "--twopass-alpha" ||
-            option == "--twopass-slope" || option == "--twopass-smooth" || option == "--twopass-idr-boost" ||
-            option == "--twopass-dither" || option == "--cabac" || option == "--parity" || option == "--intra46" ||
-            option == "--psubme" || option == "--pme"))
-            throw std::runtime_error("The Vulkan port does not support " + std::string(option));
-        if (option == "--preset" || option == "--backend") continue;
-        if (option == "--entropy") {
-            const std::string_view entropy = argv[i + 1];
-            if (!useVulkanPort || (entropy != "cabac" && entropy != "cavlc"))
-                throw std::runtime_error("--entropy requires the Vulkan backend and cabac or cavlc");
-            useCavlc = entropy == "cavlc";
-            continue;
-        }
+        if (option == "--preset") continue;
+        if (option == "--entropy" || option == "--backend")
+            throw std::runtime_error("The separate Vulkan experimental backend has been removed; use --cabac or --parity");
         if (option == "--qp")
             config.initialQp = number(argv[i + 1], 0, 51, "QP");
         else if (option == "--gop") config.gop = number(argv[i + 1], 1, 65536, "GOP length");
@@ -467,8 +443,6 @@ static int runMain(int argc, char** argv) try {
         throw std::runtime_error("--twopass requires --bitrate");
     if (twoPass && smoothAbr)
         throw std::runtime_error("--twopass and --smooth-abr are mutually exclusive");
-    if (twoPass && useVulkanPort)
-        throw std::runtime_error("--twopass is only available on the native CAVLC backend");
     auto requestedReferences = config.references;
     if (config.sliceRows < 2 || config.partitions) {
         config.references = 1;
@@ -479,7 +453,6 @@ static int runMain(int argc, char** argv) try {
         // macroblock boundaries at all and leaves a visible 16-pixel grid.
         if (config.deblock == 1) config.deblock = 2;
     }
-    if (useVulkanPort) config.references = 1;
     // In average-rate mode a high --qp is only a STARTING point: the shader
     // rate controller adjusts at most +/-2 QP per frame, so starting at 34
     // leaves the first IDR (and every keyframe) far too coarse and permanently
@@ -503,7 +476,7 @@ static int runMain(int argc, char** argv) try {
     // measured -18% BD-rate vs CAVLC on Hangover at matched bitrate, still
     // faster than x264-slow wall-clock). Explicit --cabac 0 opts out; when
     // the v1 gates below would fail, silently stay on CAVLC for defaults.
-    if (!cabac && !cabacExplicit && !useVulkanPort &&
+    if (!cabac && !cabacExplicit &&
         (preset.name == "medium" || preset.name == "slow" || preset.name == "veryslow") &&
         !bFrames && !config.partitions && config.sliceRows >= 2 && config.gop > 1 &&
         !(config.aq & 1u))
@@ -546,25 +519,6 @@ static int runMain(int argc, char** argv) try {
     }
     if (fs::file_size(inputPath) < std::uint64_t(frameCount) * frameBytes)
         throw std::runtime_error("Input is shorter than the requested frame count");
-    if (useVulkanPort) {
-        const auto recon = reconPath.string();
-        const auto result = x264_vulkan::encode({
-            inputPath.string().c_str(), argv[2], recon.empty() ? nullptr : recon.c_str(), int(width), int(height), int(frameCount),
-            int(config.fpsNumerator), int(config.fpsDenominator), int(config.gop), int(config.initialQp),
-            int(config.targetBits), config.videoSignal, int(config.levelIdc), useCavlc ? cavlcCodes : nullptr,
-        });
-        std::cout << std::fixed << std::setprecision(4)
-                  << "{\"backend\":\"x264-vulkan\",\"preset\":\"prototype\",\"gpu\":"
-                  << std::quoted(result.deviceName) << ",\"settings\":{"
-                  << "\"entropy\":\"" << (useCavlc ? "cavlc" : "cabac")
-                  << "\",\"gop\":" << config.gop << ",\"reference_frames\":1"
-                  << ",\"b_frames\":0,\"lookahead_frames\":0,\"slices_per_frame\":1,\"inter_8x8_transform\":1"
-                  << ",\"rate_control\":\"" << (config.targetBits ? "average-rate" : "fixed-qp") << "\"}"
-                  << ",\"frames\":" << frameCount << ",\"bytes\":" << result.bytes
-                  << ",\"encode_seconds\":" << result.seconds << ",\"min_qp\":" << result.minQp
-                  << ",\"max_qp\":" << result.maxQp << ",\"inter_8x8_blocks\":" << result.inter8x8Blocks << "}\n";
-        return 0;
-    }
     // Bounded-memory streaming source: frames are read on demand into a
     // small cache instead of holding the whole clip in RAM (the former
     // preload cost ~3.1 MB/frame at 1080p for the entire encode). Probe

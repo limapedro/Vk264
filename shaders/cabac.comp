@@ -119,6 +119,35 @@ void neighbourMvdMag(uint nmb, uint local, bool available, out int mx, out int m
     my = d.y;
 }
 
+// Per-4x4-block MVD magnitude cache (x264 h->mb.cache.mvd / h->mb.mvd),
+// packed into the otherwise unused bits 16..29 of matches[].mode: 7 bits
+// per component (clamped to 66).  cabac.comp codes MBs in raster order,
+// so neighbour MBs' stored MVDs are final before they are read.
+void storeMvdMag(uint mb, uint slot, ivec2 mvd) {
+    uint mag = (uint(min(abs(mvd.x), 66)) & 127u) |
+               ((uint(min(abs(mvd.y), 66)) & 127u) << 7u);
+    uint idx = mb * MATCH_STRIDE + slot;
+    matches[idx].mode = (matches[idx].mode & ~(0x3fffu << 16u)) | (mag << 16u);
+}
+ivec2 mvdMagAt(uint nmb, int bx, int by) {
+    if (isIntraMb(nmb) || isSkipMb(nmb)) return ivec2(0);
+    uint sl = partitionSlot(partitionShape(nmb), 0, bx, by);
+    uint mag = matches[nmb * MATCH_STRIDE + sl].mode >> 16u;
+    return ivec2(int(mag & 127u), int((mag >> 7u) & 127u));
+}
+// x264 cabac_mvd: ctxcat from left/above 4x4 block MVD magnitude sums
+// (x264_cabac_mvd_sum over cache.mvd[i8-1] and cache.mvd[i8-8]).
+void cabacMvdBlock(uint mb, bool left, bool top, int bx, int by, ivec2 mvd, uint slot) {
+    ivec2 ml = bx > 0 ? mvdMagAt(mb, bx - 1, by)
+                      : (left ? mvdMagAt(mb - 1u, 3, by) : ivec2(0));
+    ivec2 mt = by > 0 ? mvdMagAt(mb, bx, by - 1)
+                      : (top ? mvdMagAt(mb - pc.mbWidth, bx, 3) : ivec2(0));
+    int sumX = ml.x + mt.x, sumY = ml.y + mt.y;
+    cabacMvdCpn(0, mvd.x, int(sumX > 2) + int(sumX > 32));
+    cabacMvdCpn(1, mvd.y, int(sumY > 2) + int(sumY > 32));
+    storeMvdMag(mb, slot, mvd);
+}
+
 void main() {
     uint slot = gl_GlobalInvocationID.x;
     if (slot == 0u || slot > pc.sliceCount) return;
@@ -176,12 +205,14 @@ void main() {
             if (skip) {
                 // cache-save semantics: skip MBs force dqp=0 for the next MB's ctx.
                 prevIntra = false; prevPattern = 0u; lastDqp = 0;
+                storeMvdMag(mb, 0u, ivec2(0));
                 continue;
             }
         }
 
         bool mbI4 = mbIntra && isI4x4Mb(mb);
         if (mbIntra) {
+            storeMvdMag(mb, 0u, ivec2(0));
             int predMode = int(intra16Mode(mb));
             int chromaMode = int(chromaPredMode(mb));
             int chromaCtx = 64 + (left && chromaPredMode(mb - 1u) != 0u ? 1 : 0) +
@@ -243,87 +274,77 @@ void main() {
                     ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 0)].mv : ivec2(0);
                     ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
                     ivec2 c = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
-                    int ra = (left && !isIntraMb(mb - 1u) && !isSkipMb(mb - 1u)) ? 0 : -1;
-                    int rb = (top && !isIntraMb(mb - pc.mbWidth) && !isSkipMb(mb - pc.mbWidth)) ? 0 : -1;
+                    int ra = (left && !isIntraMb(mb - 1u)) ? 0 : -1;
+                    int rb = (top && !isIntraMb(mb - pc.mbWidth)) ? 0 : -1;
                     int rc = rb;
                     if (rc == -1 || rb == -1) { /* unavailable neighbours contribute (0,0) with ref -1 */ }
                     int cnt = int(ra == 0) + int(rb == 0) + int(rc == 0);
                     pred = cnt == 1 ? (ra == 0 ? a : (rb == 0 ? b : c)) : medianMv(a, b, c);
-                    // mvd ctxcats from cache neighbours A/B for p0
-                    int mLx = 0, mLy = 0, mTx = 0, mTy = 0;
-                    neighbourMvdMag(mb - 1u, i - 1u, left, mLx, mLy);
-                    neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, mTx, mTy);
-                    cabacMvdPair(p0.x - pred.x, p0.y - pred.y, mLx + mTx, mLy + mTy);
+                    cabacMvdBlock(mb, left, top, 0, 0, p0 - pred, 1u);
                 }
                 // p1 (idx=4): A=p0, B=topMB(2,3), C=TR MB(0,3) [topMB(1,3) fallback]
                 {
                     bool hasTR = mb % pc.mbWidth + 1u < pc.mbWidth;
                     ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
                     ivec2 c = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth + 1u), 0, 0, 3)].mv : ivec2(0);
-                    int rb = !top ? -2 : ((isIntraMb(mb - pc.mbWidth) || isSkipMb(mb - pc.mbWidth)) ? -1 : 0);
-                    int rc = !hasTR ? -2 : ((isIntraMb(mb - pc.mbWidth + 1u) || isSkipMb(mb - pc.mbWidth + 1u)) ? -1 : 0);
+                    int rb = !top ? -2 : ((isIntraMb(mb - pc.mbWidth)) ? -1 : 0);
+                    int rc = !hasTR ? -2 : ((isIntraMb(mb - pc.mbWidth + 1u)) ? -1 : 0);
                     if (rc == -2 && rb != -2) { c = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 1, 3)].mv : ivec2(0); rc = rb; }
                     int cnt = 1 + int(rb == 0) + int(rc == 0);
                     pred = cnt == 1 ? p0 : medianMv(p0, b, c);
-                    cabacMvdPair(p1.x - pred.x, p1.y - pred.y, abs(p0.x), abs(p0.y));
+                    cabacMvdBlock(mb, left, top, 2, 0, p1 - pred, 2u);
                 }
                 {
                     ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 2)].mv : ivec2(0);
                     pred = medianMv(a, p0, p1);
-                    cabacMvdPair(p2.x - pred.x, p2.y - pred.y, abs(a.x) > 0 ? 1 : 0, abs(a.y) > 0 ? 1 : 0);
+                    cabacMvdBlock(mb, left, top, 0, 2, p2 - pred, 3u);
                 }
                 // p3 (idx=12): C = right MB(0,1) unavailable -> fallback cur(1,1)=p0
                 pred = medianMv(p2, p1, p0);
-                cabacMvdPair(p3.x - pred.x, p3.y - pred.y, abs(p2.x), abs(p2.y));
+                cabacMvdBlock(mb, left, top, 2, 2, p3 - pred, 4u);
             } else if (shape == 2u) {
                 cabacDecision(15, 1);
                 cabacDecision(17, 1);
                 ivec2 topMv = matches[matchBase + 5u].mv, botMv = matches[matchBase + 6u].mv;
                 ivec2 b = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
-                int rb = (top && !isIntraMb(mb - pc.mbWidth) && !isSkipMb(mb - pc.mbWidth)) ? 0 : -1;
+                int rb = (top && !isIntraMb(mb - pc.mbWidth)) ? 0 : -1;
                 ivec2 topPred = rb == 0 ? b : pairedPredictor(mb, i, 0, false);
-                int mLx = 0, mLy = 0, mTx = 0, mTy = 0;
-                neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, mTx, mTy);
-                cabacMvdPair(topMv.x - topPred.x, topMv.y - topPred.y, mTx, mTy);
+                cabacMvdBlock(mb, left, top, 0, 0, topMv - topPred, 5u);
                 ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 2)].mv : ivec2(0);
-                int ra = (left && !isIntraMb(mb - 1u) && !isSkipMb(mb - 1u)) ? 0 : -1;
+                int ra = (left && !isIntraMb(mb - 1u)) ? 0 : -1;
                 ivec2 botPred = ra == 0 ? a : topMv;
-                neighbourMvdMag(mb - 1u, i - 1u, left, mLx, mLy);
-                cabacMvdPair(botMv.x - botPred.x, botMv.y - botPred.y, mLx, mLy);
+                cabacMvdBlock(mb, left, top, 0, 2, botMv - botPred, 6u);
             } else {
                 cabacDecision(15, 1);
                 cabacDecision(17, 0);
                 ivec2 leftMv = matches[matchBase + 7u].mv, rightMv = matches[matchBase + 8u].mv;
                 ivec2 a = left ? matches[(mb - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - 1u), 0, 3, 0)].mv : ivec2(0);
-                int ra = !left ? -2 : ((isIntraMb(mb - 1u) || isSkipMb(mb - 1u)) ? -1 : 0);
+                int ra = !left ? -2 : ((isIntraMb(mb - 1u)) ? -1 : 0);
                 ivec2 bL = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 0, 3)].mv : ivec2(0);
                 ivec2 cL = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
-                int rbL = !top ? -2 : ((isIntraMb(mb - pc.mbWidth) || isSkipMb(mb - pc.mbWidth)) ? -1 : 0);
+                int rbL = !top ? -2 : ((isIntraMb(mb - pc.mbWidth)) ? -1 : 0);
                 int rcL = rbL;
                 if (rcL == -2 && top && left && mb % pc.mbWidth > 0u) {
                     cL = matches[(mb - pc.mbWidth - 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth - 1u), 0, 3, 3)].mv;
-                    rcL = (isIntraMb(mb - pc.mbWidth - 1u) || isSkipMb(mb - pc.mbWidth - 1u)) ? -1 : 0;
+                    rcL = isIntraMb(mb - pc.mbWidth - 1u) ? -1 : 0;
                 }
                 int cntL = int(rbL == 0) + int(rcL == 0);
                 ivec2 leftPred = ra == 0 ? a
                     : (cntL == 1 ? (rbL == 0 ? bL : cL) : medianMv(a, bL, cL));
-                int mLx = 0, mLy = 0, mTx = 0, mTy = 0;
-                neighbourMvdMag(mb - 1u, i - 1u, left, mLx, mLy);
-                neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, mTx, mTy);
-                cabacMvdPair(leftMv.x - leftPred.x, leftMv.y - leftPred.y, mLx + mTx, mLy + mTy);
+                cabacMvdBlock(mb, left, top, 0, 0, leftMv - leftPred, 7u);
                 bool hasTR = top && mb % pc.mbWidth + 1u < pc.mbWidth;
                 ivec2 c = hasTR ? matches[(mb - pc.mbWidth + 1u) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth + 1u), 0, 0, 3)].mv : ivec2(0);
-                int rc = !hasTR ? -2 : ((isIntraMb(mb - pc.mbWidth + 1u) || isSkipMb(mb - pc.mbWidth + 1u)) ? -1 : 0);
-                if (rc == -2 && top && !isIntraMb(mb - pc.mbWidth) && !isSkipMb(mb - pc.mbWidth)) {
+                int rc = !hasTR ? -2 : ((isIntraMb(mb - pc.mbWidth + 1u)) ? -1 : 0);
+                if (rc == -2 && top && !isIntraMb(mb - pc.mbWidth)) {
                     c = matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 1, 3)].mv;
                     rc = 0;
                 }
                 ivec2 bR = top ? matches[(mb - pc.mbWidth) * MATCH_STRIDE + partitionSlot(partitionShape(mb - pc.mbWidth), 0, 2, 3)].mv : ivec2(0);
-                int rbR = !top ? -2 : ((isIntraMb(mb - pc.mbWidth) || isSkipMb(mb - pc.mbWidth)) ? -1 : 0);
+                int rbR = !top ? -2 : ((isIntraMb(mb - pc.mbWidth)) ? -1 : 0);
                 int cntR = 1 + int(rbR == 0) + int(rc == 0);
                 ivec2 rightPred = rc == 0 ? c
                     : (cntR == 1 ? leftMv : medianMv(leftMv, bR, c));
-                cabacMvdPair(rightMv.x - rightPred.x, rightMv.y - rightPred.y, abs(leftMv.x), abs(leftMv.y));
+                cabacMvdBlock(mb, left, top, 2, 0, rightMv - rightPred, 8u);
             }
             cabacCbpLuma(cbpLuma, cbpLft, cbpTop);
             cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
@@ -337,10 +358,7 @@ void main() {
             if (activeRefs > 1u)
                 cabacRefP(int(ref), neighbourRef(mb - 1u, left),
                           neighbourRef(mb - pc.mbWidth, top));
-            int magLx, magLy, magTx, magTy;
-            neighbourMvdMag(mb - 1u, i - 1u, left, magLx, magLy);
-            neighbourMvdMag(mb - pc.mbWidth, i - pc.mbWidth, top, magTx, magTy);
-            cabacMvdPair(mv.x - predictor.x, mv.y - predictor.y, magLx + magTx, magLy + magTy);
+            cabacMvdBlock(mb, left, top, 0, 0, mv - predictor, 0u);
             cabacCbpLuma(cbpLuma, cbpLft, cbpTop);
             cabacCbpChroma(cbpChroma, cbpLft, cbpTop);
         }
