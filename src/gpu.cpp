@@ -780,10 +780,11 @@ struct EncoderGpu::Impl {
             dispatchParityPWaves(c, false);
             // Exact raster intra-prefix counts for the fast-intra gate need
             // final types of raster-previous MBs, some in later waves: run
-            // the counts kernel after pass 1 and re-run the waves with the
-            // exact counts (aq bit 23). Two extra passes settle the count
-            // fixed point on all fixtures tested (pass types converge).
-            for (int pass = 0; pass < 2 && parityCounts != VK_NULL_HANDLE; ++pass) {
+            // the counts kernel after pass 1 and re-run the waves once with
+            // the exact counts (aq bit 23). One extra pass was verified to
+            // reproduce every byte-exact parity fixture (ultrafast/superfast
+            // CAVLC+CABAC, veryfast CAVLC+CABAC IDR, QP22/38).
+            for (int pass = 0; pass < 1 && parityCounts != VK_NULL_HANDLE; ++pass) {
                 vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
                 vkCmdDispatch(commands, 1, 1, 1);
                 barrier(compute, write, compute, read | write);

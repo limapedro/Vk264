@@ -93,64 +93,49 @@ ivec2 refineInteger(ivec2 origin, ivec2 seed, int limit, uint lane, int gw, int 
 // x264 common/mc.c hpel_filter (6-tap (1,-5,20,20,-5,1)/32) sample at a
 // fullpel ref position; htype 0=full, 1=h-half, 2=v-half, 3=diag-half.
 int parityHalfRef(ivec2 xy, int htype) {
-    if (htype == 0) return refPixelAt(0, xy, pc.previousWords);
-    const int tap[6] = int[6](1, -5, 20, 20, -5, 1);
-    if (htype == 1 || htype == 2) {
-        int s = 0;
-        for (int i = 0; i < 6; ++i)
-            s += tap[i] * refPixelAt(0, xy + (htype == 1 ? ivec2(i - 2, 0) : ivec2(0, i - 2)), pc.previousWords);
-        return clamp((s + 16) >> 5, 0, 255);
-    }
-    int s = 0;
-    for (int j = 0; j < 6; ++j) {
-        int row = 0;
-        for (int i = 0; i < 6; ++i) row += tap[i] * refPixelAt(0, xy + ivec2(i - 2, j - 2), pc.previousWords);
-        s += tap[j] * row;
-    }
-    return clamp((s + 512) >> 10, 0, 255);
+    // halfpel.comp precomputes exactly the same 6-tap planes (0=int, 1=h,
+    // 2=v, 3=diag) with identical rounding, including clamped border padding.
+    return lumaHalf(xy, htype);
 }
 
-// Quarterpel sample: average of two halfpel samples (x264 mc_luma get_ref).
-int paritySubpelRef(ivec2 xy, ivec2 mv) {
-    ivec2 base = xy + (mv >> 2), frac = mv & 3;
+// Interpolation descriptor constant across a block for one qpel MV.
+struct SubpelPlan { ivec2 base, offA, offB; int pA, pB; };
+SubpelPlan paritySubpelPlan(ivec2 mvQ) {
+    ivec2 frac = mvQ & 3;
+    int h = frac.x >> 1, v = (frac.y >> 1) * 2;
     bool oddX = (frac.x & 1) != 0, oddY = (frac.y & 1) != 0;
-    int horizontal = frac.x >> 1, vertical = (frac.y >> 1) * 2;
-    if (!oddX && !oddY) return parityHalfRef(base, horizontal + vertical);
-    int a, b;
+    SubpelPlan p;
+    p.base = mvQ >> 2;
+    p.pA = h + v; p.offA = ivec2(0);
+    p.pB = 0; p.offB = ivec2(0);
     if (oddX && oddY) {
-        a = parityHalfRef(base + ivec2(0, frac.y == 3 ? 1 : 0), 1);
-        b = parityHalfRef(base + ivec2(frac.x == 3 ? 1 : 0, 0), 2);
+        p.pA = 1; p.offA = ivec2(0, frac.y == 3 ? 1 : 0);
+        p.pB = 2; p.offB = ivec2(frac.x == 3 ? 1 : 0, 0);
     } else if (oddX) {
-        a = parityHalfRef(base, horizontal + vertical);
-        b = parityHalfRef(base + ivec2(horizontal, 0), (1 - horizontal) + vertical);
-    } else {
-        a = parityHalfRef(base, horizontal + vertical);
-        b = parityHalfRef(base + ivec2(0, vertical / 2), horizontal + (2 - vertical));
+        p.pB = (1 - h) + v; p.offB = ivec2(h, 0);
+    } else if (oddY) {
+        p.pB = h + (2 - v); p.offB = ivec2(0, v / 2);
     }
-    return (a + b + 1) >> 1;
+    return p;
+}
+int paritySubpelPlanRef(ivec2 xy, SubpelPlan p) {
+    ivec2 b = xy + p.base;
+    if (p.pB == 0 && p.offB == ivec2(0)) return lumaHalf(b + p.offA, p.pA);
+    return (lumaHalf(b + p.offA, p.pA) + lumaHalf(b + p.offB, p.pB) + 1) >> 1;
 }
 
-int paritySad16(ivec2 origin, ivec2 mvQ) {
-    int s = 0;
-    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-        ivec2 xy = origin + ivec2(xx, yy);
-        s += abs(srcPixel(0, xy) - paritySubpelRef(xy, mvQ));
-    }
-    return s;
-}
-
-// Generalized block metrics for parity sub-partition searches (w,h in
-// {8,16}). paritySadBlk includes subpel interpolation for any mvQ;
-// paritySatdBlk groups 8x4 sub-blocks with a single >>1 each (x264
-// pixel_satd_WxH via pixel_satd_8x4).
+// Subgroup-cooperative SAD: 32 lanes split the block pixels, then sum with
+// subgroupAdd (integer addition is associative/commutative => deterministic
+// and bit-identical to the serial loop).
 int paritySadBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
+    SubpelPlan plan = paritySubpelPlan(mvQ);
     int s = 0;
-    for (int yy = 0; yy < bh; ++yy) for (int xx = 0; xx < bw; ++xx) {
-        ivec2 xy = origin + ivec2(xx, yy);
-        s += abs(srcPixel(0, xy) - paritySubpelRef(xy, mvQ));
-    }
-    return s;
+    for (int i = int(gl_LocalInvocationID.x); i < bw * bh; i += 32)
+        s += abs(srcPixel(0, origin + ivec2(i % bw, i / bw))
+               - paritySubpelPlanRef(origin + ivec2(i % bw, i / bw), plan));
+    return subgroupAdd(s);
 }
+int paritySad16(ivec2 origin, ivec2 mvQ) { return paritySadBlk(origin, 16, 16, mvQ); }
 
 // x264 common/mc.c mc_chroma: bilinear 1/8-chroma-pel interpolation using
 // the luma qpel MV (1 luma qpel = 1/8 chroma pixel; 8 units = 1 chroma px).
@@ -189,8 +174,11 @@ int paritySatdChromaBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
 }
 
 int paritySatdBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
+    SubpelPlan plan = paritySubpelPlan(mvQ);
+    int blocks = (bh / 4) * (bw / 8);
     int total = 0;
-    for (int by2 = 0; by2 < bh / 4; ++by2) for (int bx2 = 0; bx2 < bw / 8; ++bx2) {
+    for (int b = int(gl_LocalInvocationID.x); b < blocks; b += 32) {
+        int by2 = b / (bw / 8), bx2 = b % (bw / 8);
         int raw = 0;
         for (int hh = 0; hh < 2; ++hh) {
             ivec4 rows2[4];
@@ -198,7 +186,7 @@ int paritySatdBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
                 ivec4 res;
                 for (int px = 0; px < 4; ++px) {
                     ivec2 xy = origin + ivec2(bx2 * 8 + hh * 4 + px, by2 * 4 + py);
-                    res[px] = srcPixel(0, xy) - paritySubpelRef(xy, mvQ);
+                    res[px] = srcPixel(0, xy) - paritySubpelPlanRef(xy, plan);
                 }
                 rows2[py] = res;
             }
@@ -206,7 +194,7 @@ int paritySatdBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
         }
         total += raw >> 1;
     }
-    return total;
+    return subgroupAdd(total);
 }
 
 // ---- Parity sub-partition helpers (veryfast+: analyse.c inter partitions) ----
@@ -287,26 +275,7 @@ ivec2 parityPredictMv(uint mb, int bx, int by, int width8, int partKind,
 
 // x264 pixel_satd_16x16 = sum over 8x4 sub-blocks of pixel_satd_8x4, each
 // computed as (raw hadamard abs sum)>>1 once per 8x4 (not per 4x4).
-int paritySatd16(ivec2 origin, ivec2 mvQ) {
-    int total = 0;
-    for (int by2 = 0; by2 < 4; ++by2) for (int bx2 = 0; bx2 < 2; ++bx2) {
-        int raw = 0;
-        for (int hh = 0; hh < 2; ++hh) {
-            ivec4 rows2[4];
-            for (int py = 0; py < 4; ++py) {
-                ivec4 res;
-                for (int px = 0; px < 4; ++px) {
-                    ivec2 xy = origin + ivec2(bx2 * 8 + hh * 4 + px, by2 * 4 + py);
-                    res[px] = srcPixel(0, xy) - paritySubpelRef(xy, mvQ);
-                }
-                rows2[py] = res;
-            }
-            raw += satd4x4(rows2);
-        }
-        total += raw >> 1;
-    }
-    return total;
-}
+int paritySatd16(ivec2 origin, ivec2 mvQ) { return paritySatdBlk(origin, 16, 16, mvQ); }
 
 // Generalized dia search for one inter block (subme>=2 partition port):
 // predictor + packed candidate loop (tags 1..n, predictor packed at 0),
@@ -505,7 +474,9 @@ void main() {
     // runs the candidate loop; the host dispatches diagonal Motion+Residual
     // waves so neighbour matches are final (see gpu.cpp dispatchParityPWaves).
     if (parityMode() && !idr() && !bFrame() && part0 == 0u) {
-        if (gl_LocalInvocationID.x == 0u) {
+        // All 32 lanes execute the same ME decisions; SAD/SATD are split
+        // across the subgroup with subgroupAdd, and only lane 0 writes matches.
+        if (true) {
             uint wave = pc.idrWave;
             uint yMin = wave < pc.mbWidth ? 0u : (wave - pc.mbWidth + 2u) >> 1;
             uint mby = yMin + gl_WorkGroupID.x;
@@ -1009,7 +980,7 @@ void main() {
                         ivec2 org8 = origin + ivec2((i8 & 1) * 8, (i8 >> 1) * 8);
                         ivec2 mv8 = pMv8[i8]; int c8 = pCost8[i8];
                         parityRefineQpel(org8, 8, 8, mnx, mxx, mny, mxy, pMvp8[i8], qp, mv8, c8);
-                        matches[mb * MATCH_STRIDE + 1u + uint(i8)] = MotionMatch(mv8, uint(c8), 0u);
+                        if (gl_LocalInvocationID.x == 0u) matches[mb * MATCH_STRIDE + 1u + uint(i8)] = MotionMatch(mv8, uint(c8), 0u);
                         bcost += c8;
                     }
                     bx = pMv8[0].x; by = pMv8[0].y;
@@ -1019,7 +990,7 @@ void main() {
                         ivec2 orgH = origin + ivec2(0, i * 8);
                         ivec2 mvH = hMv[0][i]; int cH = hCost[0][i];
                         if (cH < 0x70000000) parityRefineQpel(orgH, 16, 8, mnx, mxx, mny, mxy, hMvp[0][i], qp, mvH, cH);
-                        matches[mb * MATCH_STRIDE + 5u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
+                        if (gl_LocalInvocationID.x == 0u) matches[mb * MATCH_STRIDE + 5u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
                         bcost += cH;
                     }
                     bx = hMv[0][0].x; by = hMv[0][0].y;
@@ -1029,7 +1000,7 @@ void main() {
                         ivec2 orgH = origin + ivec2(i * 8, 0);
                         ivec2 mvH = hMv[1][i]; int cH = hCost[1][i];
                         if (cH < 0x70000000) parityRefineQpel(orgH, 8, 16, mnx, mxx, mny, mxy, hMvp[1][i], qp, mvH, cH);
-                        matches[mb * MATCH_STRIDE + 7u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
+                        if (gl_LocalInvocationID.x == 0u) matches[mb * MATCH_STRIDE + 7u + uint(i)] = MotionMatch(mvH, uint(cH), 0u);
                         bcost += cH;
                     }
                     bx = hMv[1][0].x; by = hMv[1][0].y;
@@ -1037,13 +1008,14 @@ void main() {
                 // encode winning partition shape into slot0 mode (bits12-13)
                 partShapeSel = bestType;
             }
+            if (gl_LocalInvocationID.x == 0u)
             matches[mb * MATCH_STRIDE] = MotionMatch(ivec2(bx * (paritySubme() >= 1u ? 1 : 4), by * (paritySubme() >= 1u ? 1 : 4)),
                 uint(bcost), uint(partShapeSel) << 12u);
             // x264 mvr[] mirror (common/macroblock.c: mvr[0][0] aliases the
             // frame mv16x16 array): ME candidates read neighbours' mvr MVs,
             // which for intra MBs is their (discarded) ME MV, not zero. The
             // seed slot is unused in parity (spatialMotion() is false).
-            matches[motionSeedIndex(mb)] = MotionMatch(preMv, uint(bcost), 0u);
+            if (gl_LocalInvocationID.x == 0u) matches[motionSeedIndex(mb)] = MotionMatch(preMv, uint(bcost), 0u);
         }
         return;
     }

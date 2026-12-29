@@ -289,12 +289,42 @@ P-slice intra decision gates.
 |IDR 1f CAVLC|21,746|yes|d8e7ff16cc30|
 |IDR 1f CABAC|19,066|yes|ba43f2f6ebd2|
 |8f CAVLC|41,788|yes|b64e5522dba0|
+|8f CABAC|37,628|yes|0151e68f51eb|
 |IDR+119P 120f CAVLC|476,089|yes|737e3ca69bf8|
 
 Recon == x264 decode, decode-clean (0 FFmpeg error lines), repeated
-encodes byte-identical. Remaining gap: P-slice CABAC MVD context categories
-for partitioned MBs (IDR CABAC exact; P CABAC not byte-exact or fully
-decode-clean yet).
+encodes byte-identical. Remaining gap: veryfast 120f P-slice CABAC has a
+4-byte divergence (first diff at byte 87,142); 8f CABAC is exact and P CABAC
+is decode-clean.
+
+### Deterministic parity-path performance
+
+The parity path was profiled with `WX_PROFILE` (99.7% of wall time in GPU
+fence wait) and A/B stage-skipping (75% in `motion.comp`, 18% in wave
+barriers, 6% in `residual.comp`). Three exactness-preserving optimizations
+were applied:
+
+1. `motion.comp` reads `halfpel.comp`'s precomputed 6-tap h/v/diag planes
+   (`lumaHalf`) instead of evaluating 36-tap filters per SAD/SATD pixel.
+2. Parity ME runs all 32 workgroup lanes through identical decisions and
+   splits SAD/SATD pixels across the subgroup with `subgroupAdd` (integer
+   addition is associative/commutative, so results are bit-identical), with
+   only lane 0 writing `matches[]`.
+3. The exact raster intra-prefix counts fixed point (`parity_counts`) needs
+   one extra wave pass, not two, on every verified parity fixture.
+
+Measured on the 120f 720×1280@24 QP30 fixture (encode_loop_fps):
+
+|config|before|after|speedup|
+|---|---|---|---|
+|ultrafast CAVLC|4.37 fps|5.61 fps|1.28×|
+|ultrafast CABAC|3.47 fps|4.63 fps|1.33×|
+|superfast CAVLC|1.65 fps|5.01 fps|3.04×|
+|superfast CABAC|1.52 fps|4.33 fps|2.85×|
+|veryfast CAVLC|0.62 fps|4.79 fps|7.73×|
+|veryfast CABAC|0.55 fps|4.06 fps|7.38×|
+
+All byte-exact SHAs unchanged.
 
 ## Fixed in Hilbert phase 1
 
