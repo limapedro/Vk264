@@ -1846,6 +1846,7 @@ void main() {
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, true, x != 0u, qp);
     } else if (parityMode() && !idr() && !bFrame()) {
+        if ((pc.aq & (1u << 23u)) != 0u && bWords[15u] == 0u) return;
         // Parity P: host interleaves Motion/Residual diagonal waves so
         // neighbour final MVs/types are visible (x264 raster-causal order).
         uint wave = residualWave();

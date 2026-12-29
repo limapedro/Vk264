@@ -783,7 +783,9 @@ struct EncoderGpu::Impl {
             // the counts kernel after pass 1 and re-run the waves once with
             // the exact counts (aq bit 23). One extra pass was verified to
             // reproduce every byte-exact parity fixture (ultrafast/superfast
-            // CAVLC+CABAC, veryfast CAVLC+CABAC IDR, QP22/38).
+            // CAVLC+CABAC, veryfast CAVLC+CABAC IDR, QP22/38). parity_counts
+            // sets BAux[15] so the extra wave pass early-outs in the shaders
+            // when no fast-intra gate changed.
             for (int pass = 0; pass < 1 && parityCounts != VK_NULL_HANDLE; ++pass) {
                 vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
                 vkCmdDispatch(commands, 1, 1, 1);

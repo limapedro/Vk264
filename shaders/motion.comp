@@ -496,6 +496,7 @@ void main() {
     // runs the candidate loop; the host dispatches diagonal Motion+Residual
     // waves so neighbour matches are final (see gpu.cpp dispatchParityPWaves).
     if (parityMode() && !idr() && !bFrame() && part0 == 0u) {
+        if ((pc.aq & (1u << 23u)) != 0u && bWords[15u] == 0u) return;
         // All 32 lanes execute the same ME decisions; SAD/SATD are split
         // across the subgroup with subgroupAdd, and only lane 0 writes matches.
         if (true) {

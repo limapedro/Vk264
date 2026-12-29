@@ -311,18 +311,20 @@ were applied:
    addition is associative/commutative, so results are bit-identical), with
    only lane 0 writing `matches[]`.
 3. The exact raster intra-prefix counts fixed point (`parity_counts`) needs
-   one extra wave pass, not two, on every verified parity fixture.
+   one extra wave pass, not two, and `parity_counts` sets `BAux[15]` so that
+   extra pass early-outs in both shaders when no fast-intra gate actually
+   flips (single command-buffer submission, fully deterministic).
 
 Measured on the 120f 720×1280@24 QP30 fixture (encode_loop_fps):
 
 |config|before|after|speedup|
 |---|---|---|---|
-|ultrafast CAVLC|4.37 fps|5.61 fps|1.28×|
-|ultrafast CABAC|3.47 fps|4.63 fps|1.33×|
-|superfast CAVLC|1.65 fps|5.01 fps|3.04×|
-|superfast CABAC|1.52 fps|4.33 fps|2.85×|
-|veryfast CAVLC|0.62 fps|4.79 fps|7.73×|
-|veryfast CABAC|0.55 fps|4.06 fps|7.38×|
+|ultrafast CAVLC|4.37 fps|7.94 fps|1.82×|
+|ultrafast CABAC|3.47 fps|6.32 fps|1.82×|
+|superfast CAVLC|1.65 fps|7.40 fps|4.48×|
+|superfast CABAC|1.52 fps|6.11 fps|4.02×|
+|veryfast CAVLC|0.62 fps|7.00 fps|11.29×|
+|veryfast CABAC (8f)|0.55 fps|5.47 fps|9.95×|
 
 All byte-exact SHAs unchanged.
 
