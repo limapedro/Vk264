@@ -130,9 +130,31 @@ int paritySubpelPlanRef(ivec2 xy, SubpelPlan p) {
 int paritySadBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
     SubpelPlan plan = paritySubpelPlan(mvQ);
     int s = 0;
-    for (int i = int(gl_LocalInvocationID.x); i < bw * bh; i += 32)
-        s += abs(srcPixel(0, origin + ivec2(i % bw, i / bw))
-               - paritySubpelPlanRef(origin + ivec2(i % bw, i / bw), plan));
+    bool fullpel = (plan.pA == 0 && plan.pB == 0 && plan.offA == ivec2(0) && plan.offB == ivec2(0));
+    ivec2 refOrigin = origin + plan.base;
+    bool packed = fullpel && (origin.x & 3) == 0 && (pc.width & 3) == 0 &&
+                  refOrigin.x >= 0 && refOrigin.x + bw <= int(pc.width) &&
+                  refOrigin.y >= 0 && refOrigin.y + bh <= int(pc.height);
+    if (packed) {
+        // Four source pixels and four reference pixels per word (little-endian).
+        int groups = bw / 4;
+        for (int i = int(gl_LocalInvocationID.x); i < bh * groups; i += 32) {
+            int yy = i / groups, gx = i % groups;
+            uint srcWord = source[(uint(origin.y + yy) * pc.width + uint(origin.x + 4 * gx)) >> 2];
+            uint refOff = uint(refOrigin.y + yy) * pc.width + uint(refOrigin.x + 4 * gx);
+            uint wi = pc.previousWords + (refOff >> 2);
+            uint sh = 8u * (refOff & 3u);
+            uint refWord = previous[wi] >> sh;
+            if (sh != 0u) refWord |= previous[wi + 1u] << (32u - sh);
+            for (int k = 0; k < 4; ++k)
+                s += abs(int((srcWord >> (8 * k)) & 255u) - int((refWord >> (8 * k)) & 255u));
+        }
+    } else {
+        for (int i = int(gl_LocalInvocationID.x); i < bw * bh; i += 32) {
+            ivec2 xy = origin + ivec2(i % bw, i / bw);
+            s += abs(srcPixel(0, xy) - paritySubpelPlanRef(xy, plan));
+        }
+    }
     return subgroupAdd(s);
 }
 int paritySad16(ivec2 origin, ivec2 mvQ) { return paritySadBlk(origin, 16, 16, mvQ); }
