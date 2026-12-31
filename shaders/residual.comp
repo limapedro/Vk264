@@ -790,71 +790,75 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
     if (!intra && !idr() && !bFrame() && pairedRows()) {
         parityProbeSkip = false;
         if (parityMode() && pc.subpel == 0u) {
-            if (lane < 24) {
-                int plane = lane < 16 ? 0 : 1 + (lane - 16) / 4;
-                int block = plane == 0 ? lane : (lane - 16) & 3;
-                int wide = plane == 0 ? 4 : 2;
-                ivec2 origin = mbOrigin(mb, plane) + ivec2(block % wide, block / wide) * 4;
-                int blockQp = plane == 0 ? qp : cqp;
-                ivec4 prows[4];
-                int ssd = 0;
-                for (int y = 0; y < 4; ++y) {
-                    ivec4 residual;
+            // x264 analyse.c:3009 only probes pskip when a neighbour is
+            // already P_SKIP; skip the full 24-block transform+quant otherwise.
+            bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
+            bool gate = (haveLeft && parityIsSkipMb(mb - 1u)) ||
+                        (haveTop && parityIsSkipMb(mb - pc.mbWidth)) ||
+                        (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
+                        (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
+            if (gate) {
+                if (lane < 24) {
+                    int plane = lane < 16 ? 0 : 1 + (lane - 16) / 4;
+                    int block = plane == 0 ? lane : (lane - 16) & 3;
+                    int wide = plane == 0 ? 4 : 2;
+                    ivec2 origin = mbOrigin(mb, plane) + ivec2(block % wide, block / wide) * 4;
+                    int blockQp = plane == 0 ? qp : cqp;
+                    ivec4 prows[4];
+                    int ssd = 0;
+                    for (int y = 0; y < 4; ++y) {
+                        ivec4 residual;
+                        for (int x = 0; x < 4; ++x) {
+                            ivec2 xy = origin + ivec2(x, y);
+                            int src = srcPixel(plane, xy);
+                            int pred = prediction(plane, xy, skipMv, pc.previousWords);
+                            residual[x] = src - pred;
+                            ssd += residual[x] * residual[x];
+                        }
+                        prows[y] = forward4(residual);
+                    }
                     for (int x = 0; x < 4; ++x) {
-                        ivec2 xy = origin + ivec2(x, y);
-                        int src = srcPixel(plane, xy);
-                        int pred = prediction(plane, xy, skipMv, pc.previousWords);
-                        residual[x] = src - pred;
-                        ssd += residual[x] * residual[x];
+                        ivec4 v = forward4(ivec4(prows[0][x], prows[1][x], prows[2][x], prows[3][x]));
+                        for (int y = 0; y < 4; ++y) prows[y][x] = v[y];
                     }
-                    prows[y] = forward4(residual);
-                }
-                for (int x = 0; x < 4; ++x) {
-                    ivec4 v = forward4(ivec4(prows[0][x], prows[1][x], prows[2][x], prows[3][x]));
-                    for (int y = 0; y < 4; ++y) prows[y][x] = v[y];
-                }
-                probeDc[lane] = prows[0][0];
-                if (plane != 0) probeSsd[lane - 16] = ssd;
-                for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
-                    int k = 4 * y + x;
-                    probeCoef[lane * 16 + k] = quantize(prows[y][x], blockQp, k, 0, false);
-                }
-            }
-            barrier();
-            if (lane == 0u) {
-                bool topRight = mb % pc.mbWidth + 1u < pc.mbWidth;
-                bool gate = (haveLeft && parityIsSkipMb(mb - 1u)) ||
-                            (haveTop && parityIsSkipMb(mb - pc.mbWidth)) ||
-                            (haveLeft && haveTop && parityIsSkipMb(mb - pc.mbWidth - 1u)) ||
-                            (haveTop && topRight && parityIsSkipMb(mb - pc.mbWidth + 1u));
-                bool pass = gate;
-                if (pass) {
-                    int s = 0;
-                    for (int i = 0; i < 16; ++i) s += decimateScoreShared(i * 16, false);
-                    if (s >= 6) pass = false;
-                }
-                if (pass) {
-                    int thresh = (lambda2Qp(cqp) + 32) >> 6;
-                    for (int p = 0; p < 2 && pass; ++p) {
-                        int ssd = 0;
-                        for (int i = 0; i < 4; ++i) ssd += probeSsd[p * 4 + i];
-                        if (ssd < thresh) continue;
-                        ivec4 hv = hadamard2x2(ivec4(probeDc[16 + p * 4], probeDc[16 + p * 4 + 1],
-                                                     probeDc[16 + p * 4 + 2], probeDc[16 + p * 4 + 3]));
-                        bool any = quantize(hv.x, cqp, 0, 1, false) != 0 ||
-                                   quantize(hv.y, cqp, 0, 1, false) != 0 ||
-                                   quantize(hv.z, cqp, 0, 1, false) != 0 ||
-                                   quantize(hv.w, cqp, 0, 1, false) != 0;
-                        if (any) { pass = false; break; }
-                        if (ssd < thresh * 4) continue;
-                        int s2 = 0;
-                        for (int i = 0; i < 4; ++i) s2 += decimateScoreShared((16 + p * 4 + i) * 16, true);
-                        if (s2 >= 7) pass = false;
+                    probeDc[lane] = prows[0][0];
+                    if (plane != 0) probeSsd[lane - 16] = ssd;
+                    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+                        int k = 4 * y + x;
+                        probeCoef[lane * 16 + k] = quantize(prows[y][x], blockQp, k, 0, false);
                     }
                 }
-                parityProbeSkip = pass;
+                barrier();
+                if (lane == 0u) {
+                    bool pass = true;
+                    if (pass) {
+                        int s = 0;
+                        for (int i = 0; i < 16; ++i) s += decimateScoreShared(i * 16, false);
+                        if (s >= 6) pass = false;
+                    }
+                    if (pass) {
+                        int thresh = (lambda2Qp(cqp) + 32) >> 6;
+                        for (int p = 0; p < 2 && pass; ++p) {
+                            int ssd = 0;
+                            for (int i = 0; i < 4; ++i) ssd += probeSsd[p * 4 + i];
+                            if (ssd < thresh) continue;
+                            ivec4 hv = hadamard2x2(ivec4(probeDc[16 + p * 4], probeDc[16 + p * 4 + 1],
+                                                         probeDc[16 + p * 4 + 2], probeDc[16 + p * 4 + 3]));
+                            bool any = quantize(hv.x, cqp, 0, 1, false) != 0 ||
+                                       quantize(hv.y, cqp, 0, 1, false) != 0 ||
+                                       quantize(hv.z, cqp, 0, 1, false) != 0 ||
+                                       quantize(hv.w, cqp, 0, 1, false) != 0;
+                            if (any) { pass = false; break; }
+                            if (ssd < thresh * 4) continue;
+                            int s2 = 0;
+                            for (int i = 0; i < 4; ++i) s2 += decimateScoreShared((16 + p * 4 + i) * 16, true);
+                            if (s2 >= 7) pass = false;
+                        }
+                    }
+                    parityProbeSkip = pass;
+                }
+                barrier();
             }
-            barrier();
         }
     }
     // Parity I8x8/I4x4 analysis (analyse.c mb_analyse_intra). x264 clears

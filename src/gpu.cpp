@@ -907,11 +907,18 @@ struct EncoderGpu::Impl {
         WX_PROF_START(query);
         if (timestamps) {
             std::array<std::uint64_t, StageCount + 1> ticks{};
-            check(vkGetQueryPoolResults(device, timestamps, 0, StageCount + 1, sizeof(ticks), ticks.data(),
-                                        sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
-            auto mask = timestampBits == 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << timestampBits) - 1;
-            for (int i = 0; i < StageCount; ++i)
-                result.gpuMilliseconds[i] = double((ticks[i + 1] - ticks[i]) & mask) * properties.limits.timestampPeriod / 1e6;
+            // The fence above already guarantees the submitted timestamp writes
+            // have completed.  WAIT_BIT can hang on some drivers when a stage's
+            // query was never written (e.g. skipped dispatch), so poll without
+            // WAIT_BIT and only report when all queries are available.
+            VkResult qr = vkGetQueryPoolResults(device, timestamps, 0, StageCount + 1,
+                                                sizeof(ticks), ticks.data(), sizeof(ticks[0]),
+                                                VK_QUERY_RESULT_64_BIT);
+            if (qr == VK_SUCCESS) {
+                auto mask = timestampBits == 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << timestampBits) - 1;
+                for (int i = 0; i < StageCount; ++i)
+                    result.gpuMilliseconds[i] = double((ticks[i + 1] - ticks[i]) & mask) * properties.limits.timestampPeriod / 1e6;
+            }
         }
         WX_PROF_ADD(query);
         WX_PROF_INC_FRAMES();
