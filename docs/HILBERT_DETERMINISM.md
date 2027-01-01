@@ -356,14 +356,24 @@ Three deterministic changes reduced that cost:
 Measured on the same 120f 720×1280@24 QP30 fixture, with all 17 byte-exact
 parity SHAs unchanged and 29/29 ctest passing:
 
-|config|7.00 fps baseline|`c8b12a5`|speedup|
-|---|---|---|---|
-|ultrafast CAVLC (120f)|7.94 fps|12.79 fps|1.61×|
-|ultrafast CABAC (120f)|6.32 fps|9.13 fps|1.44×|
-|superfast CAVLC (120f)|7.40 fps|11.32 fps|1.53×|
-|superfast CABAC (120f)|6.11 fps|8.59 fps|1.41×|
-|veryfast CAVLC (120f)|7.00 fps|10.81 fps|1.54×|
-|veryfast CABAC (8f)|5.47 fps|6.98 fps|1.28×|
+|config|7.00 fps baseline|`c8b12a5`|`341e0e4`|speedup vs baseline|
+|---|---|---|---|---|
+|ultrafast CAVLC (120f)|7.94 fps|12.79 fps|41.25 fps|5.20×|
+|ultrafast CABAC (120f)|6.32 fps|9.13 fps|17.20 fps|2.72×|
+|superfast CAVLC (120f)|7.40 fps|11.32 fps|23.16 fps|3.13×|
+|superfast CABAC (120f)|6.11 fps|8.59 fps|13.77 fps|2.25×|
+|veryfast CAVLC (120f)|7.00 fps|10.81 fps|13.15 fps|1.88×|
+|veryfast CABAC (8f)|5.47 fps|6.98 fps|7.67 fps|1.40×|
+
+`341e0e4` replaced five redundant 256-pixel fullpel SAD loops (previously
+executed on all 32 lanes) with subgroup-cooperative `paritySad16`, added a
+packed 4-pixel half-pel SAD path over `halfPel` plane-major words, and packed
+the pass-0 intra flags into a 32-MB-per-word bitmask scanned with `bitCount`
+instead of an O(mb) strided loop. Compile-time A/B variants showed Motion
+and Residual were ~54.5 ms and ~49.1 ms per frame at `c8b12a5`; after the
+subgroup SAD conversion, wavefront pipeline barriers dominate veryfast
+(~0.18 ms per barrier × ~406 barriers/frame including the conditional
+second pass).
 
 ## Fixed in Hilbert phase 1
 
