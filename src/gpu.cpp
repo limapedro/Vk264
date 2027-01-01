@@ -103,8 +103,11 @@ struct EncoderGpu::Impl {
     std::uint32_t anchorCounter{}, decodeFrameNum{}; // B pictures do not increment frame_num
     std::array<VkPipeline, StageCount> pipelines{};
     VkPipeline frameDeblock{};
-    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{};
+    VkPipeline sliceOffsets{}, sliceBodies{}, sliceEpb[3]{}, cabac{}, repack{}, parityCounts{}, parityWave{};
     bool parallelCapable{};
+    bool conditionalRendering{};
+    PFN_vkCmdBeginConditionalRenderingEXT beginConditionalRendering{};
+    PFN_vkCmdEndConditionalRenderingEXT endConditionalRendering{};
     VkCommandPool commandPool{};
     VkCommandBuffer commands{};
     VkFence fence{};
@@ -142,6 +145,7 @@ struct EncoderGpu::Impl {
             for (auto pipeline : sliceEpb) if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (frameDeblock) vkDestroyPipeline(device, frameDeblock, nullptr);
             if (cabac) vkDestroyPipeline(device, cabac, nullptr);
+            if (parityWave) vkDestroyPipeline(device, parityWave, nullptr);
             if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -289,11 +293,37 @@ struct EncoderGpu::Impl {
         queueInfo.queueFamilyIndex = queueFamily;
         queueInfo.queueCount = 1;
         queueInfo.pQueuePriorities = &priority;
+        std::uint32_t extensionCount = 0;
+        check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr),
+              "vkEnumerateDeviceExtensionProperties");
+        std::vector<VkExtensionProperties> extensions(extensionCount);
+        check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, extensions.data()),
+              "vkEnumerateDeviceExtensionProperties");
+        for (const auto& ext : extensions)
+            if (std::strcmp(ext.extensionName, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) == 0)
+                conditionalRendering = true;
+        const char* enabledExtension = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
+        auto condFeatures = info<VkPhysicalDeviceConditionalRenderingFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT);
+        condFeatures.conditionalRendering = VK_TRUE;
         auto deviceInfo = info<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
+        if (conditionalRendering) {
+            deviceInfo.pNext = &condFeatures;
+            deviceInfo.enabledExtensionCount = 1;
+            deviceInfo.ppEnabledExtensionNames = &enabledExtension;
+        }
         check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "vkCreateDevice");
         vkGetDeviceQueue(device, queueFamily, 0, &queue);
+        if (conditionalRendering) {
+            beginConditionalRendering = reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(
+                vkGetDeviceProcAddr(device, "vkCmdBeginConditionalRenderingEXT"));
+            endConditionalRendering = reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(
+                vkGetDeviceProcAddr(device, "vkCmdEndConditionalRenderingEXT"));
+            if (!beginConditionalRendering || !endConditionalRendering)
+                throw std::runtime_error("Missing VK_EXT_conditional_rendering entry points");
+        }
 
         VkDeviceSize sourceSize = (VkDeviceSize(c.width) * c.height * 3 / 2 + 3) & ~VkDeviceSize(3);
         VkDeviceSize mbCount = VkDeviceSize(c.mbWidth) * c.mbHeight;
@@ -359,7 +389,10 @@ struct EncoderGpu::Impl {
         // Keep it host-visible so it can be cleared deterministically.
         createBuffer(Rate, 9 * sizeof(std::int32_t), storage, hostMemory);
         // B side channel: 16 config words, host-written per picture.
-        createBuffer(BAux, (16 + mbCount) * sizeof(std::uint32_t), storage | transferDst, deviceMemory); // [0..16) B config, [16+mb) parity intra counts
+        createBuffer(BAux, (16 + 2u * mbCount) * sizeof(std::uint32_t),
+                     storage | transferDst |
+                         (conditionalRendering ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0u),
+                     deviceMemory); // [0..16) B config, [16+mb) parity intra counts, [16+2mb) pass-0 intra flags
         createBuffer(Tables, sizeof(cavlcCodes), storage, hostMemory);
         createBuffer(Vectors, mbCount * 11 * 16, storage, deviceMemory); // MATCH_STRIDE(9) + seed region + parity prev-frame mvr mirror, 16B/entry
         createBuffer(Filtered, VkDeviceSize(c.mbWidth * 16 + 8) * (c.mbHeight * 16 + 8) * 4, storage, deviceMemory);
@@ -447,7 +480,10 @@ struct EncoderGpu::Impl {
             // Parity byte-repack (shaders/repack.comp): removes inter-slot
             // word padding so the stream matches x264 byte-for-byte.
             if ((c.aq & (1u << 22)) != 0u) repack = makePipeline("repack");
-            if ((c.aq & (1u << 22)) != 0u) parityCounts = makePipeline("parity_counts");
+            if ((c.aq & (1u << 22)) != 0u) {
+                parityCounts = makePipeline("parity_counts");
+                parityWave = makePipeline("parity_wave");
+            }
             for (int i = 0; i < 3; ++i) {
                 auto name = "slice_epb" + std::to_string(i);
                 sliceEpb[i] = makePipeline(name.c_str());
@@ -547,6 +583,36 @@ struct EncoderGpu::Impl {
         vkCmdPipelineBarrier(commands, before, after, 0, 1, &m, 0, nullptr, 0, nullptr);
     }
 
+    // Parity wavefronts exchange only this wave's matches[] (Vectors) between
+    // consecutive Motion/Residual dispatches.  A global VkMemoryBarrier at
+    // every one of the ~316 wave boundaries costs ~90% of frame time; a
+    // buffer barrier scoped to the MB slots written by this wave carries the
+    // same R2 visibility guarantee (earlier waves' barriers already published
+    // their own slots, and a full barrier closes the wave loop).
+    void vectorBarrier(const FrameConfig& c, std::uint32_t wave, std::uint32_t yMin, std::uint32_t yMax,
+                       VkPipelineStageFlags before, VkAccessFlags src,
+                       VkPipelineStageFlags after, VkAccessFlags dst) {
+        constexpr std::uint64_t matchBytes = 9u * 16u; // MATCH_STRIDE(9) * sizeof(MotionMatch)
+        std::uint32_t firstMb = yMin * c.mbWidth + (wave - 2u * yMin);
+        std::uint32_t lastMb = yMax * c.mbWidth + (wave - 2u * yMax);
+        auto m = info<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
+        m.srcAccessMask = src;
+        m.dstAccessMask = dst;
+        m.buffer = buffers[Vectors].handle;
+        m.offset = VkDeviceSize(firstMb) * matchBytes;
+        m.size = VkDeviceSize(lastMb - firstMb + 1u) * matchBytes;
+        // Pass-0 compact intra flags in BAux are written by each wave and
+        // scanned by later waves; publish them in the same barrier.
+        auto mb = info<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
+        mb.srcAccessMask = src;
+        mb.dstAccessMask = dst;
+        mb.buffer = buffers[BAux].handle;
+        mb.offset = VkDeviceSize(16u + c.mbWidth * c.mbHeight) * sizeof(std::uint32_t);
+        mb.size = VkDeviceSize(c.mbWidth * c.mbHeight) * sizeof(std::uint32_t);
+        VkBufferMemoryBarrier bars[2]{m, mb};
+        vkCmdPipelineBarrier(commands, before, after, 0, 0, nullptr, 2, bars, 0, nullptr);
+    }
+
     void dispatch(Stage stage, std::uint32_t groups, std::uint32_t rows = 1, bool stamp = true) {
         if (groups) {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[stage]);
@@ -644,8 +710,9 @@ struct EncoderGpu::Impl {
 
     // Parity P frames: x264's raster-causal analyse/encode order means an
     // MB's dia search and probe/intra decisions read neighbours' FINAL
-    // MVs/types. Interleave Motion and Residual waves with pc.idrWave as
-    // the wave index. Wavefront w = 2*y + x (skewed): left/top/topleft are
+    // MVs/types. The fused parity_wave shader runs Motion then Residual in
+    // one workgroup per MB, so each wave needs one pipeline barrier instead
+    // of two. Wavefront w = 2*y + x (skewed): left/top/topleft are
     // in waves w-1/w-2/w-3 and topright (x+1,y-1) in wave w-1, so every
     // neighbour is final before the MB runs (plain x+y diagonals would
     // put topright in the same wave).
@@ -665,14 +732,9 @@ struct EncoderGpu::Impl {
             std::uint32_t count = yMax - yMin + 1u;
             vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
-            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Motion]);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityWave);
             vkCmdDispatch(commands, count, 1, 1);
-            barrier(compute, write, compute, read | write);
-            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[Residual]);
-            vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                               offsetof(FrameConfig, idrWave), sizeof(wave), &wave);
-            vkCmdDispatch(commands, count, 1, 1);
-            barrier(compute, write, compute, read | write);
+            vectorBarrier(c, wave, yMin, yMax, compute, write, compute, read | write);
         }
     }
 
@@ -761,6 +823,10 @@ struct EncoderGpu::Impl {
         aux[5] = pic.colSlot;
         aux[6] = 128u;
         vkCmdUpdateBuffer(commands, buffers[BAux].handle, 0, sizeof(aux), aux.data());
+        if (parity && !intra && !isB)
+            vkCmdFillBuffer(commands, buffers[BAux].handle,
+                            VkDeviceSize(16u + c.mbWidth * c.mbHeight) * sizeof(std::uint32_t),
+                            VkDeviceSize(c.mbWidth * c.mbHeight) * sizeof(std::uint32_t), 0u);
         barrier(transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, read | write);
 #ifdef WX_RING
         auto setIndex = ringActive ? ringIndex * referenceSlots + slot : slot;
@@ -789,10 +855,26 @@ struct EncoderGpu::Impl {
             for (int pass = 0; pass < 1 && parityCounts != VK_NULL_HANDLE; ++pass) {
                 vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, parityCounts);
                 vkCmdDispatch(commands, 1, 1, 1);
-                barrier(compute, write, compute, read | write);
+                // parity_counts writes the exact raster intra-prefix counts plus
+                // the gateChanged predicate in BAux[15].  Conditional rendering
+                // discards the whole second wave pass on the GPU when no
+                // fast-intra gate changed, without any host sync (which caused
+                // device loss with an adaptive two-submit design).  On devices
+                // without the extension, the shaders still early-out on
+                // bWords[15].
+                barrier(compute, write,
+                        compute | (conditionalRendering ? VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT : 0u),
+                        read | write | (conditionalRendering ? VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT : 0u));
                 FrameConfig c2 = c;
                 c2.aq |= (1u << 23);
+                if (conditionalRendering) {
+                    auto cond = info<VkConditionalRenderingBeginInfoEXT>(VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT);
+                    cond.buffer = buffers[BAux].handle;
+                    cond.offset = 15u * sizeof(std::uint32_t);
+                    beginConditionalRendering(commands, &cond);
+                }
                 dispatchParityPWaves(c2, true);
+                if (conditionalRendering) endConditionalRendering(commands);
             }
         }
         else {

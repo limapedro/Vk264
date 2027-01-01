@@ -715,7 +715,6 @@ void main() {
                 if (bx == sx2 && by == sy2)
                     bcost += costMv(qp, 4 * bx - mvp.x) + costMv(qp, 4 * by - mvp.y);
             }
-            if (mb == 339u && pc.frameIndex == 9u) { scratchWords[1018u] = uint(mvL.x + 2048); scratchWords[1019u] = uint(mvL.y + 2048); scratchWords[1020u] = uint(mvT.x + 2048); scratchWords[1021u] = uint(mvT.y + 2048); scratchWords[1022u] = uint(mvTR.x + 2048); scratchWords[1023u] = uint(mvTR.y + 2048); }
             int qx = bx * 4, qy = by * 4;
             ivec2 preMv = ivec2(qx, qy); // x264 mvr[] holds the MV after search_ref (pre refine_qpel)
             if (paritySubme() == 2u) {

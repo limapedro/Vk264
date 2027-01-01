@@ -688,11 +688,19 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                         if ((pc.aq & (1u << 23)) != 0u) {
                             cnt = bWords[16u + mb];
                         } else {
+                            // Pass 0: x264's raster-prefix count is approximated
+                            // by counting intra MBs in earlier skewed waves
+                            // (2y+x < current).  Every earlier wave is final
+                            // before this wave runs, and residual_main() records
+                            // each wave's intra count in bWords[16+mbCount+wave],
+                            // so a short prefix sum replaces the O(mb) scan.
                             cnt = 0u;
                             uint my = mb / pc.mbWidth, mx = mb % pc.mbWidth;
+                            uint waveCur = 2u * my + mx;
+                            uint flagBase = 16u + pc.mbWidth * pc.mbHeight;
                             for (uint n = 0u; n < mb; ++n) {
-                                if (!isIntraMb(n)) continue;
-                                if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < 2u * my + mx) ++cnt;
+                                if (bWords[flagBase + n] == 0u) continue;
+                                if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < waveCur) ++cnt;
                             }
                         }
                         fastIntra = !(mb < 3u * cnt);
@@ -1858,6 +1866,11 @@ void main() {
         uint y = yMin + index;
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, false, x != 0u, qp);
+        // Compact intra flag for pass-0 prefix counts (contiguous 4-byte
+        // words instead of 144-byte strided matches[] reads).
+        if (gl_LocalInvocationID.x == 0u)
+            bWords[16u + pc.mbWidth * pc.mbHeight + y * pc.mbWidth + x] =
+                isIntraMb(y * pc.mbWidth + x) ? 1u : 0u;
     } else {
         // One workgroup owns a complete slice and walks it in raster order.
         // Slices are independent (prediction and entropy contexts never cross
