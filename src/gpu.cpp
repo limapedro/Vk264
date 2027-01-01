@@ -876,6 +876,13 @@ struct EncoderGpu::Impl {
                 dispatchParityPWaves(c2, true);
                 if (conditionalRendering) endConditionalRendering(commands);
             }
+            // Parity P waves bypass dispatch(), so stamp their combined
+            // Motion/Residual/counts/second-pass interval here. Unused
+            // spatial/older_references/residual slots get the same stamp to
+            // report zero rather than stale IDR values.
+            if (timestamps)
+                for (int s = Motion + 1; s <= Residual + 1; ++s)
+                    vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, s);
         }
         else {
         dispatch(Motion, intra || isB ? 0 : mbCount, c.partitions && c.motionRadius ? 9 : 1);
