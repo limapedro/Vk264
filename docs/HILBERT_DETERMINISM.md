@@ -375,6 +375,28 @@ subgroup SAD conversion, wavefront pipeline barriers dominate veryfast
 (~0.18 ms per barrier × ~406 barriers/frame including the conditional
 second pass).
 
+### Experiment: persistent software wavefront (reverted)
+
+To remove the remaining ~203 hardware pipeline barriers, a persistent variant
+of `parity_wave` was built (one 28-workgroup dispatch; `atomicAdd` + spin on
+`atomicOr(counter,0)` at each wave boundary, no `vkCmdPipelineBarrier` between
+waves). It was **byte-exact on every fixture tested**, but slower:
+
+| persistent workgroups | veryfast 8f fps |
+|---|---|
+| 8 | 5.13 |
+| 14 | 6.96 |
+| 28 | 9.36 |
+| 42 | 8.69 |
+| hardware pipeline barriers (current) | 13.31 |
+
+Each workgroup's `memoryBarrierBuffer()` at a wave boundary issues a full
+device-scope L2 flush, so 28 workgroups × 203 waves causes ~28× more cache
+flushes than 203 hardware barriers. Keeping `coherent` buffers to avoid those
+flushes disabled L1 caching on `Reconstruction`/`Residual` and was even slower
+(9.17 fps) and much slower to compile on the AMD driver (55 s). Hardware
+barriers remain the fastest exact synchronization primitive on RX 7600.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours
