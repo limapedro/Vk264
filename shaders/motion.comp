@@ -132,20 +132,38 @@ int paritySadBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
     int s = 0;
     bool fullpel = (plan.pA == 0 && plan.pB == 0 && plan.offA == ivec2(0) && plan.offB == ivec2(0));
     ivec2 refOrigin = origin + plan.base;
-    bool packed = fullpel && (origin.x & 3) == 0 && (pc.width & 3) == 0 &&
-                  refOrigin.x >= 0 && refOrigin.x + bw <= int(pc.width) &&
-                  refOrigin.y >= 0 && refOrigin.y + bh <= int(pc.height);
-    if (packed) {
+    bool singlePlane = plan.pB == 0 && plan.offB == ivec2(0);
+    ivec2 refA = refOrigin + plan.offA;
+    bool inFrame = refA.x >= 0 && refA.x + bw <= int(pc.width) &&
+                   refA.y >= 0 && refA.y + bh <= int(pc.height);
+    bool packed = fullpel && (origin.x & 3) == 0 && (pc.width & 3) == 0 && inFrame;
+    bool packedHalf = singlePlane && plan.pA >= 1 && (origin.x & 3) == 0 &&
+                      (pc.width & 3) == 0 && inFrame;
+    if (packed || packedHalf) {
         // Four source pixels and four reference pixels per word (little-endian).
         int groups = bw / 4;
         for (int i = int(gl_LocalInvocationID.x); i < bh * groups; i += 32) {
             int yy = i / groups, gx = i % groups;
             uint srcWord = source[(uint(origin.y + yy) * pc.width + uint(origin.x + 4 * gx)) >> 2];
-            uint refOff = uint(refOrigin.y + yy) * pc.width + uint(refOrigin.x + 4 * gx);
-            uint wi = pc.previousWords + (refOff >> 2);
-            uint sh = 8u * (refOff & 3u);
-            uint refWord = previous[wi] >> sh;
-            if (sh != 0u) refWord |= previous[wi + 1u] << (32u - sh);
+            uint refWord;
+            if (packed) {
+                uint refOff = uint(refOrigin.y + yy) * pc.width + uint(refOrigin.x + 4 * gx);
+                uint wi = pc.previousWords + (refOff >> 2);
+                uint sh = 8u * (refOff & 3u);
+                refWord = previous[wi] >> sh;
+                if (sh != 0u) refWord |= previous[wi + 1u] << (32u - sh);
+            } else {
+                // Plane-major halfPel stores one packed 4-plane word per pixel;
+                // extract the selected plane from four consecutive pixels.
+                uint shift = uint(8 * (plan.pA - 1));
+                ivec2 size = halfPelSize();
+                ivec2 ij = refA + ivec2(4 * gx, yy) + 4;
+                uint base = uint(ij.y * size.x + ij.x);
+                refWord = ((halfPel[base] >> shift) & 255u) |
+                          (((halfPel[base + 1u] >> shift) & 255u) << 8u) |
+                          (((halfPel[base + 2u] >> shift) & 255u) << 16u) |
+                          (((halfPel[base + 3u] >> shift) & 255u) << 24u);
+            }
             for (int k = 0; k < 4; ++k)
                 s += abs(int((srcWord >> (8 * k)) & 255u) - int((refWord >> (8 * k)) & 255u));
         }
@@ -546,11 +564,7 @@ void main() {
             // not possible in GLSL; inline loop via a macro-free pattern.)
             int bx = clamp((mvp.x + 2) >> 2, limX0, limX1);
             int by = clamp((mvp.y + 2) >> 2, limY0, limY1);
-            int bcost = 0;
-            for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-                ivec2 xy = origin + ivec2(xx, yy);
-                bcost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(bx, by), pc.previousWords));
-            }
+            int bcost = paritySad16(origin, ivec2(bx * 4, by * 4));
             // Spatial candidates (mvr semantics: skip/intra neighbour -> 0),
             // predictor_roundclip: round to fullpel, drop (0,0) and predictor.
             // Spatial candidates from mvr[] (encoder/mvpred.c SET_MVP reads):
@@ -572,11 +586,8 @@ void main() {
                     if ((cx == 0 && cy == 0) || (cx == bx && cy == by)) continue;
                     cx = clamp(cx, limX0, limX1);
                     cy = clamp(cy, limY0, limY1);
-                    int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
-                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-                        ivec2 xy = origin + ivec2(xx, yy);
-                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
-                    }
+                    int cost = paritySad16(origin, ivec2(cx * 4, cy * 4))
+                             + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
                     int pk = (cost << 4) + (ci + 1);
                     if (pk < packed) { packed = pk; bwX = cx; bwY = cy; }
                 }
@@ -602,11 +613,8 @@ void main() {
                     if ((cx == 0 && cy == 0) || (cx == bx && cy == by)) continue;
                     cx = clamp(cx, limX0, limX1);
                     cy = clamp(cy, limY0, limY1);
-                    int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
-                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-                        ivec2 xy = origin + ivec2(xx, yy);
-                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
-                    }
+                    int cost = paritySad16(origin, ivec2(cx * 4, cy * 4))
+                             + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
                     int pk = (cost << 4) + (5 + ti);
                     if (pk < packed) { packed = pk; bwX = cx; bwY = cy; }
                 }
@@ -620,11 +628,8 @@ void main() {
                 int sx = clamp((mvp.x + 2) >> 2, limX0, limX1);
                 int sy = clamp((mvp.y + 2) >> 2, limY0, limY1);
                 if (sx != 0 || sy != 0) {
-                    int cost = costMv(qp, -mvp.x) + costMv(qp, -mvp.y);
-                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-                        ivec2 xy = origin + ivec2(xx, yy);
-                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy, pc.previousWords));
-                    }
+                    int cost = paritySad16(origin, ivec2(0))
+                             + costMv(qp, -mvp.x) + costMv(qp, -mvp.y);
                     if (cost < bcost) { bcost = cost; bx = 0; by = 0; }
                 }
             }
@@ -693,11 +698,8 @@ void main() {
                 int bestDir = -1;
                 for (int d = 0; d < 4; ++d) {
                     int cx = bx + dirsX[d], cy = by + dirsY[d];
-                    int cost = costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
-                    for (int yy = 0; yy < 16; ++yy) for (int xx = 0; xx < 16; ++xx) {
-                        ivec2 xy = origin + ivec2(xx, yy);
-                        cost += abs(srcPixel(0, xy) - refPixelAt(0, xy + ivec2(cx, cy), pc.previousWords));
-                    }
+                    int cost = paritySad16(origin, ivec2(cx * 4, cy * 4))
+                             + costMv(qp, 4 * cx - mvp.x) + costMv(qp, 4 * cy - mvp.y);
                     if ((cost << 4) + tags[d] < bestPacked) { bestPacked = (cost << 4) + tags[d]; bestDir = d; }
                 }
                 if (bestDir < 0) break;

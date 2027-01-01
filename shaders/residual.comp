@@ -698,9 +698,28 @@ void processMb(uint mb, bool intra, bool haveLeft, int qp) {
                             uint my = mb / pc.mbWidth, mx = mb % pc.mbWidth;
                             uint waveCur = 2u * my + mx;
                             uint flagBase = 16u + pc.mbWidth * pc.mbHeight;
-                            for (uint n = 0u; n < mb; ++n) {
-                                if (bWords[flagBase + n] == 0u) continue;
-                                if (2u * (n / pc.mbWidth) + (n % pc.mbWidth) < waveCur) ++cnt;
+                            // bWords[flagBase + n/32] packs intra flags for 32
+                            // consecutive MBs (atomic OR is commutative).  For
+                            // each row y <= my, the MBs that are both raster-
+                            // before mb and in an earlier wave are exactly
+                            // x < waveCur - 2*y; same-wave MBs sit at that
+                            // boundary and are excluded by the strict <.
+                            for (uint y = 0u; y <= my; ++y) {
+                                int lim = int(waveCur - 2u * y);
+                                if (lim <= 0) break;
+                                lim = min(lim, int(pc.mbWidth));
+                                uint first = y * pc.mbWidth;
+                                uint last = first + uint(lim) - 1u;
+                                uint w0 = first >> 5u, w1 = last >> 5u;
+                                uint lo = ~0u << (first & 31u);
+                                uint hi = ~0u >> (31u - (last & 31u));
+                                if (w0 == w1) cnt += uint(bitCount(bWords[flagBase + w0] & lo & hi));
+                                else {
+                                    cnt += uint(bitCount(bWords[flagBase + w0] & lo));
+                                    for (uint w = w0 + 1u; w < w1; ++w)
+                                        cnt += uint(bitCount(bWords[flagBase + w]));
+                                    cnt += uint(bitCount(bWords[flagBase + w1] & hi));
+                                }
                             }
                         }
                         fastIntra = !(mb < 3u * cnt);
@@ -1866,11 +1885,10 @@ void main() {
         uint y = yMin + index;
         uint x = wave - 2u * y;
         processMb(y * pc.mbWidth + x, false, x != 0u, qp);
-        // Compact intra flag for pass-0 prefix counts (contiguous 4-byte
-        // words instead of 144-byte strided matches[] reads).
-        if (gl_LocalInvocationID.x == 0u)
-            bWords[16u + pc.mbWidth * pc.mbHeight + y * pc.mbWidth + x] =
-                isIntraMb(y * pc.mbWidth + x) ? 1u : 0u;
+        // Compact intra bitmask for pass-0 prefix counts.
+        uint mbidx = y * pc.mbWidth + x;
+        if (gl_LocalInvocationID.x == 0u && isIntraMb(mbidx))
+            atomicOr(bWords[16u + pc.mbWidth * pc.mbHeight + (mbidx >> 5u)], 1u << (mbidx & 31u));
     } else {
         // One workgroup owns a complete slice and walks it in raster order.
         // Slices are independent (prediction and entropy contexts never cross
