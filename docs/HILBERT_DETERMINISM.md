@@ -401,6 +401,17 @@ without `VK_DEPENDENCY_BY_REGION_BIT`) measured 74.6 / 75.3 ms/frame versus
 75.2 ms/frame for the legacy barrier — no meaningful gain, so the 1.1 path
 was kept.
 
+### Experiment: row-serial raster wavefront (reverted)
+
+A row-serial variant (`gen_parity_row.py`) ran one 32-lane workgroup per MB
+row, MBs in exact raster order, giving O(1) exact intra prefix counts and
+removing `parity_counts` + the second pass entirely: 80 pipeline barriers
+instead of ~406. It was **byte-exact** on the 8f fixture but only 1.30 fps
+(770 ms/frame): one active workgroup serializes all 3600 MBs and adds three
+`memoryBarrierBuffer()` calls per MB, losing far more parallelism than the
+barrier reduction saves. Keeping the 203-wave skewed front with ~22 parallel
+workgroups per wave.
+
 ## Fixed in Hilbert phase 1
 
 1. `flat_intra.comp`: conversion guard scoped to same-slice neighbours
