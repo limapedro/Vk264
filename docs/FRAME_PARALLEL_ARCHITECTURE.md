@@ -100,6 +100,29 @@ loss):
 |S4|K=4 frame ring + CABAC async queue (Pillar 2 full)|~15 → ~5–7 ms|17/17, decode-clean|
 |S5|medium preset parity + same pipeline|~12 ms|new medium fixtures|
 
+## 4b. Pillar-1 experiments (all byte-exact or reverted; ~60 ms floor)
+
+Six independent Pillar-1 implementations were measured against the 60.7 ms
+post-32-lane-SATD baseline; **none beat it**:
+
+|experiment|ms/frame|verdict|
+|---|---:|---|
+|32-lane LDS SATD (committed `2f2cbb0`)|60.7|**win** (from 75.2)|
+|packed 4-pixel SATD loads|63.4|reverted|
+|explicit spatial/temporal candidate ILP|65.1|reverted|
+|64×64 coalesced LDS reference tile + 32-lane LDS SATD|63.6|reverted|
+|barrier-free register shuffle-Hadamard SATD|62.6|reverted|
+|4-way batched `paritySad4`|60.9|reverted|
+
+This is strong evidence that the ~60 ms single-frame floor is **not** barrier
+count, L1/LDS latency, or SATD lane utilization (all fixed/tested), but the
+combined instruction/occupancy efficiency of a 2.15 MB shader running ~1
+warp/CU against a single-core AVX2 x264 at ~1 µs/MB. Pillar 2 (multi-frame
+overlap, ~3–4× → ~15–20 ms) is the only measured path to a large jump;
+reaching 5/7/12 ms additionally requires a ~3–4× per-MB efficiency gain
+(smaller specialized shaders / 2-MB-per-workgroup 64-thread occupancy or a
+different ME algorithm), or relaxing byte-exact parity.
+
 ## 5. Why earlier shortcuts failed (all measured)
 
 - Persistent global software wave barrier: 9.36 fps (28× more device-scope
