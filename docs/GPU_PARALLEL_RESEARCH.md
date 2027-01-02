@@ -198,6 +198,65 @@ primitive — e.g. emulating x264's deterministic frame-level threading
 (`i_mv_range_thread` fixed MV clamping, multiple frames in flight) or using
 fixed-function Vulkan Video encode for non-parity workloads.
 
+## 4c. Root-cause investigation: per-wave GPU timestamps (2027-01-02)
+
+The earlier "barrier-dominated" conclusion was **wrong**. Instrumenting
+`VkQueryPool` timestamps around every one of the 203 wave dispatches (pass 1,
+frame 10, `VK264_WAVE_PROF`) gave:
+
+|measurement|value|
+|---|---|
+|wavefront total|60.256 ms|
+|**sum of wave shader execution**|**60.181 ms (99.9%)**|
+|sum of inter-wave gaps (barriers + dispatch)|~0.06 ms total (~0.3 µs/barrier)|
+|mean wave execution|0.296 ms (~15 workgroups × 32 lanes)|
+
+Barriers are effectively free. Unfusing Motion/Residual into two dispatches
+per wave gave 61.26 ms exec vs 60.18 ms fused — fusion was not the problem
+either. Compile-time ablation of the fused shader (same wave timestamps):
+
+|variant|wave exec|attributed cost|
+|---|---:|---:|
+|base|57.8 ms|—|
+|skip HEX loop|56.7 ms|1.1 ms (2%)|
+|skip `parityRefineQpel`|55.4 ms|2.4 ms (4%)|
+|skip `paritySubme()==2` hpel+SATD|46.6 ms|11.2 ms (19%)|
+|skip entire `paritySubme()>=2` sub-partition search|38.0 ms|19.8 ms (34%)|
+|skip `motion_main()`|15.5 ms|Motion = 42.3 ms (73%), Residual = 15.5 ms (27%)|
+
+**True root cause:** veryfast sub-partition search (`parityDiaSearch` × 4
+8x8 blocks + halves + subpel) performs **~350 sequential, candidate-dependent
+SAD/SATD evaluations per MB**. Each evaluation issues dependent global loads
+(`source`, `previous`, `halfPel`) at ~400-cycle latency, and each skewed wave
+has only ~10–23 workgroups = **<1 warp per CU on a 28-CU GPU**, so there is
+no other warp to switch to and no latency hiding. ~350 × ~400–800 cycles ≈
+450k cycles/MB ≈ 0.3 ms/wave, matching measurement. With all wave barriers
+removed (measurement only), all 203 waves overlap and the same work finishes
+in **14.8 ms/frame** — 5× faster — confirming this is a latency/occupancy
+problem, not a compute-throughput or barrier problem.
+
+**Why x264 hits ~200 fps:** ~16 CPU cores running **frame-level threads**
+(many frames in flight simultaneously, each with 4-cycle L1 cache and OoO
+execution), ≈1.6M MB/s aggregate. Our GPU runs one frame at a time with
+≤15 MBs in flight, so per-MB efficiency (~16 µs/MB across 28 CUs) is only
+~1.6× worse than a single CPU core (~10 µs/MB), but we expose ~1/16 of the
+concurrency.
+
+**LDS-caching attempt (reverted):** loading source 16×16 + a 144×144 fullpel
+reference window into shared memory once per MB made it *slower* (81.4 ms)
+and broke parity: filling 5184 window words costs 162 uncoalesced loads/lane
+(stride 180 words/row), more than the ~22 loads/lane the ~350 SAD calls
+perform, and the LDS path did not cover halfpel planes.
+
+**Path to actually beat x264 byte-exactly:** increase in-flight MBs by
+**deterministic frame-level parallelism** — replicate x264's fixed
+`i_mv_range_thread` MV clamping and DPB/row-progress synchronization so
+multiple frames can be encoded concurrently on the GPU with identical bytes.
+Within one frame, exact raster-causal MV prediction cannot be bypassed
+(speculative fixed-point ME can oscillate to a different local minimum than
+x264's raster scan). Relaxing byte-exactness (multi-slice, speculative ME,
+or reduced search precision) would allow ~15 ms/frame today.
+
 ## 5. Negative results already established (do not repeat)
 
 |Experiment|Result|Reason|
