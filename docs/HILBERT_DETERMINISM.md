@@ -396,6 +396,10 @@ flushes than 203 hardware barriers. Keeping `coherent` buffers to avoid those
 flushes disabled L1 caching on `Reconstruction`/`Residual` and was even slower
 (9.17 fps) and much slower to compile on the AMD driver (55 s). Hardware
 barriers remain the fastest exact synchronization primitive on RX 7600.
+With the instance bumped to Vulkan 1.3, `vkCmdPipelineBarrier2` (with and
+without `VK_DEPENDENCY_BY_REGION_BIT`) measured 74.6 / 75.3 ms/frame versus
+75.2 ms/frame for the legacy barrier — no meaningful gain, so the 1.1 path
+was kept.
 
 ## Fixed in Hilbert phase 1
 
