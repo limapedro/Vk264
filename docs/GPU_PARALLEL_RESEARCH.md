@@ -160,6 +160,44 @@ overlap availability ops with the next wave's compute.
 Revisit `VK_AMDX_shader_enqueue` when available on AMD Windows drivers; it is
 the hardware answer to "fine-grained dependency graph without draining".
 
+## 4b. Implemented Plan A & B experiments (2027-01-02, all byte-exact)
+
+**Plan A — WPP row-wavefront (`gen_parity_wpp.py`, env `VK264_WPP`):**
+Persistent G workgroups acquire ordered row tickets; row `y` polls
+`atomicLoad(rowProgress[y-1], Device, Buffer, Acquire) >= x+2` before each MB
+and publishes `atomicStore(rowProgress[y], x+1, Device, Buffer, Release)`;
+`coherent` on bindings 2/3/9/14; intra flags via release `atomicOr`.
+Exactly matches all 17 parity SHAs. Measured on vf120 CAVLC:
+
+|variant|ms/frame|
+|---|---|
+|baseline (203 skewed waves + scoped barriers)|75.2|
+|WPP, G=28, per-MB handoff|**72.7** (3% faster)|
+|WPP, G=56, per-MB handoff|80.2|
+|WPP, G=28, batch 4 MBs/handoff|206.0|
+|WPP, G=28, no workgroup buffer fences|100.9|
+
+Key debugging lesson: the first WPP version grabbed one row ticket at shader
+entry (not in a loop), so G=28 processed only rows 0–27 — first divergence
+exactly at row 28. Fixing the persistent outer loop made all fixtures exact.
+Per-MB acquire/release on AMD costs ~9 µs/MB (L0/L1 invalidation via `glc` +
+`buffer_gl0_inv`/`gl1_inv`), so WPP roughly matches hardware barriers rather
+than beating them. Batching reduces handoffs but increases causal lag and
+idle polling, making it 3× slower.
+
+**Plan B — split events (`gen_parity_split.py`, env `VK264_SPLIT`):**
+Vulkan 1.3 `vkCmdSetEvent2` / `vkCmdWaitEvents2` between the 203 skewed waves,
+execution-only `VkMemoryBarrier2` (stage masks set, access masks 0),
+`coherent` on the 4 cross-wave buffers, device-only events per pass.
+Byte-exact, **75.8 ms/frame** — no gain over the 75.2 ms baseline.
+
+**Conclusion:** on RX 7600 the ~0.28 ms per-wave serialization floor holds
+across pipeline barriers, split events, and acquire/release atomics. Beating
+x264's 6 ms/frame requires *fewer serialized dependency steps*, not a cheaper
+primitive — e.g. emulating x264's deterministic frame-level threading
+(`i_mv_range_thread` fixed MV clamping, multiple frames in flight) or using
+fixed-function Vulkan Video encode for non-parity workloads.
+
 ## 5. Negative results already established (do not repeat)
 
 |Experiment|Result|Reason|
