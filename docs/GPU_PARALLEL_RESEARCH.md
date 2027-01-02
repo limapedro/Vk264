@@ -257,6 +257,50 @@ Within one frame, exact raster-causal MV prediction cannot be bypassed
 x264's raster scan). Relaxing byte-exactness (multi-slice, speculative ME,
 or reduced search precision) would allow ~15 ms/frame today.
 
+## 4d. Implementation-inefficiency hunt (2027-01-02)
+
+Systematic per-function hunt for poorly optimized pieces (all measured with
+per-wave GPU timestamps + compile-time variant SPV loading):
+
+**WIN — 32-lane SATD (`2f2cbb0`, committed):** `paritySatdBlk` originally ran
+only `(bh/4)*(bw/8)` = 2–8 active lanes out of 32 (6–25% utilization) and
+performed 32 scalar pixel loads on each active lane; `nosatd` ablation showed
+it was the single largest function (~26.2 ms of 57.8 ms wave exec). Rewrote
+it so 8 lanes cooperate on each pair of 4x4 sub-blocks (4 pairs/pass, all 32
+lanes active, 4 pixel loads/lane + LDS Hadamard). **Byte-exact 17/17**;
+wave exec 57.8 → 45.8 ms, veryfast 120f CAVLC **75.2 → 60.7 ms/frame**
+(13.20 → 15.93 fps), ultrafast CABAC 59.8 → 57.8 ms, superfast CAVLC
+43.6 → 41.7 ms. Post-change ablation: Motion = 33.9 ms (66%), Residual =
+17.1 ms (34%), SATD = 15.0 ms (down from 26.2), sub-partition search = 14.9 ms.
+
+**Negative results (do not repeat):**
+- *Packed 4-pixel SATD loads*: 63.4 ms (slower). Per-pixel loads coalesce
+  better across a 32-lane wave than 4-row packed word loads.
+- *4-way candidate SAD batching (`paritySad4`, 8 lanes/candidate)*: 60.9 ms,
+  broke parity (unclamped ref reads at frame borders); even with bounds
+  fallback, shuffle+barrier overhead cancels the latency overlap.
+- *Explicit ILP batching of spatial/temporal candidate SADs*: 65.1 ms (slower)
+  from extra live registers in the already-large 2.15 MB fused shader.
+- *CABAC LDS lookup tables*: `cabacRangeLps`/`cabacTransition`/
+  `cabacRenormShift` already live in fast constant storage; copying them to
+  LDS gave 67.9 vs 59.8 ms and broke parity. CABAC entropy's 27.3 ms is
+  inherent: `cabac.comp` has `local_size_x=1` and one workgroup per frame
+  slice, coding 3600 MBs strictly serially (arithmetic-carry dependency),
+  i.e. 7.6 µs/MB ≈ 57 cycles/bin on one thread — near-optimal for 1 warp.
+- *Residual phase ablations* are confounded by decision changes: removing
+  I16 luma scoring / transform / I4x4 changes MB types and makes the frame
+  slower elsewhere. Residual is 17.1 ms (34%) with no obvious defect.
+
+**Current exact-parity speeds** (120f 720×1280@24 QP30, median of 3):
+
+|config|x264|Vk264 exact|gap|
+|---|---:|---:|---:|
+|ultrafast CAVLC|439.6 fps|41.45 fps|10.6×|
+|ultrafast CABAC|394.4 fps|17.28 fps|22.8×|
+|superfast CAVLC|355.4 fps|23.98 fps|14.8×|
+|superfast CABAC|327.2 fps|14.00 fps|23.4×|
+|veryfast CAVLC|264.3 fps|15.93 fps|16.6×|
+
 ## 5. Negative results already established (do not repeat)
 
 |Experiment|Result|Reason|
