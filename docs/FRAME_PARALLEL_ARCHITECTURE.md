@@ -123,6 +123,26 @@ reaching 5/7/12 ms additionally requires a ~3–4× per-MB efficiency gain
 (smaller specialized shaders / 2-MB-per-workgroup 64-thread occupancy or a
 different ME algorithm), or relaxing byte-exact parity.
 
+## 4c. S3 row-progress prototype (attempted, reverted)
+
+Implemented `VK264_OVERLAP` behind a separate `parity_wave_overlap.spv`
+(`coherent` Reconstruction + BAux, `GL_KHR_memory_scope_semantics` release
+atomicStore of per-row MB progress into a 256 B-spaced Reconstruction tail,
+acquire atomicLoad 26-row gate on the previous frame's progress):
+- **Publication only (no acquire gate): byte-exact 17/17**, 40.17 fps, ~57 s
+  AMD driver compile for the coherent 2 MB shader.
+- **Acquire gate enabled: `VK_ERROR_DEVICE_LOST` (-4)**. First cause: frame 1's
+  predecessor is the IDR, which never publishes progress → infinite spin
+  (fixed with `frameIndex <= 1` bypass). Still device-lost on frame ≥2, likely
+  cross-submission memory visibility of transfer-written/atomic flags or AMD
+  spin-ordering on `coherent` buffer atomics across submissions. Requires an
+  explicit cross-submission memory barrier/semaphore and a bounded spin with
+  fallback before retrying; do not ship an unbounded cross-frame spin gate.
+
+This confirms the row-progress *publication* primitive is exact and cheap,
+but cross-submission synchronization needs proper Vulkan semaphore/barrier
+plumbing (not just coherent atomics) on this driver.
+
 ## 5. Why earlier shortcuts failed (all measured)
 
 - Persistent global software wave barrier: 9.36 fps (28× more device-scope
