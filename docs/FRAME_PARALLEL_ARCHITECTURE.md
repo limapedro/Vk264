@@ -143,6 +143,23 @@ This confirms the row-progress *publication* primitive is exact and cheap,
 but cross-submission synchronization needs proper Vulkan semaphore/barrier
 plumbing (not just coherent atomics) on this driver.
 
+## 4d. S3 ring double-buffering attempt (reverted)
+
+Tried activating the pre-existing `WX_RING` deferred-submission path with
+`ringSlots=2`, duplicate scratch buffers for slot 1 (`pairBufs[1]`),
+ring-indexed descriptor sets, and a serializing wait on the previous frame's
+fence (Stage 1 correctness gate before enabling overlap):
+- n=1 byte-exact; n≥2 crashed with `STATUS_HEAP_CORRUPTION` in destructor while
+  freeing `pairBufs[1][Coefficients]` (fresh, non-duplicate VkDeviceMemory —
+  driver heap corruption after frame 1's GPU execution).
+- Reverting scratch duplication and using shared scratch still crashed
+  (`STATUS_ACCESS_VIOLATION`), proving the pre-existing ring command/descriptor
+  path itself is incomplete/broken, not just our duplication.
+
+Conclusion: `WX_RING` cannot be enabled as a shortcut; a clean from-scratch
+multi-frame submission path (dedicated command buffers/fences/descriptor sets,
+no reliance on the old ring code) is required for S3.
+
 ## 5. Why earlier shortcuts failed (all measured)
 
 - Persistent global software wave barrier: 9.36 fps (28× more device-scope
