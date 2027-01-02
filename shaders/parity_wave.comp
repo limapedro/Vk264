@@ -20,6 +20,8 @@ shared uint costs[32];
 shared int samples[64];
 shared int lowSamples[16];
 shared uint sadParts[32]; // only used on devices with a non-32-wide subgroup
+shared int satdTile[4][32];  // 4 pairs × 2 4x4 sub-blocks × 16 residuals
+shared int satdPairOut[4];
 
 uint score(ivec2 origin, ivec2 mv, uint lane, int gw, int gh, int shift, bool integerOnly) {
     uint sad = 0;
@@ -222,26 +224,43 @@ int paritySatdChromaBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
     return total;
 }
 
+// 32-lane SATD: 8 lanes cooperate on each pair of 4x4 sub-blocks (4 pairs
+// per pass), 4 pixel loads per lane instead of 32 on 2 active lanes.
 int paritySatdBlk(ivec2 origin, int bw, int bh, ivec2 mvQ) {
     SubpelPlan plan = paritySubpelPlan(mvQ);
-    int blocks = (bh / 4) * (bw / 8);
+    int pairs = (bw / 8) * (bh / 4);
+    int lane = int(gl_LocalInvocationID.x);
     int total = 0;
-    for (int b = int(gl_LocalInvocationID.x); b < blocks; b += 32) {
-        int by2 = b / (bw / 8), bx2 = b % (bw / 8);
-        int raw = 0;
-        for (int hh = 0; hh < 2; ++hh) {
-            ivec4 rows2[4];
-            for (int py = 0; py < 4; ++py) {
-                ivec4 res;
-                for (int px = 0; px < 4; ++px) {
-                    ivec2 xy = origin + ivec2(bx2 * 8 + hh * 4 + px, by2 * 4 + py);
-                    res[px] = srcPixel(0, xy) - paritySubpelPlanRef(xy, plan);
+    for (int base = 0; base < pairs; base += 4) {
+        int p = base + (lane >> 3), hlane = lane & 7;
+        int sy = hlane >> 2, sx = hlane & 3;
+        if (p < pairs) {
+            int by2 = p / (bw / 8), bx2 = p % (bw / 8);
+            for (int hh = 0; hh < 2; ++hh) {
+                int sIdx = p - base;
+                for (int k = 0; k < 2; ++k) {
+                    int py = sy + 2 * k;
+                    ivec2 xy = origin + ivec2(bx2 * 8 + hh * 4 + sx, by2 * 4 + py);
+                    satdTile[sIdx][hh * 16 + py * 4 + sx] =
+                        srcPixel(0, xy) - paritySubpelPlanRef(xy, plan);
                 }
-                rows2[py] = res;
             }
-            raw += satd4x4(rows2);
         }
-        total += raw >> 1;
+        barrier();
+        if (p < pairs && hlane == 0) {
+            int sIdx = p - base;
+            int raw = 0;
+            for (int hh = 0; hh < 2; ++hh) {
+                ivec4 rows2[4];
+                for (int py = 0; py < 4; ++py)
+                    for (int px = 0; px < 4; ++px)
+                        rows2[py][px] = satdTile[sIdx][hh * 16 + py * 4 + px];
+                raw += satd4x4(rows2);
+            }
+            satdPairOut[sIdx] = raw >> 1;
+        }
+        barrier();
+        if (lane < 4 && base + lane < pairs) total += satdPairOut[lane];
     }
     return subgroupAdd(total);
 }
